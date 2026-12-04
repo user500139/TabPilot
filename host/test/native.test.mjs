@@ -1,0 +1,144 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { FrameReader, frame } from '../dist/framing.js';
+import { validateSummary } from '../dist/model.js';
+import { Bridge, isBridgeApproval } from '../dist/bridge.js';
+
+test('approval only targets the official extension and its local relay', () => {
+  const approve = new URL('chrome-extension://mmlmfjhmonkocbjadbfplnigmagldckm/connect.html');
+  approve.searchParams.set('mcpRelayUrl', 'ws://[::1]:61234/extension/abc');
+  assert.ok(isBridgeApproval(approve.href));
+  assert.equal(isBridgeApproval(approve.href.replace('connect.html', 'manage.html')), false);
+  assert.equal(
+    isBridgeApproval(approve.href.replace('mmlmfjhmonkocbjadbfplnigmagldckm', 'a'.repeat(32))),
+    false,
+  );
+  assert.equal(isBridgeApproval(approve.href + '&token=skip-approval'), false);
+  approve.searchParams.set('mcpRelayUrl', 'wss://example.org/extension/abc');
+  assert.equal(isBridgeApproval(approve.href), false);
+});
+
+test('native messaging reads partial headers, split UTF-8 and multiple frames', () => {
+  const values = [
+    { id: 1, text: '你好' },
+    { id: 2, image: 'x'.repeat(175_000) },
+  ];
+  const data = Buffer.concat(values.map(frame));
+  const reader = new FrameReader(),
+    messages = [];
+  for (let pos = 0; pos < data.length; pos += 31)
+    reader.push(data.subarray(pos, pos + 31), (msg) => messages.push(msg));
+  assert.deepEqual(messages, values);
+  assert.throws(() => reader.push(Buffer.alloc(4, 255), () => {}), { code: 'FRAME_SIZE' });
+  assert.throws(() => frame('x'.repeat(1024 * 1024)), { code: 'FRAME_SIZE' });
+});
+
+test('summaries must cite a real message in this segment', () => {
+  const sources = new Set(['m2']);
+  assert.deepEqual(
+    validateSummary({ entries: [{ text: '按周五到货筛选', sourceIds: ['m2', 'm2'] }] }, sources),
+    { entries: [{ text: '按周五到货筛选', sourceIds: ['m2'] }] },
+  );
+  assert.throws(() => validateSummary({ entries: [{ text: '虚构', sourceIds: ['m3'] }] }, sources), {
+    code: 'SUMMARY_INVALID',
+  });
+});
+
+const args = { tabId: 21, origin: 'https://example.org', marker: 'doc-91', ref: 'ref-18', op: 'click' };
+const read = (state) => ({
+  content: [{ type: 'text', text: '### Result\n"' + state + '"\n### Page\n- title' }],
+});
+
+const documentProbe = (tool, payload) => tool === 'browser_evaluate' && payload.function.includes('"TABPILOT_DOCUMENT"');
+
+test('passive preflight and actions never start a bridge; a new connection needs the exact target', async () => {
+  let opened = 0, stale = false;
+  const bridge = new Bridge(async () => {
+    opened++;
+    return { call: async () => read(stale ? 'TABPILOT_WRONG_DOCUMENT' : 'TABPILOT_DOCUMENT'), close: async () => {} };
+  });
+  assert.deepEqual(await bridge.status(args), { ready: false });
+  await assert.rejects(bridge.action(args), { code: 'BRIDGE_UNAVAILABLE' });
+  assert.equal(opened, 0);
+  assert.deepEqual(await bridge.connect(args), { ready: true });
+  assert.deepEqual(await bridge.status({ ...args, tabId: 2 }), { ready: false });
+  assert.deepEqual(await bridge.status(args), { ready: true });
+  stale = true;
+  assert.deepEqual(await bridge.status(args), { ready: false });
+  await assert.rejects(bridge.action(args), { code: 'BRIDGE_UNAVAILABLE' });
+  assert.equal(opened, 1);
+  stale = false;
+  await bridge.connect(args);
+  assert.equal(opened, 2);
+  await bridge.release();
+});
+
+test('Playwright only emits a scoped click after validating the current document', async () => {
+  const traces = [];
+  const bridge = new Bridge(async () => ({
+    call: async (tool, payload) => {
+      if (documentProbe(tool, payload)) return read('TABPILOT_DOCUMENT');
+      traces.push([tool, payload]);
+      return read('TABPILOT_READY');
+    },
+    close: async () => {},
+  }));
+  await bridge.connect(args);
+  assert.deepEqual(await bridge.action(args), { dispatched: true });
+  assert.deepEqual(traces[1], [
+    'browser_click',
+    { target: 'html[data-tabpilot-document="doc-91"] [data-tabpilot-ref="ref-18"]' },
+  ]);
+  assert.deepEqual(await bridge.release('other'), { released: false });
+  assert.deepEqual(await bridge.release('doc-91'), { released: true });
+  await assert.rejects(bridge.action({ ...args, ref: 'a" b' }), { code: 'INVALID_PARAMS' });
+});
+
+test('wrong page is rejected before dispatch; click connection loss is outcome unknown', async () => {
+  const traces = [];
+  const wrong = new Bridge(async () => ({
+    call: async (tool, payload) => {
+      if (documentProbe(tool, payload)) return read('TABPILOT_DOCUMENT');
+      traces.push(tool);
+      return read('TABPILOT_WRONG_DOCUMENT');
+    },
+    close: async () => {},
+  }));
+  await wrong.connect(args);
+  await assert.rejects(wrong.action(args), { code: 'WRONG_DOCUMENT' });
+  assert.deepEqual(traces, ['browser_evaluate']);
+  const unknown = new Bridge(async () => ({
+    call: async (tool, payload) => {
+      if (documentProbe(tool, payload)) return read('TABPILOT_DOCUMENT');
+      if (tool === 'browser_click') throw new Error('disconnect');
+      return read('TABPILOT_READY');
+    },
+    close: async () => {},
+  }));
+  await unknown.connect(args);
+  await assert.rejects(unknown.action(args), { code: 'OUTCOME_UNKNOWN' });
+});
+
+test('release cancels a pending read before the subsequent click; other requests cannot interleave', async () => {
+  let readStarted, finishRead;
+  const started = new Promise((resolve) => (readStarted = resolve));
+  const pendingRead = new Promise((resolve) => (finishRead = resolve));
+  const calls = [];
+  const bridge = new Bridge(async () => ({
+    call: async (tool, payload) => {
+      if (documentProbe(tool, payload)) return read('TABPILOT_DOCUMENT');
+      calls.push(tool);
+      readStarted();
+      return pendingRead;
+    },
+    close: async () => {},
+  }));
+  await bridge.connect(args);
+  const pending = bridge.action(args);
+  await started;
+  await assert.rejects(bridge.action(args), { code: 'BRIDGE_BUSY' });
+  await bridge.release(args.marker);
+  finishRead(read('TABPILOT_READY'));
+  await assert.rejects(pending, { code: 'BRIDGE_STOPPED' });
+  assert.deepEqual(calls, ['browser_evaluate']);
+});

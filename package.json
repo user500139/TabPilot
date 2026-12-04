@@ -1,0 +1,45 @@
+{
+  "name": "tab-pilot",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "dev": "wxt",
+    "build": "wxt build && tsc -p host/tsconfig.json",
+    "typecheck": "wxt prepare && tsc --noEmit && tsc -p host/tsconfig.json --noEmit",
+    "test": "vitest run",
+    "test:e2e": "node tests/chrome.mjs",
+    "build:host": "tsc -p host/tsconfig.json",
+    "install:host": "node scripts/install-host.mjs",
+    "verify:model": "node host/dist/order-cli.js",
+    "test:host": "npm run build:host && node --test host/test/*.test.mjs",
+    "test:browser": "node extension/browser/chrome-check.mjs",
+    "test:bridge": "node scripts/check-bridge.mjs",
+    "pretest": "wxt prepare",
+    "package:extension": "wxt zip"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "@napi-rs/keyring": "2.1.2",
+    "@playwright/mcp": "0.0.86",
+    "ajv": "8.20.0",
+    "openai": "7.69.0",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.3.9",
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "@wxt-dev/module-react": "1.2.2",
+    "fake-indexeddb": "^6.2.0",
+    "playwright": "1.58.2",
+    "typescript": "~5.9.3",
+    "vitest": "^4.1.0",
+    "wxt": "0.21.5"
+  }
+}

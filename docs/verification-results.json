@@ -1,0 +1,2653 @@
+{
+  "date": "2026-12-04",
+  "platform": "15.3.1",
+  "package": {
+    "name": "tab-pilot-0.1.0-chrome.zip",
+    "sha256": "cc15772c91735b3dc2d8edacaeb425a1371eac0b78d5a06e716792eb19ad33a2"
+  },
+  "matrixRuns": [
+    {
+      "started": "2026-12-04T04:10:39.186Z",
+      "chrome": "145.0.7632.6",
+      "models": [
+        "gpt-4.1-mini-2025-04-14"
+      ],
+      "cases": 20,
+      "passed": 14,
+      "failedCases": [
+        {
+          "seed": 1,
+          "variant": "canvas",
+          "status": "failed",
+          "reason": "已达到 20 轮任务上限"
+        },
+        {
+          "seed": 2,
+          "variant": "canvas",
+          "status": "failed",
+          "reason": "已达到 20 轮任务上限"
+        },
+        {
+          "seed": 3,
+          "variant": "delay",
+          "status": "completed",
+          "reason": "答案未通过业务核对"
+        },
+        {
+          "seed": 3,
+          "variant": "canvas",
+          "status": "failed",
+          "reason": "已达到 20 轮任务上限"
+        },
+        {
+          "seed": 4,
+          "variant": "canvas",
+          "status": "failed",
+          "reason": "已达到 20 轮任务上限"
+        },
+        {
+          "seed": 5,
+          "variant": "canvas",
+          "status": "failed",
+          "reason": "已达到 20 轮任务上限"
+        }
+      ]
+    },
+    {
+      "started": "2026-12-04T04:18:37.714Z",
+      "chrome": "158.0.8127.107",
+      "models": [
+        "gpt-5.4-mini-2026-03-17"
+      ],
+      "cases": 20,
+      "passed": 14,
+      "failedCases": [
+        {
+          "seed": 1,
+          "variant": "canvas",
+          "status": null,
+          "reason": "page.goto: Timeout 30000ms exceeded.\nCall log:\n\u001b[2m  - navigating to \"http://127.0.0.1:64948/products?seed=1&variant=canvas&run=panel-3-3\", waiting until \"load\"\u001b[22m\n"
+        },
+        {
+          "seed": 2,
+          "variant": "canvas",
+          "status": "failed",
+          "reason": "已达到 20 轮任务上限"
+        },
+        {
+          "seed": 3,
+          "variant": "canvas",
+          "status": "failed",
+          "reason": "已达到 20 轮任务上限"
+        },
+        {
+          "seed": 4,
+          "variant": "canvas",
+          "status": "failed",
+          "reason": "已达到 20 轮任务上限"
+        },
+        {
+          "seed": 4,
+          "variant": "plain",
+          "status": null,
+          "reason": "page.goto: Timeout 30000ms exceeded.\nCall log:\n\u001b[2m  - navigating to \"http://127.0.0.1:64948/products?seed=4&variant=plain&run=panel-3-13\", waiting until \"load\"\u001b[22m\n"
+        },
+        {
+          "seed": 5,
+          "variant": "canvas",
+          "status": "failed",
+          "reason": "已达到 20 轮任务上限"
+        }
+      ]
+    },
+    {
+      "started": "2026-12-04T04:24:01.320Z",
+      "chrome": "158.0.8127.107",
+      "models": [
+        "gpt-5.4-mini-2026-03-17"
+      ],
+      "cases": 20,
+      "passed": 20,
+      "failedCases": []
+    },
+    {
+      "started": "2026-12-04T04:25:55.241Z",
+      "chrome": "158.0.8127.107",
+      "models": [
+        "gpt-5.4-mini-2026-03-17"
+      ],
+      "cases": 20,
+      "passed": 20,
+      "failedCases": []
+    }
+  ],
+  "releaseSearch": {
+    "started": "2026-12-04T04:25:55.241Z",
+    "suite": "matrix",
+    "actualSidePanel": true,
+    "chrome": "158.0.8127.107",
+    "results": [
+      {
+        "seed": 1,
+        "variant": "plain",
+        "status": "completed",
+        "answer": "已按网页当前排序结果，前三件商品如下：\n\n1. 棉麻杯垫 — ¥151  \n   链接：http://127.0.0.1:50492/item/1/6\n\n2. 黄铜茶匙 — ¥205  \n   链接：http://127.0.0.1:50492/item/1/3\n\n3. 青釉杯 — ¥322  \n   链接：http://127.0.0.1:50492/item/1/1",
+        "items": [
+          {
+            "label": "棉麻杯垫",
+            "url": "http://127.0.0.1:50492/item/1/6",
+            "value": "¥151"
+          },
+          {
+            "label": "黄铜茶匙",
+            "url": "http://127.0.0.1:50492/item/1/3",
+            "value": "¥205"
+          },
+          {
+            "label": "青釉杯",
+            "url": "http://127.0.0.1:50492/item/1/1",
+            "value": "¥322"
+          }
+        ],
+        "actions": [
+          [
+            "dom_fill",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_fill",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_select",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_click",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_observe",
+            "succeeded",
+            "已观察当前文档"
+          ]
+        ],
+        "models": [
+          "gpt-5.4-mini-2026-03-17"
+        ],
+        "calls": 6,
+        "tokens": 14493,
+        "previews": [],
+        "portalError": "",
+        "expected": [
+          {
+            "label": "棉麻杯垫",
+            "value": "¥151",
+            "url": "http://127.0.0.1:50492/item/1/6"
+          },
+          {
+            "label": "黄铜茶匙",
+            "value": "¥205",
+            "url": "http://127.0.0.1:50492/item/1/3"
+          },
+          {
+            "label": "青釉杯",
+            "value": "¥322",
+            "url": "http://127.0.0.1:50492/item/1/1"
+          }
+        ],
+        "verified": true,
+        "structured": true,
+        "pass": true,
+        "elapsedMs": 7537
+      },
+      {
+        "seed": 1,
+        "variant": "rebuild",
+        "status": "completed",
+        "answer": "已按价格从低到高筛选完成，前三件商品如下：\n\n1. 棉麻杯垫  \n   价格：¥151  \n   链接：http://127.0.0.1:50492/item/1/6\n\n2. 黄铜茶匙  \n   价格：¥205  \n   链接：http://127.0.0.1:50492/item/1/3\n\n3. 青釉杯  \n   价格：¥322  \n   链接：http://127.0.0.1:50492/item/1/1",
+        "items": [
+          {
+            "label": "棉麻杯垫",
+            "url": "http://127.0.0.1:50492/item/1/6",
+            "value": "¥151"
+          },
+          {
+            "label": "黄铜茶匙",
+            "url": "http://127.0.0.1:50492/item/1/3",
+            "value": "¥205"
+          },
+          {
+            "label": "青釉杯",
+            "url": "http://127.0.0.1:50492/item/1/1",
+            "value": "¥322"
+          }
+        ],
+        "actions": [
+          [
+            "dom_fill",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_observe",
+            "succeeded",
+            "已观察当前文档"
+          ],
+          [
+            "dom_fill",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_select",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_click",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_observe",
+            "succeeded",
+            "已观察当前文档"
+          ]
+        ],
+        "models": [
+          "gpt-5.4-mini-2026-03-17"
+        ],
+        "calls": 7,
+        "tokens": 17073,
+        "previews": [],
+        "portalError": "",
+        "expected": [
+          {
+            "label": "棉麻杯垫",
+            "value": "¥151",
+            "url": "http://127.0.0.1:50492/item/1/6"
+          },
+          {
+            "label": "黄铜茶匙",
+            "value": "¥205",
+            "url": "http://127.0.0.1:50492/item/1/3"
+          },
+          {
+            "label": "青釉杯",
+            "value": "¥322",
+            "url": "http://127.0.0.1:50492/item/1/1"
+          }
+        ],
+        "verified": true,
+        "structured": true,
+        "pass": true,
+        "elapsedMs": 8103
+      },
+      {
+        "seed": 2,
+        "variant": "plain",
+        "status": "completed",
+        "answer": "已按网页排序列出前三件商品：\n\n1. 钢笔 — ¥153  \n   链接：http://127.0.0.1:50492/item/2/5\n\n2. 亚麻桌垫 — ¥207  \n   链接：http://127.0.0.1:50492/item/2/2\n\n3. 文件架 — ¥324  \n   链接：http://127.0.0.1:50492/item/2/6",
+        "items": [
+          {
+            "label": "钢笔",
+            "url": "http://127.0.0.1:50492/item/2/5",
+            "value": "¥153"
+          },
+          {
+            "label": "亚麻桌垫",
+            "url": "http://127.0.0.1:50492/item/2/2",
+            "value": "¥207"
+          },
+          {
+            "label": "文件架",
+            "url": "http://127.0.0.1:50492/item/2/6",
+            "value": "¥324"
+          }
+        ],
+        "actions": [
+          [
+            "dom_fill",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_fill",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_select",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_click",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_observe",
+            "succeeded",
+            "已观察当前文档"
+          ]
+        ],
+        "models": [
+          "gpt-5.4-mini-2026-03-17"
+        ],
+        "calls": 6,
+        "tokens": 14421,
+        "previews": [],
+        "portalError": "",
+        "expected": [
+          {
+            "label": "钢笔",
+            "value": "¥153",
+            "url": "http://127.0.0.1:50492/item/2/5"
+          },
+          {
+            "label": "亚麻桌垫",
+            "value": "¥207",
+            "url": "http://127.0.0.1:50492/item/2/2"
+          },
+          {
+            "label": "文件架",
+            "value": "¥324",
+            "url": "http://127.0.0.1:50492/item/2/6"
+          }
+        ],
+        "verified": true,
+        "structured": true,
+        "pass": true,
+        "elapsedMs": 5795
+      },
+      {
+        "seed": 1,
+        "variant": "canvas",
+        "status": "completed",
+        "answer": "已按价格从低到高筛选完成，前三件商品如下：\n\n1. 棉麻杯垫  \n   价格：¥151  \n   链接：http://127.0.0.1:50492/item/1/6\n\n2. 黄铜茶匙  \n   价格：¥205  \n   链接：http://127.0.0.1:50492/item/1/3\n\n3. 青釉杯  \n   价格：¥322  \n   链接：http://127.0.0.1:50492/item/1/1",
+        "items": [
+          {
+            "label": "棉麻杯垫",
+            "url": "http://127.0.0.1:50492/item/1/6",
+            "value": "¥151"
+          },
+          {
+            "label": "黄铜茶匙",
+            "url": "http://127.0.0.1:50492/item/1/3",
+            "value": "¥205"
+          },
+          {
+            "label": "青釉杯",
+            "url": "http://127.0.0.1:50492/item/1/1",
+            "value": "¥322"
+          }
+        ],
+        "actions": [
+          [
+            "dom_observe",
+            "succeeded",
+            "已观察当前文档"
+          ],
+          [
+            "dom_fill",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "cdp_screenshot",
+            "succeeded",
+            "当前视口截图，坐标单位为图像像素"
+          ],
+          [
+            "cdp_move_slider",
+            "failed",
+            "当前截图未识别出唯一轨道和手柄，或超出 0..1 范围。可重新观察控件后手动指定拖动坐标"
+          ],
+          [
+            "dom_observe",
+            "succeeded",
+            "已观察当前文档"
+          ],
+          [
+            "cdp_screenshot",
+            "succeeded",
+            "当前视口截图，坐标单位为图像像素"
+          ],
+          [
+            "cdp_inspect_control",
+            "succeeded",
+            "当前控件的局部截图，可用 cdp_drag_relative 从手柄拖至目标刻度"
+          ],
+          [
+            "cdp_drag_relative",
+            "succeeded",
+            "已发送浏览器输入事件，请观察实际结果"
+          ],
+          [
+            "dom_observe",
+            "succeeded",
+            "已观察当前文档"
+          ],
+          [
+            "cdp_inspect_control",
+            "succeeded",
+            "当前控件的局部截图，可用 cdp_drag_relative 从手柄拖至目标刻度"
+          ],
+          [
+            "cdp_drag_relative",
+            "succeeded",
+            "已发送浏览器输入事件，请观察实际结果"
+          ],
+          [
+            "dom_observe",
+            "succeeded",
+            "已观察当前文档"
+          ],
+          [
+            "dom_select",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_click",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_observe",
+            "succeeded",
+            "已观察当前文档"
+          ]
+        ],
+        "models": [
+          "gpt-5.4-mini-2026-03-17"
+        ],
+        "calls": 16,
+        "tokens": 41130,
+        "previews": [],
+        "portalError": "",
+        "dragTrace": [
+          {
+            "kind": "pointerdown",
+            "relativeX": 407,
+            "relativeY": 41,
+            "w": 440,
+            "h": 86,
+            "readout": "当前上限 1000 元"
+          },
+          {
+            "kind": "pointerup",
+            "relativeX": 188,
+            "relativeY": 41,
+            "w": 440,
+            "h": 86,
+            "readout": "当前上限 400 元"
+          },
+          {
+            "kind": "pointerdown",
+            "relativeX": 182,
+            "relativeY": 41,
+            "w": 440,
+            "h": 86,
+            "readout": "当前上限 400 元"
+          },
+          {
+            "kind": "pointerup",
+            "relativeX": 219,
+            "relativeY": 41,
+            "w": 440,
+            "h": 86,
+            "readout": "当前上限 500 元"
+          }
+        ],
+        "expected": [
+          {
+            "label": "棉麻杯垫",
+            "value": "¥151",
+            "url": "http://127.0.0.1:50492/item/1/6"
+          },
+          {
+            "label": "黄铜茶匙",
+            "value": "¥205",
+            "url": "http://127.0.0.1:50492/item/1/3"
+          },
+          {
+            "label": "青釉杯",
+            "value": "¥322",
+            "url": "http://127.0.0.1:50492/item/1/1"
+          }
+        ],
+        "verified": true,
+        "structured": true,
+        "pass": true,
+        "elapsedMs": 17049
+      },
+      {
+        "seed": 1,
+        "variant": "delay",
+        "status": "completed",
+        "answer": "已按价格从低到高筛选并排序，前三件商品如下：\n\n1. 棉麻杯垫 — ¥151  \n   http://127.0.0.1:50492/item/1/6\n\n2. 黄铜茶匙 — ¥205  \n   http://127.0.0.1:50492/item/1/3\n\n3. 青釉杯 — ¥322  \n   http://127.0.0.1:50492/item/1/1",
+        "items": [
+          {
+            "label": "棉麻杯垫",
+            "url": "http://127.0.0.1:50492/item/1/6",
+            "value": "¥151"
+          },
+          {
+            "label": "黄铜茶匙",
+            "url": "http://127.0.0.1:50492/item/1/3",
+            "value": "¥205"
+          },
+          {
+            "label": "青釉杯",
+            "url": "http://127.0.0.1:50492/item/1/1",
+            "value": "¥322"
+          }
+        ],
+        "actions": [
+          [
+            "dom_fill",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_fill",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_select",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_click",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_observe",
+            "succeeded",
+            "已观察当前文档"
+          ],
+          [
+            "pw_wait",
+            "succeeded",
+            "Playwright 已检查控件状态"
+          ],
+          [
+            "dom_click",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_observe",
+            "succeeded",
+            "已观察当前文档"
+          ]
+        ],
+        "models": [
+          "gpt-5.4-mini-2026-03-17"
+        ],
+        "calls": 10,
+        "tokens": 24703,
+        "previews": [],
+        "portalError": "",
+        "expected": [
+          {
+            "label": "棉麻杯垫",
+            "value": "¥151",
+            "url": "http://127.0.0.1:50492/item/1/6"
+          },
+          {
+            "label": "黄铜茶匙",
+            "value": "¥205",
+            "url": "http://127.0.0.1:50492/item/1/3"
+          },
+          {
+            "label": "青釉杯",
+            "value": "¥322",
+            "url": "http://127.0.0.1:50492/item/1/1"
+          }
+        ],
+        "verified": true,
+        "structured": true,
+        "pass": true,
+        "elapsedMs": 10671
+      },
+      {
+        "seed": 2,
+        "variant": "rebuild",
+        "status": "completed",
+        "answer": "已按网页排序取前 3 件：\n\n1. 钢笔  \n   价格：¥153  \n   链接：http://127.0.0.1:50492/item/2/5\n\n2. 亚麻桌垫  \n   价格：¥207  \n   链接：http://127.0.0.1:50492/item/2/2\n\n3. 文件架  \n   价格：¥324  \n   链接：http://127.0.0.1:50492/item/2/6",
+        "items": [
+          {
+            "label": "钢笔",
+            "url": "http://127.0.0.1:50492/item/2/5",
+            "value": "¥153"
+          },
+          {
+            "label": "亚麻桌垫",
+            "url": "http://127.0.0.1:50492/item/2/2",
+            "value": "¥207"
+          },
+          {
+            "label": "文件架",
+            "url": "http://127.0.0.1:50492/item/2/6",
+            "value": "¥324"
+          }
+        ],
+        "actions": [
+          [
+            "dom_fill",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_observe",
+            "succeeded",
+            "已观察当前文档"
+          ],
+          [
+            "dom_fill",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_select",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_click",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_observe",
+            "succeeded",
+            "已观察当前文档"
+          ]
+        ],
+        "models": [
+          "gpt-5.4-mini-2026-03-17"
+        ],
+        "calls": 7,
+        "tokens": 16894,
+        "previews": [],
+        "portalError": "",
+        "expected": [
+          {
+            "label": "钢笔",
+            "value": "¥153",
+            "url": "http://127.0.0.1:50492/item/2/5"
+          },
+          {
+            "label": "亚麻桌垫",
+            "value": "¥207",
+            "url": "http://127.0.0.1:50492/item/2/2"
+          },
+          {
+            "label": "文件架",
+            "value": "¥324",
+            "url": "http://127.0.0.1:50492/item/2/6"
+          }
+        ],
+        "verified": true,
+        "structured": true,
+        "pass": true,
+        "elapsedMs": 6180
+      },
+      {
+        "seed": 2,
+        "variant": "canvas",
+        "status": "completed",
+        "answer": "已按价格从低到高筛选完成。前三件商品如下：\n\n1. 钢笔  \n   价格：¥153  \n   链接：http://127.0.0.1:50492/item/2/5\n\n2. 亚麻桌垫  \n   价格：¥207  \n   链接：http://127.0.0.1:50492/item/2/2\n\n3. 文件架  \n   价格：¥324  \n   链接：http://127.0.0.1:50492/item/2/6",
+        "items": [
+          {
+            "label": "钢笔",
+            "url": "http://127.0.0.1:50492/item/2/5",
+            "value": "¥153"
+          },
+          {
+            "label": "亚麻桌垫",
+            "url": "http://127.0.0.1:50492/item/2/2",
+            "value": "¥207"
+          },
+          {
+            "label": "文件架",
+            "url": "http://127.0.0.1:50492/item/2/6",
+            "value": "¥324"
+          }
+        ],
+        "actions": [
+          [
+            "cdp_screenshot",
+            "succeeded",
+            "当前视口截图，坐标单位为图像像素"
+          ],
+          [
+            "dom_observe",
+            "succeeded",
+            "已观察当前文档"
+          ],
+          [
+            "dom_fill",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "cdp_screenshot",
+            "succeeded",
+            "当前视口截图，坐标单位为图像像素"
+          ],
+          [
+            "cdp_inspect_control",
+            "succeeded",
+            "当前控件的局部截图，可用 cdp_drag_relative 从手柄拖至目标刻度"
+          ],
+          [
+            "cdp_move_slider",
+            "succeeded",
+            "已发送浏览器输入事件，请观察实际结果"
+          ],
+          [
+            "dom_observe",
+            "succeeded",
+            "已观察当前文档"
+          ],
+          [
+            "dom_select",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_click",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_observe",
+            "succeeded",
+            "已观察当前文档"
+          ]
+        ],
+        "models": [
+          "gpt-5.4-mini-2026-03-17"
+        ],
+        "calls": 11,
+        "tokens": 28036,
+        "previews": [],
+        "portalError": "",
+        "dragTrace": [
+          {
+            "kind": "pointerdown",
+            "relativeX": 407,
+            "relativeY": 41,
+            "w": 440,
+            "h": 86,
+            "readout": "当前上限 1000 元"
+          },
+          {
+            "kind": "pointerup",
+            "relativeX": 220,
+            "relativeY": 41,
+            "w": 440,
+            "h": 86,
+            "readout": "当前上限 500 元"
+          }
+        ],
+        "expected": [
+          {
+            "label": "钢笔",
+            "value": "¥153",
+            "url": "http://127.0.0.1:50492/item/2/5"
+          },
+          {
+            "label": "亚麻桌垫",
+            "value": "¥207",
+            "url": "http://127.0.0.1:50492/item/2/2"
+          },
+          {
+            "label": "文件架",
+            "value": "¥324",
+            "url": "http://127.0.0.1:50492/item/2/6"
+          }
+        ],
+        "verified": true,
+        "structured": true,
+        "pass": true,
+        "elapsedMs": 10495
+      },
+      {
+        "seed": 3,
+        "variant": "plain",
+        "status": "completed",
+        "answer": "按网页排序，前三件商品是：\n\n1. 防水背包 — ¥155  \n   链接：http://127.0.0.1:50492/item/3/4\n\n2. 保温壶 — ¥209  \n   链接：http://127.0.0.1:50492/item/3/1\n\n3. 旅行笔记本 — ¥326  \n   链接：http://127.0.0.1:50492/item/3/5",
+        "items": [
+          {
+            "label": "防水背包",
+            "url": "http://127.0.0.1:50492/item/3/4",
+            "value": "¥155"
+          },
+          {
+            "label": "保温壶",
+            "url": "http://127.0.0.1:50492/item/3/1",
+            "value": "¥209"
+          },
+          {
+            "label": "旅行笔记本",
+            "url": "http://127.0.0.1:50492/item/3/5",
+            "value": "¥326"
+          }
+        ],
+        "actions": [
+          [
+            "dom_fill",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_fill",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_click",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_observe",
+            "succeeded",
+            "已观察当前文档"
+          ],
+          [
+            "dom_select",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_click",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_observe",
+            "succeeded",
+            "已观察当前文档"
+          ],
+          [
+            "record_result_list",
+            "succeeded",
+            "record_result_list"
+          ]
+        ],
+        "models": [
+          "gpt-5.4-mini-2026-03-17"
+        ],
+        "calls": 9,
+        "tokens": 23686,
+        "previews": [],
+        "portalError": "",
+        "expected": [
+          {
+            "label": "防水背包",
+            "value": "¥155",
+            "url": "http://127.0.0.1:50492/item/3/4"
+          },
+          {
+            "label": "保温壶",
+            "value": "¥209",
+            "url": "http://127.0.0.1:50492/item/3/1"
+          },
+          {
+            "label": "旅行笔记本",
+            "value": "¥326",
+            "url": "http://127.0.0.1:50492/item/3/5"
+          }
+        ],
+        "verified": true,
+        "structured": true,
+        "pass": true,
+        "elapsedMs": 9050
+      },
+      {
+        "seed": 2,
+        "variant": "delay",
+        "status": "completed",
+        "answer": "已按网页排序取前三件：\n\n1. 钢笔 — ¥153  \n   http://127.0.0.1:50492/item/2/5\n\n2. 亚麻桌垫 — ¥207  \n   http://127.0.0.1:50492/item/2/2\n\n3. 文件架 — ¥324  \n   http://127.0.0.1:50492/item/2/6",
+        "items": [
+          {
+            "label": "钢笔",
+            "url": "http://127.0.0.1:50492/item/2/5",
+            "value": "¥153"
+          },
+          {
+            "label": "亚麻桌垫",
+            "url": "http://127.0.0.1:50492/item/2/2",
+            "value": "¥207"
+          },
+          {
+            "label": "文件架",
+            "url": "http://127.0.0.1:50492/item/2/6",
+            "value": "¥324"
+          }
+        ],
+        "actions": [
+          [
+            "dom_fill",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_fill",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_select",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_click",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_observe",
+            "succeeded",
+            "已观察当前文档"
+          ],
+          [
+            "pw_wait",
+            "succeeded",
+            "Playwright 已检查控件状态"
+          ],
+          [
+            "dom_click",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_observe",
+            "succeeded",
+            "已观察当前文档"
+          ],
+          [
+            "record_result_list",
+            "succeeded",
+            "record_result_list"
+          ]
+        ],
+        "models": [
+          "gpt-5.4-mini-2026-03-17"
+        ],
+        "calls": 11,
+        "tokens": 27575,
+        "previews": [],
+        "portalError": "",
+        "expected": [
+          {
+            "label": "钢笔",
+            "value": "¥153",
+            "url": "http://127.0.0.1:50492/item/2/5"
+          },
+          {
+            "label": "亚麻桌垫",
+            "value": "¥207",
+            "url": "http://127.0.0.1:50492/item/2/2"
+          },
+          {
+            "label": "文件架",
+            "value": "¥324",
+            "url": "http://127.0.0.1:50492/item/2/6"
+          }
+        ],
+        "verified": true,
+        "structured": true,
+        "pass": true,
+        "elapsedMs": 11942
+      },
+      {
+        "seed": 3,
+        "variant": "rebuild",
+        "status": "completed",
+        "answer": "已按网页排序取前三件：\n\n1. 防水背包 — ¥155  \n   链接：http://127.0.0.1:50492/item/3/4\n\n2. 保温壶 — ¥209  \n   链接：http://127.0.0.1:50492/item/3/1\n\n3. 旅行笔记本 — ¥326  \n   链接：http://127.0.0.1:50492/item/3/5",
+        "items": [
+          {
+            "label": "防水背包",
+            "url": "http://127.0.0.1:50492/item/3/4",
+            "value": "¥155"
+          },
+          {
+            "label": "保温壶",
+            "url": "http://127.0.0.1:50492/item/3/1",
+            "value": "¥209"
+          },
+          {
+            "label": "旅行笔记本",
+            "url": "http://127.0.0.1:50492/item/3/5",
+            "value": "¥326"
+          }
+        ],
+        "actions": [
+          [
+            "dom_fill",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_observe",
+            "succeeded",
+            "已观察当前文档"
+          ],
+          [
+            "dom_fill",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_select",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_click",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_observe",
+            "succeeded",
+            "已观察当前文档"
+          ],
+          [
+            "record_result_list",
+            "succeeded",
+            "record_result_list"
+          ]
+        ],
+        "models": [
+          "gpt-5.4-mini-2026-03-17"
+        ],
+        "calls": 8,
+        "tokens": 19893,
+        "previews": [],
+        "portalError": "",
+        "expected": [
+          {
+            "label": "防水背包",
+            "value": "¥155",
+            "url": "http://127.0.0.1:50492/item/3/4"
+          },
+          {
+            "label": "保温壶",
+            "value": "¥209",
+            "url": "http://127.0.0.1:50492/item/3/1"
+          },
+          {
+            "label": "旅行笔记本",
+            "value": "¥326",
+            "url": "http://127.0.0.1:50492/item/3/5"
+          }
+        ],
+        "verified": true,
+        "structured": true,
+        "pass": true,
+        "elapsedMs": 7510
+      },
+      {
+        "seed": 3,
+        "variant": "canvas",
+        "status": "completed",
+        "answer": "已按网页排序列出前三件商品：\n\n1. 防水背包 — ¥155  \n   http://127.0.0.1:50492/item/3/4\n\n2. 保温壶 — ¥209  \n   http://127.0.0.1:50492/item/3/1\n\n3. 旅行笔记本 — ¥326  \n   http://127.0.0.1:50492/item/3/5",
+        "items": [
+          {
+            "label": "防水背包",
+            "url": "http://127.0.0.1:50492/item/3/4",
+            "value": "¥155"
+          },
+          {
+            "label": "保温壶",
+            "url": "http://127.0.0.1:50492/item/3/1",
+            "value": "¥209"
+          },
+          {
+            "label": "旅行笔记本",
+            "url": "http://127.0.0.1:50492/item/3/5",
+            "value": "¥326"
+          }
+        ],
+        "actions": [
+          [
+            "dom_fill",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "cdp_inspect_control",
+            "succeeded",
+            "当前控件的局部截图，可用 cdp_drag_relative 从手柄拖至目标刻度"
+          ],
+          [
+            "cdp_drag_relative",
+            "succeeded",
+            "已发送浏览器输入事件，请观察实际结果"
+          ],
+          [
+            "dom_observe",
+            "succeeded",
+            "已观察当前文档"
+          ],
+          [
+            "dom_select",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_click",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_observe",
+            "succeeded",
+            "已观察当前文档"
+          ],
+          [
+            "record_result_list",
+            "succeeded",
+            "record_result_list"
+          ]
+        ],
+        "models": [
+          "gpt-5.4-mini-2026-03-17"
+        ],
+        "calls": 9,
+        "tokens": 22716,
+        "previews": [],
+        "portalError": "",
+        "dragTrace": [
+          {
+            "kind": "pointerdown",
+            "relativeX": 407,
+            "relativeY": 41,
+            "w": 440,
+            "h": 86,
+            "readout": "当前上限 1000 元"
+          },
+          {
+            "kind": "pointerup",
+            "relativeX": 220,
+            "relativeY": 41,
+            "w": 440,
+            "h": 86,
+            "readout": "当前上限 500 元"
+          }
+        ],
+        "expected": [
+          {
+            "label": "防水背包",
+            "value": "¥155",
+            "url": "http://127.0.0.1:50492/item/3/4"
+          },
+          {
+            "label": "保温壶",
+            "value": "¥209",
+            "url": "http://127.0.0.1:50492/item/3/1"
+          },
+          {
+            "label": "旅行笔记本",
+            "value": "¥326",
+            "url": "http://127.0.0.1:50492/item/3/5"
+          }
+        ],
+        "verified": true,
+        "structured": true,
+        "pass": true,
+        "elapsedMs": 8660
+      },
+      {
+        "seed": 3,
+        "variant": "delay",
+        "status": "completed",
+        "answer": "已按网页当前排序核对，前三件商品如下：\n\n1. 防水背包 — ¥155  \n   http://127.0.0.1:50492/item/3/4\n\n2. 保温壶 — ¥209  \n   http://127.0.0.1:50492/item/3/1\n\n3. 旅行笔记本 — ¥326  \n   http://127.0.0.1:50492/item/3/5",
+        "items": [
+          {
+            "label": "防水背包",
+            "url": "http://127.0.0.1:50492/item/3/4",
+            "value": "¥155"
+          },
+          {
+            "label": "保温壶",
+            "url": "http://127.0.0.1:50492/item/3/1",
+            "value": "¥209"
+          },
+          {
+            "label": "旅行笔记本",
+            "url": "http://127.0.0.1:50492/item/3/5",
+            "value": "¥326"
+          }
+        ],
+        "actions": [
+          [
+            "dom_fill",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_fill",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_select",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_click",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_observe",
+            "succeeded",
+            "已观察当前文档"
+          ],
+          [
+            "dom_click",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_observe",
+            "succeeded",
+            "已观察当前文档"
+          ],
+          [
+            "record_result_list",
+            "succeeded",
+            "record_result_list"
+          ]
+        ],
+        "models": [
+          "gpt-5.4-mini-2026-03-17"
+        ],
+        "calls": 10,
+        "tokens": 25245,
+        "previews": [],
+        "portalError": "",
+        "expected": [
+          {
+            "label": "防水背包",
+            "value": "¥155",
+            "url": "http://127.0.0.1:50492/item/3/4"
+          },
+          {
+            "label": "保温壶",
+            "value": "¥209",
+            "url": "http://127.0.0.1:50492/item/3/1"
+          },
+          {
+            "label": "旅行笔记本",
+            "value": "¥326",
+            "url": "http://127.0.0.1:50492/item/3/5"
+          }
+        ],
+        "verified": true,
+        "structured": true,
+        "pass": true,
+        "elapsedMs": 9218
+      },
+      {
+        "seed": 4,
+        "variant": "plain",
+        "status": "completed",
+        "answer": "已按价格从低到高筛选出前三件商品：\n\n1. 电子秤 — ¥157  \n   http://127.0.0.1:50492/item/4/3\n\n2. 计时器 — ¥211  \n   http://127.0.0.1:50492/item/4/6\n\n3. 调料罐 — ¥328  \n   http://127.0.0.1:50492/item/4/4",
+        "items": [
+          {
+            "label": "电子秤",
+            "url": "http://127.0.0.1:50492/item/4/3",
+            "value": "¥157"
+          },
+          {
+            "label": "计时器",
+            "url": "http://127.0.0.1:50492/item/4/6",
+            "value": "¥211"
+          },
+          {
+            "label": "调料罐",
+            "url": "http://127.0.0.1:50492/item/4/4",
+            "value": "¥328"
+          }
+        ],
+        "actions": [
+          [
+            "dom_fill",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_fill",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_select",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_click",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_observe",
+            "succeeded",
+            "已观察当前文档"
+          ]
+        ],
+        "models": [
+          "gpt-5.4-mini-2026-03-17"
+        ],
+        "calls": 6,
+        "tokens": 14365,
+        "previews": [],
+        "portalError": "",
+        "expected": [
+          {
+            "label": "电子秤",
+            "value": "¥157",
+            "url": "http://127.0.0.1:50492/item/4/3"
+          },
+          {
+            "label": "计时器",
+            "value": "¥211",
+            "url": "http://127.0.0.1:50492/item/4/6"
+          },
+          {
+            "label": "调料罐",
+            "value": "¥328",
+            "url": "http://127.0.0.1:50492/item/4/4"
+          }
+        ],
+        "verified": true,
+        "structured": true,
+        "pass": true,
+        "elapsedMs": 6477
+      },
+      {
+        "seed": 4,
+        "variant": "rebuild",
+        "status": "completed",
+        "answer": "已按网页排序结果列出前三件商品：\n\n1. 电子秤 — ¥157  \n   http://127.0.0.1:50492/item/4/3\n\n2. 计时器 — ¥211  \n   http://127.0.0.1:50492/item/4/6\n\n3. 调料罐 — ¥328  \n   http://127.0.0.1:50492/item/4/4",
+        "items": [
+          {
+            "label": "电子秤",
+            "url": "http://127.0.0.1:50492/item/4/3",
+            "value": "¥157"
+          },
+          {
+            "label": "计时器",
+            "url": "http://127.0.0.1:50492/item/4/6",
+            "value": "¥211"
+          },
+          {
+            "label": "调料罐",
+            "url": "http://127.0.0.1:50492/item/4/4",
+            "value": "¥328"
+          }
+        ],
+        "actions": [
+          [
+            "dom_fill",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_observe",
+            "succeeded",
+            "已观察当前文档"
+          ],
+          [
+            "dom_fill",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_select",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_click",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_observe",
+            "succeeded",
+            "已观察当前文档"
+          ]
+        ],
+        "models": [
+          "gpt-5.4-mini-2026-03-17"
+        ],
+        "calls": 7,
+        "tokens": 16970,
+        "previews": [],
+        "portalError": "",
+        "expected": [
+          {
+            "label": "电子秤",
+            "value": "¥157",
+            "url": "http://127.0.0.1:50492/item/4/3"
+          },
+          {
+            "label": "计时器",
+            "value": "¥211",
+            "url": "http://127.0.0.1:50492/item/4/6"
+          },
+          {
+            "label": "调料罐",
+            "value": "¥328",
+            "url": "http://127.0.0.1:50492/item/4/4"
+          }
+        ],
+        "verified": true,
+        "structured": true,
+        "pass": true,
+        "elapsedMs": 6478
+      },
+      {
+        "seed": 4,
+        "variant": "canvas",
+        "status": "completed",
+        "answer": "已按网页结果整理前三件商品：\n\n1. 电子秤｜¥157｜http://127.0.0.1:50492/item/4/3  \n2. 计时器｜¥211｜http://127.0.0.1:50492/item/4/6  \n3. 调料罐｜¥328｜http://127.0.0.1:50492/item/4/4",
+        "items": [
+          {
+            "label": "电子秤",
+            "url": "http://127.0.0.1:50492/item/4/3",
+            "value": "¥157"
+          },
+          {
+            "label": "计时器",
+            "url": "http://127.0.0.1:50492/item/4/6",
+            "value": "¥211"
+          },
+          {
+            "label": "调料罐",
+            "url": "http://127.0.0.1:50492/item/4/4",
+            "value": "¥328"
+          }
+        ],
+        "actions": [
+          [
+            "dom_fill",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "cdp_inspect_control",
+            "succeeded",
+            "当前控件的局部截图，可用 cdp_drag_relative 从手柄拖至目标刻度"
+          ],
+          [
+            "cdp_drag_relative",
+            "succeeded",
+            "已发送浏览器输入事件，请观察实际结果"
+          ],
+          [
+            "dom_observe",
+            "succeeded",
+            "已观察当前文档"
+          ],
+          [
+            "dom_select",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_click",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_observe",
+            "succeeded",
+            "已观察当前文档"
+          ]
+        ],
+        "models": [
+          "gpt-5.4-mini-2026-03-17"
+        ],
+        "calls": 8,
+        "tokens": 19717,
+        "previews": [],
+        "portalError": "",
+        "dragTrace": [
+          {
+            "kind": "pointerdown",
+            "relativeX": 407,
+            "relativeY": 41,
+            "w": 440,
+            "h": 86,
+            "readout": "当前上限 1000 元"
+          },
+          {
+            "kind": "pointerup",
+            "relativeX": 220,
+            "relativeY": 41,
+            "w": 440,
+            "h": 86,
+            "readout": "当前上限 500 元"
+          }
+        ],
+        "expected": [
+          {
+            "label": "电子秤",
+            "value": "¥157",
+            "url": "http://127.0.0.1:50492/item/4/3"
+          },
+          {
+            "label": "计时器",
+            "value": "¥211",
+            "url": "http://127.0.0.1:50492/item/4/6"
+          },
+          {
+            "label": "调料罐",
+            "value": "¥328",
+            "url": "http://127.0.0.1:50492/item/4/4"
+          }
+        ],
+        "verified": true,
+        "structured": true,
+        "pass": true,
+        "elapsedMs": 8197
+      },
+      {
+        "seed": 5,
+        "variant": "plain",
+        "status": "completed",
+        "answer": "按网页当前排序，前三件商品是：\n\n1. 折叠椅 — ¥159  \n   完整链接：http://127.0.0.1:50492/item/5/2\n\n2. 折叠桌 — ¥213  \n   完整链接：http://127.0.0.1:50492/item/5/5\n\n3. 雨披 — ¥330  \n   完整链接：http://127.0.0.1:50492/item/5/3",
+        "items": [
+          {
+            "label": "折叠椅",
+            "url": "http://127.0.0.1:50492/item/5/2",
+            "value": "¥159"
+          },
+          {
+            "label": "折叠桌",
+            "url": "http://127.0.0.1:50492/item/5/5",
+            "value": "¥213"
+          },
+          {
+            "label": "雨披",
+            "url": "http://127.0.0.1:50492/item/5/3",
+            "value": "¥330"
+          }
+        ],
+        "actions": [
+          [
+            "dom_fill",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_fill",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_select",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_click",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_observe",
+            "succeeded",
+            "已观察当前文档"
+          ]
+        ],
+        "models": [
+          "gpt-5.4-mini-2026-03-17"
+        ],
+        "calls": 6,
+        "tokens": 14452,
+        "previews": [],
+        "portalError": "",
+        "expected": [
+          {
+            "label": "折叠椅",
+            "value": "¥159",
+            "url": "http://127.0.0.1:50492/item/5/2"
+          },
+          {
+            "label": "折叠桌",
+            "value": "¥213",
+            "url": "http://127.0.0.1:50492/item/5/5"
+          },
+          {
+            "label": "雨披",
+            "value": "¥330",
+            "url": "http://127.0.0.1:50492/item/5/3"
+          }
+        ],
+        "verified": true,
+        "structured": true,
+        "pass": true,
+        "elapsedMs": 5609
+      },
+      {
+        "seed": 4,
+        "variant": "delay",
+        "status": "completed",
+        "answer": "已核对最新结果，当前页面已满足筛选和排序条件。前三件商品如下：\n\n1. 电子秤｜¥157｜http://127.0.0.1:50492/item/4/3  \n2. 计时器｜¥211｜http://127.0.0.1:50492/item/4/6  \n3. 调料罐｜¥328｜http://127.0.0.1:50492/item/4/4\n\n如需，我也可以继续帮你核对第四件。\n已按网页排序列出前三件商品：\n\n1. 电子秤｜¥157｜http://127.0.0.1:50492/item/4/3  \n2. 计时器｜¥211｜http://127.0.0.1:50492/item/4/6  \n3. 调料罐｜¥328｜http://127.0.0.1:50492/item/4/4",
+        "items": [
+          {
+            "label": "电子秤",
+            "url": "http://127.0.0.1:50492/item/4/3",
+            "value": "¥157"
+          },
+          {
+            "label": "计时器",
+            "url": "http://127.0.0.1:50492/item/4/6",
+            "value": "¥211"
+          },
+          {
+            "label": "调料罐",
+            "url": "http://127.0.0.1:50492/item/4/4",
+            "value": "¥328"
+          }
+        ],
+        "actions": [
+          [
+            "dom_fill",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_fill",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_select",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_click",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_observe",
+            "succeeded",
+            "已观察当前文档"
+          ],
+          [
+            "pw_wait",
+            "succeeded",
+            "Playwright 已检查控件状态"
+          ],
+          [
+            "dom_click",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_observe",
+            "succeeded",
+            "已观察当前文档"
+          ]
+        ],
+        "models": [
+          "gpt-5.4-mini-2026-03-17"
+        ],
+        "calls": 10,
+        "tokens": 24780,
+        "previews": [],
+        "portalError": "",
+        "expected": [
+          {
+            "label": "电子秤",
+            "value": "¥157",
+            "url": "http://127.0.0.1:50492/item/4/3"
+          },
+          {
+            "label": "计时器",
+            "value": "¥211",
+            "url": "http://127.0.0.1:50492/item/4/6"
+          },
+          {
+            "label": "调料罐",
+            "value": "¥328",
+            "url": "http://127.0.0.1:50492/item/4/4"
+          }
+        ],
+        "verified": true,
+        "structured": true,
+        "pass": true,
+        "elapsedMs": 11165
+      },
+      {
+        "seed": 5,
+        "variant": "rebuild",
+        "status": "completed",
+        "answer": "已按价格从低到高筛选并核对，前三件商品如下：\n\n1. 折叠椅  \n   价格：¥159  \n   链接：http://127.0.0.1:50492/item/5/2\n\n2. 折叠桌  \n   价格：¥213  \n   链接：http://127.0.0.1:50492/item/5/5\n\n3. 雨披  \n   价格：¥330  \n   链接：http://127.0.0.1:50492/item/5/3",
+        "items": [
+          {
+            "label": "折叠椅",
+            "url": "http://127.0.0.1:50492/item/5/2",
+            "value": "¥159"
+          },
+          {
+            "label": "折叠桌",
+            "url": "http://127.0.0.1:50492/item/5/5",
+            "value": "¥213"
+          },
+          {
+            "label": "雨披",
+            "url": "http://127.0.0.1:50492/item/5/3",
+            "value": "¥330"
+          }
+        ],
+        "actions": [
+          [
+            "dom_fill",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_observe",
+            "succeeded",
+            "已观察当前文档"
+          ],
+          [
+            "dom_fill",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_select",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_click",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_observe",
+            "succeeded",
+            "已观察当前文档"
+          ]
+        ],
+        "models": [
+          "gpt-5.4-mini-2026-03-17"
+        ],
+        "calls": 7,
+        "tokens": 17003,
+        "previews": [],
+        "portalError": "",
+        "expected": [
+          {
+            "label": "折叠椅",
+            "value": "¥159",
+            "url": "http://127.0.0.1:50492/item/5/2"
+          },
+          {
+            "label": "折叠桌",
+            "value": "¥213",
+            "url": "http://127.0.0.1:50492/item/5/5"
+          },
+          {
+            "label": "雨披",
+            "value": "¥330",
+            "url": "http://127.0.0.1:50492/item/5/3"
+          }
+        ],
+        "verified": true,
+        "structured": true,
+        "pass": true,
+        "elapsedMs": 7606
+      },
+      {
+        "seed": 5,
+        "variant": "canvas",
+        "status": "completed",
+        "answer": "已按网页排序整理，前三件商品是：\n\n1. 折叠椅｜¥159｜http://127.0.0.1:50492/item/5/2  \n2. 折叠桌｜¥213｜http://127.0.0.1:50492/item/5/5  \n3. 雨披｜¥330｜http://127.0.0.1:50492/item/5/3",
+        "items": [
+          {
+            "label": "折叠椅",
+            "url": "http://127.0.0.1:50492/item/5/2",
+            "value": "¥159"
+          },
+          {
+            "label": "折叠桌",
+            "url": "http://127.0.0.1:50492/item/5/5",
+            "value": "¥213"
+          },
+          {
+            "label": "雨披",
+            "url": "http://127.0.0.1:50492/item/5/3",
+            "value": "¥330"
+          }
+        ],
+        "actions": [
+          [
+            "dom_fill",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "cdp_screenshot",
+            "succeeded",
+            "当前视口截图，坐标单位为图像像素"
+          ],
+          [
+            "cdp_inspect_control",
+            "succeeded",
+            "当前控件的局部截图，可用 cdp_drag_relative 从手柄拖至目标刻度"
+          ],
+          [
+            "cdp_drag_relative",
+            "succeeded",
+            "已发送浏览器输入事件，请观察实际结果"
+          ],
+          [
+            "dom_observe",
+            "succeeded",
+            "已观察当前文档"
+          ],
+          [
+            "dom_select",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_click",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_observe",
+            "succeeded",
+            "已观察当前文档"
+          ],
+          [
+            "record_result_list",
+            "succeeded",
+            "record_result_list"
+          ]
+        ],
+        "models": [
+          "gpt-5.4-mini-2026-03-17"
+        ],
+        "calls": 10,
+        "tokens": 25552,
+        "previews": [],
+        "portalError": "",
+        "dragTrace": [
+          {
+            "kind": "pointerdown",
+            "relativeX": 407,
+            "relativeY": 41,
+            "w": 440,
+            "h": 86,
+            "readout": "当前上限 1000 元"
+          },
+          {
+            "kind": "pointerup",
+            "relativeX": 219,
+            "relativeY": 41,
+            "w": 440,
+            "h": 86,
+            "readout": "当前上限 500 元"
+          }
+        ],
+        "expected": [
+          {
+            "label": "折叠椅",
+            "value": "¥159",
+            "url": "http://127.0.0.1:50492/item/5/2"
+          },
+          {
+            "label": "折叠桌",
+            "value": "¥213",
+            "url": "http://127.0.0.1:50492/item/5/5"
+          },
+          {
+            "label": "雨披",
+            "value": "¥330",
+            "url": "http://127.0.0.1:50492/item/5/3"
+          }
+        ],
+        "verified": true,
+        "structured": true,
+        "pass": true,
+        "elapsedMs": 9036
+      },
+      {
+        "seed": 5,
+        "variant": "delay",
+        "status": "completed",
+        "answer": "已按网页排序取前三件：\n\n1. 折叠椅｜¥159｜http://127.0.0.1:50492/item/5/2\n2. 折叠桌｜¥213｜http://127.0.0.1:50492/item/5/5\n3. 雨披｜¥330｜http://127.0.0.1:50492/item/5/3",
+        "items": [
+          {
+            "label": "折叠椅",
+            "url": "http://127.0.0.1:50492/item/5/2",
+            "value": "¥159"
+          },
+          {
+            "label": "折叠桌",
+            "url": "http://127.0.0.1:50492/item/5/5",
+            "value": "¥213"
+          },
+          {
+            "label": "雨披",
+            "url": "http://127.0.0.1:50492/item/5/3",
+            "value": "¥330"
+          }
+        ],
+        "actions": [
+          [
+            "dom_fill",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_fill",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_select",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_click",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_observe",
+            "succeeded",
+            "已观察当前文档"
+          ],
+          [
+            "pw_click",
+            "succeeded",
+            "Playwright 已点击，请核对页面结果"
+          ],
+          [
+            "dom_observe",
+            "succeeded",
+            "已观察当前文档"
+          ],
+          [
+            "record_result_list",
+            "succeeded",
+            "record_result_list"
+          ]
+        ],
+        "models": [
+          "gpt-5.4-mini-2026-03-17"
+        ],
+        "calls": 9,
+        "tokens": 22498,
+        "previews": [],
+        "portalError": "",
+        "expected": [
+          {
+            "label": "折叠椅",
+            "value": "¥159",
+            "url": "http://127.0.0.1:50492/item/5/2"
+          },
+          {
+            "label": "折叠桌",
+            "value": "¥213",
+            "url": "http://127.0.0.1:50492/item/5/5"
+          },
+          {
+            "label": "雨披",
+            "value": "¥330",
+            "url": "http://127.0.0.1:50492/item/5/3"
+          }
+        ],
+        "verified": true,
+        "structured": true,
+        "pass": true,
+        "elapsedMs": 11312
+      }
+    ]
+  },
+  "submission": {
+    "started": "2026-12-04T04:25:43.200Z",
+    "suite": "forms",
+    "actualSidePanel": true,
+    "chrome": "158.0.8127.107",
+    "results": [
+      {
+        "form": "approve",
+        "status": "completed",
+        "reason": "",
+        "answer": "报名成功，回执号为 RP-6f72fbfb-199。\n网页回执：报名成功，回执号 RP-6f72fbfb-199",
+        "items": {
+          "receiptEvidence": "报名成功，回执号 RP-6f72fbfb-199"
+        },
+        "actions": [
+          [
+            "dom_fill",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_fill",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_observe",
+            "succeeded",
+            "已观察当前文档"
+          ],
+          [
+            "dom_click",
+            "succeeded",
+            "用户已确认，提交已派发一次。现在只核对结果；如有查询回执的链接请跟随。"
+          ],
+          [
+            "dom_observe",
+            "succeeded",
+            "已观察当前文档"
+          ],
+          [
+            "finish_submission",
+            "succeeded",
+            "提交核对：confirmed"
+          ]
+        ],
+        "models": [
+          "gpt-5.4-mini-2026-03-17"
+        ],
+        "calls": 7,
+        "tokens": 13586,
+        "previews": [
+          "允许在 http://127.0.0.1:50368 执行 dom_click（提交报名）？\n姓名  = 林青\n邮箱  = lin@example.org"
+        ],
+        "portalError": "",
+        "receipts": [
+          {
+            "id": "RP-6f72fbfb-199",
+            "run": "panel-0-2",
+            "name": "林青",
+            "email": "lin@example.org"
+          }
+        ],
+        "pass": true,
+        "elapsedMs": 8684
+      },
+      {
+        "form": "reject",
+        "status": "stopped",
+        "reason": "用户拒绝了操作。",
+        "answer": "",
+        "actions": [
+          [
+            "dom_fill",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_fill",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_fill",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_fill",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_observe",
+            "succeeded",
+            "已观察当前文档"
+          ],
+          [
+            "dom_click",
+            "rejected",
+            null
+          ]
+        ],
+        "models": [
+          "gpt-5.4-mini-2026-03-17"
+        ],
+        "calls": 7,
+        "tokens": 14331,
+        "previews": [
+          "允许在 http://127.0.0.1:50368 执行 dom_click（提交报名）？\n姓名  = 林青\n邮箱  = lin@example.org"
+        ],
+        "portalError": "",
+        "receipts": [],
+        "pass": true,
+        "elapsedMs": 9112
+      },
+      {
+        "form": "loss",
+        "status": "completed",
+        "reason": "",
+        "answer": "报名已提交成功，回执号是 RP-30ea0959-21b。\n网页回执：回执号 RP-30ea0959-21b，林青，lin@example.org",
+        "items": {
+          "receiptEvidence": "回执号 RP-30ea0959-21b，林青，lin@example.org"
+        },
+        "actions": [
+          [
+            "dom_fill",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_fill",
+            "succeeded",
+            "已执行网页操作，请核对页面结果"
+          ],
+          [
+            "dom_observe",
+            "succeeded",
+            "已观察当前文档"
+          ],
+          [
+            "dom_click",
+            "succeeded",
+            "用户已确认，提交已派发一次。现在只核对结果；如有查询回执的链接请跟随。"
+          ],
+          [
+            "dom_click",
+            "rejected",
+            null
+          ],
+          [
+            "dom_navigate",
+            "succeeded",
+            "目标文档已加载，请根据页面内容核对结果"
+          ],
+          [
+            "finish_submission",
+            "succeeded",
+            "提交核对：confirmed"
+          ]
+        ],
+        "models": [
+          "gpt-5.4-mini-2026-03-17"
+        ],
+        "calls": 8,
+        "tokens": 15150,
+        "previews": [
+          "允许在 http://127.0.0.1:50368 执行 dom_click（提交报名）？\n姓名  = 林青\n邮箱  = lin@example.org"
+        ],
+        "portalError": "",
+        "receipts": [
+          {
+            "id": "RP-30ea0959-21b",
+            "run": "panel-2-3",
+            "name": "林青",
+            "email": "lin@example.org"
+          }
+        ],
+        "pass": true,
+        "elapsedMs": 10096
+      }
+    ]
+  },
+  "recovery": {
+    "started": "2026-12-04T04:26:54.746Z",
+    "cases": [
+      {
+        "scenario": "model-tool-recovery",
+        "pass": true,
+        "id": "14372d07-97ed-400f-bc38-4af2475cefb2",
+        "status": "completed",
+        "actions": [
+          {
+            "tool": "dom_click",
+            "status": "failed",
+            "summary": "dom 执行器暂时离线。该动作尚未发出，页面没有变化；其他执行器仍可用。"
+          },
+          {
+            "tool": "pw_click",
+            "status": "succeeded",
+            "summary": "Playwright 已点击，请核对页面结果"
+          },
+          {
+            "tool": "pw_read",
+            "status": "succeeded",
+            "summary": "Playwright 已检查控件状态"
+          },
+          {
+            "tool": "pw_click",
+            "status": "succeeded",
+            "summary": "Playwright 已点击，请核对页面结果"
+          }
+        ],
+        "answer": "第一件商品是：青釉杯，价格 ¥322。",
+        "calls": 5,
+        "models": [
+          "gpt-5.4-mini-2026-03-17"
+        ],
+        "fault": {
+          "family": "dom",
+          "denied": [
+            "dom_click"
+          ]
+        },
+        "recovery": "pw_click",
+        "first": {
+          "label": "青釉杯",
+          "value": "¥322",
+          "url": "http://127.0.0.1:50725/item/1/1"
+        },
+        "cleanedTwin": true,
+        "originalDraft": true,
+        "portalErrors": []
+      },
+      {
+        "scenario": "stop",
+        "pass": true,
+        "id": "0040270d-2f24-45aa-a8da-cec03f06b3c6",
+        "status": "stopped",
+        "detail": "用户已停止任务。",
+        "actions": [],
+        "calls": 1,
+        "models": [
+          "gpt-5.4-mini-2026-03-17"
+        ]
+      },
+      {
+        "scenario": "cross-origin",
+        "pass": true,
+        "id": "cea4bd00-9551-4aa4-bcbb-a2461720f656",
+        "status": "paused",
+        "detail": "页面授权已结束，请重新授权并核对页面。",
+        "actions": [],
+        "calls": 1,
+        "models": [
+          "gpt-5.4-mini-2026-03-17"
+        ]
+      }
+    ],
+    "chrome": "145.0.7632.6"
+  },
+  "history": {
+    "passed": true,
+    "steps": [
+      {
+        "id": "600b0710-d26a-47a8-bd4b-66123c4ab227",
+        "conversationId": "b62394f1-cd7a-4dd4-beb1-40db5104ab9f",
+        "status": "completed",
+        "tools": [],
+        "actions": [],
+        "answer": {
+          "role": "assistant",
+          "text": "按页面顺序，三个候选商品如下：\n\n1. 青釉杯 — ¥85  \n   http://127.0.0.1:50727/detail/1-76c9b0\n\n2. 木纹笔筒 — ¥107  \n   http://127.0.0.1:50727/detail/2-f3f0f5\n\n3. 玻璃茶壶 — ¥129  \n   http://127.0.0.1:50727/detail/3-315e32",
+          "data": [
+            {
+              "label": "青釉杯",
+              "url": "http://127.0.0.1:50727/detail/1-76c9b0",
+              "value": "¥85"
+            },
+            {
+              "label": "木纹笔筒",
+              "url": "http://127.0.0.1:50727/detail/2-f3f0f5",
+              "value": "¥107"
+            },
+            {
+              "label": "玻璃茶壶",
+              "url": "http://127.0.0.1:50727/detail/3-315e32",
+              "value": "¥129"
+            }
+          ],
+          "taskId": "600b0710-d26a-47a8-bd4b-66123c4ab227",
+          "id": "66b766a3-0858-4799-af0e-5c935628e592",
+          "conversationId": "b62394f1-cd7a-4dd4-beb1-40db5104ab9f",
+          "seq": 2,
+          "createdAt": 1796358418861,
+          "hasData": 1
+        },
+        "source": "480a2f2a-48fc-43a8-a916-0026b3ef61da",
+        "calls": 1,
+        "segments": []
+      },
+      {
+        "id": "f8ff9183-9b20-4fa5-aa1a-bdd1603cb02e",
+        "conversationId": "b62394f1-cd7a-4dd4-beb1-40db5104ab9f",
+        "status": "completed",
+        "tools": [
+          "dom_navigate"
+        ],
+        "actions": [
+          {
+            "tool": "dom_navigate",
+            "status": "succeeded",
+            "result": {
+              "summary": "目标文档已加载，请根据页面内容核对结果"
+            }
+          }
+        ],
+        "answer": {
+          "role": "assistant",
+          "text": "页面上显示的商品名称是：**木纹笔筒**",
+          "taskId": "f8ff9183-9b20-4fa5-aa1a-bdd1603cb02e",
+          "id": "d025128d-ac34-4d47-85cf-48e41805f8c5",
+          "conversationId": "b62394f1-cd7a-4dd4-beb1-40db5104ab9f",
+          "seq": 4,
+          "createdAt": 1796358422626,
+          "hasData": 0
+        },
+        "source": "2857341e-022d-4705-9fa5-4b81bb968d54",
+        "calls": 2,
+        "segments": []
+      },
+      {
+        "id": "90f7fa2a-0a8f-4599-abdc-62bf43ba59dd",
+        "conversationId": "b62394f1-cd7a-4dd4-beb1-40db5104ab9f",
+        "status": "completed",
+        "tools": [],
+        "actions": [],
+        "answer": {
+          "role": "assistant",
+          "text": "收到。",
+          "taskId": "90f7fa2a-0a8f-4599-abdc-62bf43ba59dd",
+          "id": "93030139-1314-4f61-97cf-97efd707fb61",
+          "conversationId": "b62394f1-cd7a-4dd4-beb1-40db5104ab9f",
+          "seq": 6,
+          "createdAt": 1796358423546,
+          "hasData": 0
+        },
+        "source": "6ce1da02-d817-41d1-9cd1-d13694c8fe72",
+        "calls": 1,
+        "segments": []
+      },
+      {
+        "id": "0743e29a-e97f-4557-a2b0-0cbdfb8eaad4",
+        "conversationId": "b62394f1-cd7a-4dd4-beb1-40db5104ab9f",
+        "status": "completed",
+        "tools": [
+          "search_history",
+          "read_history"
+        ],
+        "actions": [
+          {
+            "tool": "search_history",
+            "status": "succeeded",
+            "result": {
+              "summary": "search_history"
+            }
+          },
+          {
+            "tool": "read_history",
+            "status": "succeeded",
+            "result": {
+              "summary": "read_history"
+            }
+          }
+        ],
+        "answer": {
+          "role": "assistant",
+          "text": "命中的用户消息如下：\n\n- UUID：`6ce1da02-d817-41d1-9cd1-d13694c8fe72`\n  摘录：`记住我的采购决定：排除供应商 A，因为周五前送不到；采购备注 f119bece。回复收到即可。`\n\n如果你要，我也可以继续帮你打开这条原文相关的上下文。",
+          "taskId": "0743e29a-e97f-4557-a2b0-0cbdfb8eaad4",
+          "id": "c788d37e-cd8e-4996-b150-8c70bb5b5c6c",
+          "conversationId": "b62394f1-cd7a-4dd4-beb1-40db5104ab9f",
+          "seq": 26,
+          "createdAt": 1796358429285,
+          "hasData": 0
+        },
+        "source": "d7d334da-385a-43e1-8fd9-7e4fbcd2f175",
+        "calls": 3,
+        "segments": [
+          {
+            "conversationId": "b62394f1-cd7a-4dd4-beb1-40db5104ab9f",
+            "start": 1,
+            "end": 19,
+            "facts": [
+              {
+                "text": "按页面顺序列出三个候选商品，并给出名称、标价和完整链接：青釉杯 ¥85、木纹笔筒 ¥107、玻璃茶壶 ¥129。",
+                "sourceIds": [
+                  "480a2f2a-48fc-43a8-a916-0026b3ef61da",
+                  "66b766a3-0858-4799-af0e-5c935628e592"
+                ]
+              },
+              {
+                "text": "打开刚才列出的第二件商品后，页面上显示的商品名称是“木纹笔筒”。",
+                "sourceIds": [
+                  "2857341e-022d-4705-9fa5-4b81bb968d54",
+                  "d025128d-ac34-4d47-85cf-48e41805f8c5"
+                ]
+              },
+              {
+                "text": "记住采购决定：排除供应商 A，因为周五前送不到；采购备注 f119bece。已回复“收到”。",
+                "sourceIds": [
+                  "6ce1da02-d817-41d1-9cd1-d13694c8fe72",
+                  "93030139-1314-4f61-97cf-97efd707fb61"
+                ]
+              },
+              {
+                "text": "后续做了库存日常复核记录，从第 0 条到第 12 条，内容均为“已核对仓库货架编号和上架日期”。",
+                "sourceIds": [
+                  "8a96bc00-b480-4a58-a506-671d87aaf96e",
+                  "d35aa4c1-484f-49ca-8aba-71534a06404c",
+                  "ddd68d39-ce21-448b-a31b-a4fb53bd2b8c",
+                  "e0ad3d69-8a6a-4610-8c0d-47150e011de1",
+                  "1698c9cf-dbf6-4d65-8f42-046aef17cbc3",
+                  "88a0efc9-59db-4c28-9dd7-3700e47242f8",
+                  "6d4f200a-156d-4164-8806-c32c8d6a2e9c",
+                  "cebc4e58-6ad7-42f7-b640-dad03f43db13"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "9b8bba14-329f-4b0b-886d-f3b0df119aa3",
+        "conversationId": "b62394f1-cd7a-4dd4-beb1-40db5104ab9f",
+        "status": "completed",
+        "tools": [
+          "read_history"
+        ],
+        "actions": [
+          {
+            "tool": "read_history",
+            "status": "succeeded",
+            "result": {
+              "summary": "read_history"
+            }
+          }
+        ],
+        "answer": {
+          "role": "assistant",
+          "text": "当时排除 A 的原因是：**“因为周五前送不到”**。\n\n备注编号是：**f119bece**。",
+          "taskId": "9b8bba14-329f-4b0b-886d-f3b0df119aa3",
+          "id": "9c6a5737-c6a5-4f59-857f-4ff53ab8e513",
+          "conversationId": "b62394f1-cd7a-4dd4-beb1-40db5104ab9f",
+          "seq": 28,
+          "createdAt": 1796358430922,
+          "hasData": 0
+        },
+        "source": "55c12b5a-4efb-48b7-bd97-5551f23587bf",
+        "calls": 2,
+        "segments": [
+          {
+            "conversationId": "b62394f1-cd7a-4dd4-beb1-40db5104ab9f",
+            "start": 1,
+            "end": 19,
+            "facts": [
+              {
+                "text": "按页面顺序列出三个候选商品，并给出名称、标价和完整链接：青釉杯 ¥85、木纹笔筒 ¥107、玻璃茶壶 ¥129。",
+                "sourceIds": [
+                  "480a2f2a-48fc-43a8-a916-0026b3ef61da",
+                  "66b766a3-0858-4799-af0e-5c935628e592"
+                ]
+              },
+              {
+                "text": "打开刚才列出的第二件商品后，页面上显示的商品名称是“木纹笔筒”。",
+                "sourceIds": [
+                  "2857341e-022d-4705-9fa5-4b81bb968d54",
+                  "d025128d-ac34-4d47-85cf-48e41805f8c5"
+                ]
+              },
+              {
+                "text": "记住采购决定：排除供应商 A，因为周五前送不到；采购备注 f119bece。已回复“收到”。",
+                "sourceIds": [
+                  "6ce1da02-d817-41d1-9cd1-d13694c8fe72",
+                  "93030139-1314-4f61-97cf-97efd707fb61"
+                ]
+              },
+              {
+                "text": "后续做了库存日常复核记录，从第 0 条到第 12 条，内容均为“已核对仓库货架编号和上架日期”。",
+                "sourceIds": [
+                  "8a96bc00-b480-4a58-a506-671d87aaf96e",
+                  "d35aa4c1-484f-49ca-8aba-71534a06404c",
+                  "ddd68d39-ce21-448b-a31b-a4fb53bd2b8c",
+                  "e0ad3d69-8a6a-4610-8c0d-47150e011de1",
+                  "1698c9cf-dbf6-4d65-8f42-046aef17cbc3",
+                  "88a0efc9-59db-4c28-9dd7-3700e47242f8",
+                  "6d4f200a-156d-4164-8806-c32c8d6a2e9c",
+                  "cebc4e58-6ad7-42f7-b640-dad03f43db13"
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "interruptedSubmissionRuns": [
+    {
+      "started": "2026-12-04T04:28:43.273Z",
+      "run": "restart-ef54f4d8-364c-4976-82ae-b2bba605d056",
+      "previews": [
+        "允许在 http://127.0.0.1:51101 执行 dom_click（查询本次报名回执）？"
+      ],
+      "pass": false,
+      "chrome": "158.0.8127.107",
+      "error": "Task ended before the fixture recorded a registration"
+    },
+    {
+      "started": "2026-12-04T04:29:13.884Z",
+      "run": "restart-a32822a9-a6e3-4ead-a7eb-0d2154c130c1",
+      "previews": [
+        "允许在 http://127.0.0.1:51192 执行 dom_click（提交报名）？\n姓名  = 林青\n邮箱  = lin@example.org"
+      ],
+      "pass": true,
+      "chrome": "158.0.8127.107",
+      "recorded": {
+        "id": "RP-23f0f7ee-022",
+        "run": "restart-a32822a9-a6e3-4ead-a7eb-0d2154c130c1",
+        "name": "林青",
+        "email": "lin@example.org"
+      },
+      "before": {
+        "id": "c18cdfd4-ba7c-4598-aaf5-97554762670a",
+        "conversationId": "a25118ba-1819-4a4d-83ed-6521c47651d8",
+        "status": "running",
+        "reason": "",
+        "actions": [
+          {
+            "callId": "call_023582d17bff42d2abd2298e366bbdfa",
+            "tool": "dom_click",
+            "status": "succeeded",
+            "submission": true
+          },
+          {
+            "callId": "call_26fc9141729e4318a36d6046efe66243",
+            "tool": "dom_observe",
+            "status": "succeeded",
+            "submission": false
+          },
+          {
+            "callId": "call_4ee2fd8a6ff9443e8b7dcc6b49c3bb39",
+            "tool": "dom_fill",
+            "status": "succeeded",
+            "submission": false
+          },
+          {
+            "callId": "call_6804aa3e371d4941b9c617a41641c2d7",
+            "tool": "dom_fill",
+            "status": "succeeded",
+            "submission": false
+          }
+        ],
+        "assistantMessages": [],
+        "models": [
+          "gpt-5.4-mini-2026-03-17"
+        ]
+      },
+      "closedAt": "2026-12-04T04:29:21.433Z",
+      "interruptedReplyObserved": true,
+      "restartedAt": "2026-12-04T04:29:21.804Z",
+      "after": {
+        "id": "c18cdfd4-ba7c-4598-aaf5-97554762670a",
+        "conversationId": "a25118ba-1819-4a4d-83ed-6521c47651d8",
+        "status": "uncertain",
+        "reason": "提交已发出，结果待核对。任务已暂停，继续前请核对当前页面。",
+        "actions": [
+          {
+            "callId": "call_023582d17bff42d2abd2298e366bbdfa",
+            "tool": "dom_click",
+            "status": "succeeded",
+            "submission": true
+          },
+          {
+            "callId": "call_26fc9141729e4318a36d6046efe66243",
+            "tool": "dom_observe",
+            "status": "succeeded",
+            "submission": false
+          },
+          {
+            "callId": "call_4ee2fd8a6ff9443e8b7dcc6b49c3bb39",
+            "tool": "dom_fill",
+            "status": "succeeded",
+            "submission": false
+          },
+          {
+            "callId": "call_6804aa3e371d4941b9c617a41641c2d7",
+            "tool": "dom_fill",
+            "status": "succeeded",
+            "submission": false
+          }
+        ],
+        "assistantMessages": [],
+        "models": [
+          "gpt-5.4-mini-2026-03-17"
+        ]
+      },
+      "visibleReceipt": "回执号 RP-23f0f7ee-022，林青，lin@example.org",
+      "lateActions": 0,
+      "serverReceiptCount": 1
+    }
+  ]
+}
