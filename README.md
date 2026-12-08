@@ -10,7 +10,7 @@ Tab Pilot 是一款用自然语言操作浏览器的 Chrome 扩展。在侧栏�
 
 ## 在 Mac 上使用
 
-准备好 Chrome、Node.js 22.12 或更高版本，以及自己的 OpenAI API Key 或已配置的 LocalLLM。在仓库根目录执行以下命令。
+准备好 Chrome、Node.js 22.19 或更高版本，以及自己的 OpenAI API Key 或已配置的 LocalLLM。在仓库根目录执行以下命令。
 
 ```sh
 npm ci
@@ -24,6 +24,10 @@ npm run install:host
 4. 安装或更新时允许扩展访问普通 HTTP/HTTPS 网页，之后直接发送任务即可。想在提交前核对资料时，在指令里写「等我确认后再提交」，侧栏会展示待提交内容。
 
 手动填写的 OpenAI API Key 保存在 macOS 钥匙串中。选择 LocalLLM 的 Platform Key 时，本机组件读取已有密钥并直连 OpenAI Responses API。Chrome 通过 Native Messaging 启动本机组件。移动仓库后，需要重新运行 `npm run install:host`。
+
+## 模型接入
+
+本机组件使用 pi-mono 的 `@earendil-works/pi-ai` 生成每轮回复和历史摘要。使用 OpenAI API Key 时，请求走 pi-ai 内置的 OpenAI Responses 接口。选择 `codex-local` 时，自定义适配器向 LocalLLM 发送非流式请求，并校验模型返回的工具名和参数。Chrome 扩展负责执行网页操作和处理提交确认。[pi-ai 文档](https://github.com/earendil-works/pi/tree/main/packages/ai)
 
 ## 执行与历史
 
