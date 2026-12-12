@@ -10,6 +10,8 @@ export interface Control {
   selected?: boolean;
   expanded?: boolean;
   value?: string;
+  richText?: boolean;
+  protectedTail?: boolean;
   href?: string;
   options?: { value: string; label: string }[];
 }
@@ -53,7 +55,12 @@ export interface Screen {
   crop: Box;
   controls: { ref: string; label: string; rect: Box }[];
 }
-type RefEntry = { node: HTMLElement; signature: string; ref: string };
+type RefEntry = { node: HTMLElement; signature: string; ref: string; editorHtml?: string };
+type EditGuard = 'guard_focus' | 'guard_content' | 'guard_selection'
+  | 'guard_missing' | 'guard_outside' | 'guard_native';
+export type EditStatus = EditGuard | 'matched' | 'format' | 'different' | 'lost'
+  | 'page_cancelled' | 'restored' | 'input_unchanged' | 'no_input' | 'no_events';
+export type EditPlan = { text: string; skip: boolean };
 type PageState = {
   marker: string;
   refs: Map<string, RefEntry>;
@@ -67,12 +74,13 @@ type PageState = {
   dispose(): void;
   gate?: { close(): void; reason: string | null };
   clickProbe?: { close(): void; receipt: ClickReceipt };
+  edit?: { close(): void; finishDispatch(): void; check(): EditStatus };
   observer: MutationObserver;
 };
 export type KernelReply = { ok: true; data: unknown } | { ok: false; code: string; message: string };
 
 // Chrome serializes this function into the main frame's extension-isolated world.
-export function pageKernel(op: string, marker: string, args: Args, approved: string | null): KernelReply {
+export async function pageKernel(op: string, marker: string, args: Args, approved: string | null): Promise<KernelReply> {
   try {
     function fail(code: string, message: string): never {
       throw Object.assign(new Error(message), { code });
@@ -100,6 +108,7 @@ export function pageKernel(op: string, marker: string, args: Args, approved: str
           state.observer.disconnect();
           state.gate?.close();
           state.clickProbe?.close();
+          state.edit?.close();
           window.removeEventListener('scroll', shifted, true);
         },
         refs: new Map(),
@@ -140,6 +149,33 @@ export function pageKernel(op: string, marker: string, args: Args, approved: str
     const state = stateHolder.__tabPilotBrowser;
     if (!state || state.marker !== marker || root.getAttribute(docAttr) !== marker)
       return { ok: false, code: 'stale_document', message: '目标文档已变化，请重新绑定标签页' };
+    if (op === 'edit_status') {
+      // Sample in the document, not the service worker: its timers can be
+      // throttled between injections. Never repeat the actual insertion.
+      const edit = state.edit;
+      edit?.finishDispatch();
+      const deadline = performance.now() + 1200;
+      let stableSince: number | undefined;
+      for (;;) {
+        if (!edit || state.edit !== edit || stateHolder.__tabPilotBrowser !== state)
+          return { ok: true, data: 'lost' };
+        const status = edit.check();
+        const now = performance.now();
+        if (status === 'matched') {
+          stableSince ??= now;
+          if (now - stableSince >= 240) return { ok: true, data: status };
+        } else {
+          stableSince = undefined;
+          if (status === 'lost' || status.startsWith('guard_') || now >= deadline)
+            return { ok: true, data: status };
+        }
+        await new Promise(resolve => setTimeout(resolve, 85));
+      }
+    }
+    if (op === 'end_edit') {
+      state.edit?.close();
+      return { ok: true, data: null };
+    }
     const revision = [marker, state.epoch, scrollX, scrollY, innerWidth, innerHeight].join(':');
     if (op === 'read_click') {
       const receipt = state.clickProbe?.receipt ?? { delivery: 'unverified' };
@@ -376,11 +412,72 @@ export function pageKernel(op: string, marker: string, args: Args, approved: str
     }
     const disabled = (el: HTMLElement) =>
       el.matches(':disabled') || Boolean(el.closest('[inert],[aria-disabled="true"]'));
+    const isEditor = (el: HTMLElement) => el.isContentEditable && !el.parentElement?.isContentEditable &&
+      !(el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement);
+    // A reply editor often shares one editing host with the original message and signature.
+    // Only a distinct, editable prefix may be changed. Keep the whole suffix intact.
+    function protectedTail(host: HTMLElement) {
+      const fixed = [
+        'blockquote', 'hr', 'img', 'video', 'audio', 'iframe', 'object', 'embed', 'table',
+        '[contenteditable]', 'xm-signature', 'article[data-mail-origin="true"]',
+        '[data-signature]', '[data-smartmail]', '[class*="signature" i]',
+        '[id*="signature" i]', '[class*="mail_quote" i]', '[id*="mail_quote" i]',
+        '.gmail_quote', '.moz-cite-prefix', '#divRplyFwdMsg', '[type="cite"]', privateSelector,
+      ].join(',');
+      return Array.from(host.childNodes).find(node =>
+        (node instanceof Element && (node.matches(fixed) || node.querySelector(fixed))) ||
+        /^(?:-{2,}\s*(?:原始邮件|原邮件|original message|forwarded message)|--\s*$|On .+ wrote:)/im.test(node.textContent || ''),
+      );
+    }
+    // Chromium represents one empty line as <div><br></div>. Counting both
+    // the block boundary and its placeholder BR (innerText) adds a phantom LF.
+    function editorText(host: HTMLElement, until?: ChildNode, caret?: Range) {
+      let offset: number | undefined;
+      function block(parent: HTMLElement, base: number): string {
+        let out = '', hasLine = false, afterBlock = false;
+        const space = getComputedStyle(parent).whiteSpace;
+        const preserve = /^(pre|pre-wrap|break-spaces)$/.test(space);
+        const format = (s: string) => preserve ? s : s.replace(space === 'pre-line' ? /[ \t]+/g : /[ \t\r\n]+/g, ' ');
+        let i = 0;
+        for (const node of parent.childNodes) {
+          if (node === until) break;
+          if (caret?.startContainer === parent && caret.startOffset === i) offset = base + out.length;
+          i++;
+          if (node instanceof HTMLElement) {
+            const style = getComputedStyle(node);
+            if (node.hidden || style.display === 'none' || style.visibility === 'hidden' ||
+                node.matches('script,style,template')) continue;
+            if (node.tagName === 'BR') {
+              if (node.nextSibling && node.nextSibling !== until) out += '\n';
+              hasLine = true;
+              afterBlock = false;
+              continue;
+            }
+            const ownLine = /^(block|list-item|flow-root|flex|grid|table.*)$/.test(style.display);
+            if ((ownLine && hasLine) || afterBlock) out += '\n';
+            out += block(node, base + out.length);
+            afterBlock = ownLine;
+            hasLine = true;
+          } else if (node.nodeType === Node.TEXT_NODE) {
+            const raw = node.textContent || '';
+            if (!preserve && !raw.trim() && /[\r\n]/.test(raw)) continue;
+            if (afterBlock) out += '\n';
+            if (caret?.startContainer === node) offset = base + out.length + format(raw.slice(0, caret.startOffset)).length;
+            out += format(raw);
+            hasLine = true;
+            afterBlock = false;
+          }
+        }
+        if (caret?.startContainer === parent && caret.startOffset === i) offset = base + out.length;
+        return out;
+      }
+      return { text: block(host, 0).replace(/\u00a0/g, ' '), offset };
+    }
     const readValue = (el: HTMLElement) => {
       if (el instanceof HTMLInputElement)
         return el.type === 'checkbox' || el.type === 'radio' ? String(el.checked) : el.value;
       if (el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement) return el.value;
-      if (el.isContentEditable) return el.innerText;
+      if (isEditor(el)) return editorText(el).text;
       return undefined;
     };
     function entryFor(el: HTMLElement) {
@@ -406,7 +503,11 @@ export function pageKernel(op: string, marker: string, args: Args, approved: str
       if (el.hasAttribute('aria-expanded')) item.expanded = el.getAttribute('aria-expanded') === 'true';
       if (!centerReceivesPointer(el)) item.blocked = true;
       const val = readValue(el);
-      if (val !== undefined) item.value = safe(trim(val, 320));
+      if (isEditor(el)) {
+        item.richText = true;
+        if (protectedTail(el)) item.protectedTail = true;
+        item.value = safe(val ?? '').slice(0, 320);
+      } else if (val !== undefined) item.value = safe(trim(val, 320));
       if (el instanceof HTMLAnchorElement && el.hasAttribute('href')) item.href = publicUrl(el.href);
       if (el instanceof HTMLSelectElement)
         item.options = Array.from(el.options)
@@ -438,6 +539,9 @@ export function pageKernel(op: string, marker: string, args: Args, approved: str
         next.set(entry.ref, entry);
         controls.push(control(el, entry.ref));
       }
+      // Keep the pre-edit snapshot in the isolated world only, after assigning child refs.
+      for (const entry of next.values())
+        if (isEditor(entry.node)) entry.editorHtml = entry.node.innerHTML;
       state.refs = next;
       const lines: string[] = [];
       const rowSelector = 'li,tr,article,[role="row"],[role="listitem"]';
@@ -698,7 +802,7 @@ export function pageKernel(op: string, marker: string, args: Args, approved: str
         '允许在 ' + location.origin + ' 执行 ' + name + '（' + trim(safe(fieldLabel(el)), 160) + '）？';
       const container = el.closest('[role="form"],[role="dialog"],dialog,fieldset');
       const nearby = form
-        ? Array.from(form.elements)
+        ? [...form.elements, ...els.filter(e => isEditor(e) && form.contains(e))]
         : container
           ? Array.from(container.querySelectorAll<HTMLElement>(controlsSelector))
           : els.filter((e) => (e as HTMLInputElement).form == null && inViewport(e));
@@ -774,7 +878,178 @@ export function pageKernel(op: string, marker: string, args: Args, approved: str
       return { ok: true, data: { confirmation, submissionKeyMaterial, clickTarget } };
     }
     if (confirmation !== approved) fail('confirmation', '需按当前内容重新确认');
-    if (op === 'check') return { ok: true, data: { confirmation } };
+    if (op === 'check') return { ok: true, data: {
+      confirmation,
+      richText: name === 'dom_fill' && el && isEditor(el),
+      needsFocus: name === 'dom_fill' && args.mode !== 'insert' && !document.hasFocus(),
+    } };
+    if (op === 'begin_edit' && name === 'dom_fill' && el) {
+      const host = el;
+      const current = state;
+      const oldHtml = current.refs.get(String(args.ref))?.editorHtml;
+      const valid = () => host.isConnected && isEditor(host) && !disabled(host) &&
+        !host.closest('[aria-readonly="true"]') && !isPrivate(host) && !host.querySelector(privateSelector) &&
+        root.getAttribute(docAttr) === marker && host.getAttribute(refAttr) === args.ref;
+      if (!valid() || host === document.body)
+        fail('edit_blocked', '无法确认独立且可编辑的正文区域，已停止填写');
+      current.edit?.close();
+      const selection = window.getSelection();
+      const mode = args.mode ?? 'replace';
+      const atCaret = mode === 'insert';
+      if (!selection || (atCaret && (document.activeElement !== host || !selection.isCollapsed ||
+          !selection.rangeCount || !host.contains(selection.anchorNode))))
+        return fail('edit_blocked', '请先将光标放在正文要插入的位置');
+      const caret = atCaret ? selection.getRangeAt(0).cloneRange() : undefined;
+      // Focus handlers can reset the selection. Always create our range after focus.
+      host.focus({ preventScroll: true });
+      if (document.activeElement !== host || !valid() || !centerReceivesPointer(host) ||
+          oldHtml !== host.innerHTML)
+        fail('edit_blocked', '编辑器焦点或内容已变化，未覆盖已有内容');
+      const tail = protectedTail(host);
+      const children = Array.from(host.childNodes);
+      const suffix = tail ? children.slice(children.indexOf(tail)) : [];
+      const suffixHtml = () => suffix.map(n => n instanceof Element ? n.outerHTML : n.textContent).join('');
+      const saved = suffixHtml();
+      const tailIntact = () => !tail || (suffixHtml() === saved &&
+        suffix.every((n, i) => host.childNodes[host.childNodes.length - suffix.length + i] === n));
+      const { text: before, offset } = editorText(host, tail, caret);
+      const text = String(args.value).replace(/\r\n?/g, '\n');
+      const start = mode === 'append' ? before.length : atCaret ? offset : 0;
+      if (start === undefined) return fail('edit_blocked', '光标不在可填写的正文内');
+      const expected = before.slice(0, start) + text.replace(/\u00a0/g, ' ') +
+        (mode === 'replace' ? '' : before.slice(start));
+      const range = caret ?? document.createRange();
+      let emptyBlock: HTMLElement | undefined;
+      // Zero-length text nodes do not appear in innerHTML. A framework can
+      // put a caret on one, including on either side of a placeholder BR.
+      const placeholderOnly = (block: HTMLElement) => {
+        let br = false;
+        for (const node of block.childNodes) {
+          if (node instanceof Text && node.length === 0) continue;
+          if (br || !(node instanceof HTMLBRElement)) return false;
+          br = true;
+        }
+        return true;
+      };
+      if (!caret) {
+        range.selectNodeContents(host);
+        const prefix = children.slice(0, children.length - suffix.length)
+          .filter(n => n.nodeType !== Node.TEXT_NODE || n.textContent?.trim());
+        const first = prefix[0], last = prefix.at(-1);
+        if (tail) {
+          // Ending at the boundary before a quote lets Chromium merge the quote
+          // into the replacement. Select *inside* the editable blocks instead.
+          if (!first || !last || !prefix.every(n => n instanceof HTMLElement && n.matches('div,p,pre,h1,h2,h3,h4,h5,h6')))
+            return fail('edit_blocked', '无法安全分隔正文与签名或引用，已保留原内容');
+          range.setStart(first, 0);
+          range.setEnd(last, last.childNodes.length);
+        }
+        // A BR is a placeholder in a single empty paragraph. Selecting it invites
+        // editors to collapse the selection asynchronously before CDP commits.
+        // Never infer an empty paragraph from rendered text alone (hidden drafts).
+        const block = prefix.length === 1 && first instanceof HTMLElement && first.matches('div,p')
+          ? first : host;
+        if (!before && placeholderOnly(block)) {
+          if (!block.isContentEditable || !block.checkVisibility({ checkOpacity: true }) ||
+              block.closest('[hidden],[inert],[aria-hidden="true"],[aria-readonly="true"]'))
+            return fail('edit_blocked', '无法确认空白段落可编辑，未填写');
+          emptyBlock = block;
+          range.setStart(block, 0);
+          range.collapse(true);
+        } else if (mode === 'append') range.collapse(false);
+      }
+      if (tail && (range.intersectsNode(tail) || range.startContainer === host))
+        fail('edit_blocked', '光标位于签名或引用边界，未填写');
+      const skip = expected === before;
+      if (!skip) {
+        selection.removeAllRanges();
+        selection.addRange(range.cloneRange());
+      }
+      // A Range is live. Keep its original endpoints even if a framework
+      // replaces the selected nodes with identical markup before dispatch.
+      const { startContainer, startOffset, endContainer, endOffset } = range;
+      const sameRange = (r: AbstractRange) => r.startContainer === startContainer && r.startOffset === startOffset &&
+        r.endContainer === endContainer && r.endOffset === endOffset;
+      const guardReason = (event?: Event): EditGuard | undefined => {
+        if (document.activeElement !== host) return 'guard_focus';
+        if (!valid() || host.innerHTML !== oldHtml || !tailIntact()) return 'guard_content';
+        if (selection.rangeCount !== 1) return 'guard_missing';
+        const selected = selection.getRangeAt(0);
+        if (!emptyBlock || !event) return sameRange(selected) ? undefined : 'guard_selection';
+        // The DOM selection may include the placeholder, while Blink's actual
+        // insertion is collapsed inside the same empty block. Check both.
+        const block = emptyBlock;
+        if (!host.contains(block) || !placeholderOnly(block)) return 'guard_content';
+        const inBlock = (r: AbstractRange) => block.contains(r.startContainer) && block.contains(r.endContainer);
+        const atStart = selected.collapsed && selected.startContainer === host &&
+          selected.startOffset === 0 && host.firstChild === block;
+        if (!inBlock(selected) && !atStart) return 'guard_outside';
+        if (!(event instanceof InputEvent) || event.isComposing || event.inputType !== 'insertText')
+          return 'guard_native';
+        const targets = event.getTargetRanges();
+        if (targets.length === 0 && sameRange(selected)) return;
+        const target = targets[0];
+        if (targets.length !== 1 || !target?.collapsed || !inBlock(target)) return 'guard_native';
+      };
+      if (!skip && guardReason()) fail('edit_blocked', '编辑器选区已变化，未填写');
+      let blocked: EditGuard | undefined;
+      let beforeInput: Event | undefined;
+      let sawInput = false, sawChange = false;
+      function guard(event: Event) {
+        if (!event.isTrusted) return;
+        // Read defaultPrevented after dispatch, when page handlers have run.
+        beforeInput = event;
+        blocked ??= event.target !== host ? 'guard_focus' : guardReason(event);
+        if (blocked) event.preventDefault();
+      }
+      function recordInput(event: Event) {
+        if (!event.isTrusted || event.target !== host) return;
+        sawInput = true;
+        if (!sawChange && valid()) sawChange = editorText(host, tail).text !== before;
+      }
+      function finishDispatch() {
+        window.removeEventListener('beforeinput', guard, true);
+        window.removeEventListener('input', recordInput, true);
+      }
+      const edit = {
+        finishDispatch,
+        check(): EditStatus {
+          if (blocked) return blocked;
+          if (!valid() || !visible(host) || !tailIntact()) return 'lost';
+          const actual = editorText(host, tail).text;
+          if (actual !== before) sawChange = true;
+          if (actual === expected) return 'matched';
+          if (actual === before) {
+            if (sawChange) return 'restored';
+            if (beforeInput?.defaultPrevented) return 'page_cancelled';
+            if (sawInput) return 'input_unchanged';
+            return beforeInput ? 'no_input' : 'no_events';
+          }
+          // Formatting differences are diagnostic only, never permission to submit.
+          return actual.replace(/\s+/g, '') === expected.replace(/\s+/g, '') ? 'format' : 'different';
+        },
+        close() {
+          clearTimeout(timer);
+          finishDispatch();
+          if (current.edit === edit) current.edit = undefined;
+        },
+      };
+      const timer = setTimeout(edit.close, 15000);
+      current.edit = edit;
+      // Preserve runs of spaces under collapsing CSS without changing site styles.
+      const insert = /^(normal|nowrap|pre-line)$/.test(getComputedStyle(host).whiteSpace)
+        ? text.replace(/^ +| +$| {2,}/gm, spaces => '\u00a0'.repeat(spaces.length)) : text;
+      if (!skip) {
+        window.addEventListener('input', recordInput, true);
+        if (args.localEdit || !text) {
+          if (!document.execCommand(text ? 'insertText' : 'delete', false, insert))
+            fail('edit_unverified', '编辑器未确认输入，请核对正文');
+        } else {
+          window.addEventListener('beforeinput', guard, true);
+        }
+      }
+      return { ok: true, data: { text: insert, skip } satisfies EditPlan };
+    }
     if (op === 'arm_click' && name === 'cdp_click' && el) {
       if (args.expectedRef && args.expectedRef !== entryFor(el).ref)
         fail('needs_observation', '坐标对应的目标已经变化，请重新观察');
@@ -869,7 +1144,16 @@ export function pageKernel(op: string, marker: string, args: Args, approved: str
       }
       if (!el) fail('needs_observation', '没有目标控件');
       if (name === 'dom_fill') {
-        const text = String(args.value);
+        let text = String(args.value);
+        if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+          if (args.mode === 'append') text = el.value + text;
+          if (args.mode === 'insert') {
+            const pos = el.selectionStart;
+            if (document.activeElement !== el || pos === null || el.selectionEnd !== pos)
+              return fail('edit_blocked', '请先将光标放在输入位置');
+            text = el.value.slice(0, pos) + text + el.value.slice(pos);
+          }
+        }
         if (
           el instanceof HTMLInputElement &&
           !el.readOnly &&
@@ -890,10 +1174,8 @@ export function pageKernel(op: string, marker: string, args: Args, approved: str
           Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(el, text);
         } else if (el instanceof HTMLTextAreaElement && !el.readOnly) {
           Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(el, text);
-        } else if (el!.isContentEditable) {
-          el!.textContent = text;
         } else fail('needs_observation', '控件不支持文本输入');
-        if (readValue(el!) !== text) fail('unknown_result', '输入后的值与请求不符，请核对页面');
+        if (readValue(el!) !== text) fail('edit_unverified', '输入后的值与请求不符，请核对页面');
         el!.dispatchEvent(new Event('input', { bubbles: true }));
         el!.dispatchEvent(new Event('change', { bubbles: true }));
       } else if (name === 'dom_select' && el instanceof HTMLSelectElement) {

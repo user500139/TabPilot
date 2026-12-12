@@ -1,4 +1,7 @@
-import { pageKernel, type KernelReply, type ClickTarget, type ClickReceipt, type PageObservation, type Screen } from './page';
+import {
+  pageKernel, type KernelReply, type ClickTarget, type ClickReceipt, type PageObservation,
+  type Screen, type EditPlan, type EditStatus,
+} from './page';
 import { detectSlider, type Slider } from './slider';
 import { checkArgs, type Args } from './tools';
 
@@ -506,6 +509,81 @@ async function navigate(binding: Binding, url: string, active: () => void): Prom
 
 const unknownResult = () =>
   new BrowserActionError('unknown_result', '操作可能已发出，结果待核对，请先观察页面或查询回执');
+
+// These fixed descriptions are saved in action history. Never include an
+// InputEvent, a selection, the requested text or the editor HTML here.
+const editFailure: Record<Exclude<EditStatus, 'matched'>, string> = {
+  guard_focus: '焦点或输入目标已改变，Tab Pilot 已拦截输入',
+  guard_selection: '正文选区已改变，Tab Pilot 已拦截输入',
+  guard_missing: '无法确定唯一的正文选区，Tab Pilot 已拦截输入',
+  guard_outside: '选区已离开空白正文，Tab Pilot 已拦截输入',
+  guard_native: '无法确认浏览器的写入位置仍在空白正文选区内，Tab Pilot 已拦截输入',
+  guard_content: '编辑器内容或保护区域已改变，Tab Pilot 已拦截输入',
+  page_cancelled: '网页取消了默认输入，正文未改变',
+  restored: '正文曾发生变化，随后恢复了原内容',
+  input_unchanged: '已检测到输入事件，但正文未改变',
+  no_input: '检测到输入请求，未检测到后续输入事件，正文未改变',
+  no_events: '未检测到编辑器输入事件，正文未改变',
+  format: '正文的换行或空格与请求不符',
+  lost: '编辑器、签名或引用已变化，无法核实输入',
+  different: '正文与请求不符或仍在变化',
+};
+
+async function fillEditor(binding: Binding, args: Args, rpc: HostRpc, active: () => void, needsFocus: boolean): Promise<BrowserResult> {
+  const edit = async (localEdit: boolean) => {
+    active();
+    try {
+      const plan = await page<EditPlan>(binding, 'begin_edit', { ...args, localEdit });
+      if (!localEdit && !plan.skip && plan.text) {
+        active();
+        await command(binding.tabId, 'Input.insertText', { text: plan.text });
+      }
+      active();
+      const status = await page<EditStatus>(binding, 'edit_status');
+      active();
+      if (status === 'matched') {
+        snapshots.delete(binding.marker);
+        return {
+          summary: plan.skip ? '正文已符合要求，未重复填写' : '已填写并核对富文本正文',
+          data: { dispatched: !plan.skip, verified: true, mode: args.mode ?? 'replace' },
+        };
+      }
+      const method = plan.skip ? '核对时' : localEdit ? '本地编辑时' : '浏览器输入时';
+      throw new BrowserActionError('edit_unverified', method + editFailure[status] + '，请核对页面');
+    } catch (error) {
+      if (error instanceof BrowserActionError &&
+          ['edit_blocked', 'edit_unverified', 'cancelled', 'needs_observation', 'privacy'].includes(error.code)) throw error;
+      throw new BrowserActionError('edit_unverified', '未能核对输入后的正文，请检查页面');
+    } finally {
+      await page(binding, 'end_edit').catch(() => {});
+    }
+  };
+  // withDebugger releases the Playwright bridge. Use the same selection &
+  // verification locally when connected, or when CDP cannot attach before dispatch.
+  if (debuggerOwners.has(binding.tabId) && debuggerOwners.get(binding.tabId) !== binding.marker)
+    throw new BrowserActionError('edit_blocked', '另一个任务正在使用此标签页，未填写');
+  if (playwrightBindings.has(binding.marker) || !args.value) return edit(true);
+  try {
+    return await withDebugger(binding, rpc, false, async () => {
+      if (!needsFocus) return edit(false);
+      // Input.insertText focuses the page before committing. Let focus handlers
+      // run before begin_edit revalidates the host and places the caret.
+      active();
+      const focus = (enabled: boolean) =>
+        command(binding.tabId, 'Emulation.setFocusEmulationEnabled', { enabled });
+      const enabled = await focus(true).then(() => true, () => false);
+      try {
+        return await edit(false);
+      } finally {
+        if (enabled) await focus(false).catch(() => {});
+      }
+    });
+  } catch (error) {
+    if (error instanceof BrowserActionError && error.code === 'unavailable') return edit(true);
+    throw error;
+  }
+}
+
 export async function executeAction(
   binding: Binding,
   name: string,
@@ -522,8 +600,9 @@ export async function executeAction(
   let a = normalized(binding, name, args);
   const confirmed = approval ?? null;
   if (!name.startsWith('cdp_')) await detachDebugger(binding);
-  await page(binding, 'check', a, confirmed);
+  const checked = await page<{ richText?: boolean; needsFocus?: boolean }>(binding, 'check', a, confirmed);
   active();
+  if (name === 'dom_fill' && checked.richText) return fillEditor(binding, a, hostRpc, active, !!checked.needsFocus);
   if (name === 'dom_navigate') return navigate(binding, String(a.url), active);
   if (name === 'dom_observe') return { summary: '已观察当前文档', data: await observe(binding) };
   if (name.startsWith('dom_')) {

@@ -12,6 +12,7 @@ import { startSite } from '../../tests/site.mjs';
 import { checkCustomControls } from '../../tests/custom-controls.mjs';
 import { checkTableActions } from '../../tests/table-actions.mjs';
 import { checkScreenshotStability } from '../../tests/screenshot-stability.mjs';
+import { checkRichText } from '../../tests/rich-text.mjs';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
 const dir = await mkdtemp(join(tmpdir(), 'tabpilot-chrome-check-'));
@@ -68,6 +69,7 @@ try {
   await new Promise((resolve) => site.listen(0, '127.0.0.1', resolve));
   const url = 'http://127.0.0.1:' + site.address().port + '/';
   context = await chromium.launchPersistentContext(join(dir, 'profile'), {
+    executablePath: process.env.TABPILOT_CFT_EXECUTABLE,
     channel: 'chromium',
     headless: true,
     viewport: { width: 900, height: 650 },
@@ -117,6 +119,7 @@ try {
   const prepare = (name, args) => ok(invoke('prepareAction', binding, name, args));
   const execute = (name, args, approval = null) => ok(invoke('execute', binding, name, args, approval));
   const rejected = async (promise, code) => assert.equal((await promise).error, code);
+  await checkRichText({ p, worker, binding, invoke, ok });
   await checkCustomControls({ p, binding, invoke, ok, rejected });
   await checkTableActions({ p, binding, invoke, ok, rejected });
   await checkScreenshotStability({ worker, page: p });

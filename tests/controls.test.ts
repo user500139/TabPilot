@@ -55,6 +55,25 @@ describe('agent stop, interruption and submission delivery', () => {
     transport.execute.mockResolvedValue({ summary: '已发送' });
   });
 
+  it.each(['edit_blocked', 'edit_unverified', 'unknown_result'])(
+    'pauses on %s during filling without retrying, sending or claiming submission', async (code) => {
+      transport.prepare.mockResolvedValue({ confirmation: null });
+      transport.execute.mockRejectedValue(Object.assign(new Error('正文无法核对'), { code }));
+      const calls = [toolCall('write', 'dom_fill', { ref: 'editor', value: '私密草稿', mode: 'append' }), submit('send')];
+      const { run, task } = await start(async () => calls.shift(), '回复邮件');
+      await run.step();
+      await run.step();
+      expect(transport.execute).toHaveBeenCalledTimes(1);
+      const saved = await db.getTask(task.id);
+      expect(saved?.status).toBe('paused');
+      expect(saved?.detail).toContain('未执行发送或提交');
+      expect(saved?.detail).not.toContain('动作已发出');
+      const actions = await db.listActions(task.id);
+      expect(actions).toMatchObject([{ tool: 'dom_fill', status: code === 'edit_blocked' ? 'failed' : 'unknown' }]);
+      expect(JSON.stringify(actions)).not.toContain('私密草稿');
+    },
+  );
+
   it('rejects invalid model calls and replays a duplicate without another page operation', async () => {
     transport.prepare.mockResolvedValue({ confirmation: null });
     const invalid = {

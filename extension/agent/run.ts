@@ -440,7 +440,7 @@ export class AgentRun {
           const outcome = status === 'matched' ? '已观察到预期文字'
             : status === 'timed_out' ? '等待到期，未观察到指定的新文字'
             : '已读取操作后的页面';
-          summary = submissionKey ? summary + ' ' + outcome : outcome;
+          summary = submissionKey || name === 'dom_fill' ? summary + ' ' + outcome : outcome;
           if (followed) summary = '已切换到此操作打开的同源新标签页。' + summary;
         }
       }
@@ -472,6 +472,13 @@ export class AgentRun {
     } catch (error) {
       const code = codeOf(error);
       const message = errorText(error);
+      if (name === 'dom_fill' && (code === 'edit_blocked' || code === 'edit_unverified' || code === 'unknown_result')) {
+        const reason = code === 'edit_blocked' ? '填写已暂停' : '填写结果待核对';
+        const detail = reason + '。' + message + '。本次填写未执行发送或提交。';
+        await db.markAction(this.task.id, id, code === 'edit_blocked' ? 'failed' : 'unknown', { summary: detail });
+        await this.finish('paused', detail);
+        return;
+      }
       const unknown =
         attempted &&
         isWriteTool(name) &&

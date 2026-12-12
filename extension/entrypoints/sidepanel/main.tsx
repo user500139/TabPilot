@@ -6,6 +6,7 @@ import { configStatus, configUpdate, selectedSource, type ModelConfig, type Mode
 import './style.css';
 
 const client = new PanelClient();
+const extensionVersion = chrome.runtime.getManifest().version;
 type Transcript = { messages: HistoryMessage[]; tasks: Task[] };
 type Approval = { callId: string; preview: string };
 const statusLabels: Record<Task['status'], string> = {
@@ -272,7 +273,7 @@ function App() {
   return (
     <div className="shell">
       <header>
-        <h1>Tab Pilot</h1>
+        <h1>Tab Pilot <small>v{extensionVersion}</small></h1>
         <button className="quiet" disabled={saving} onClick={() => void openSettings()}>
           模型设置
         </button>

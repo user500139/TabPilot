@@ -14,6 +14,10 @@ afterEach(() => vi.useRealTimers());
 it('observes a normal write immediately and accepts existing calls without waitForText', async () => {
   const args = { ref: 'r-test123456', value: 'topic' };
   expect(() => checkArgs('dom_fill', args)).not.toThrow();
+  for (const mode of ['replace', 'append', 'insert'])
+    expect(() => checkArgs('dom_fill', { ...args, mode })).not.toThrow();
+  expect(() => checkArgs('dom_fill', { ...args, mode: 'html' })).toThrow();
+  expect(() => checkArgs('dom_fill', { ...args, localEdit: true })).toThrow();
   expect(() => checkArgs('dom_fill', { ...args, waitForText: [] })).not.toThrow();
   expect(() => checkArgs('dom_fill', { ...args, waitForText: [''] })).toThrow();
   const revision = vi.fn();

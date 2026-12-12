@@ -64,9 +64,13 @@ export const browserTools = [
     'When visible text has no matching control ref, check for JavaScript click listeners and return a fresh observation. Use only if ordinary observation missed the target.',
   ),
   tool('dom_click', 'Activate a visible control or follow a link using its observed ref.', { ref }),
-  tool('dom_fill', 'Replace the value of a visible text field with plain text.', {
+  tool('dom_fill', 'Enter plain text in a text field or rich editor. Keep real line breaks. Use replace for a new reply. Never append a duplicate after a failed edit.', {
     ref,
     value: { type: 'string', description: 'New field text' },
+    mode: {
+      type: 'string', enum: ['replace', 'append', 'insert'],
+      description: 'replace the editable body, append at its end, or insert at an existing collapsed caret. Detected signatures and quotes are excluded.',
+    },
   }),
   tool('dom_select', 'Select an option by its observed value or exact visible label.', {
     ref,
@@ -156,6 +160,7 @@ export function checkArgs(name: string, args: Args) {
     throw new Error('Invalid action arguments');
   for (const [k, property] of Object.entries(properties)) {
     const v = args[k];
+    if (name === 'dom_fill' && k === 'mode' && !Object.hasOwn(args, k)) continue; // legacy replace
     if (property.type === 'boolean') {
       if (Object.hasOwn(args, k) && typeof v !== 'boolean') throw new Error('Invalid action parameter ' + k);
       continue;
