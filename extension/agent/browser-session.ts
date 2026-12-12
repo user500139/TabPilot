@@ -1,0 +1,202 @@
+import {
+  bindTab, browserTools, executeAction, isWriteTool, observe, pageRevision, playwrightReady,
+  prepareAction, releaseBrowser, type Binding, type HostRpc, type PageObservation,
+} from '../browser';
+import { watchOpenedTab } from '../browser/opened-tab';
+import { observeAfterWrite } from '../browser/write-observation';
+import { historyStore as db, type Run } from '../history';
+
+export type BrowserTarget = Pick<Binding, 'tabId' | 'origin'> & { bind: () => Promise<Binding> };
+type Args = Record<string, unknown>;
+type Preparation = Awaited<ReturnType<typeof prepareAction>>;
+
+export type Authorization = { preview: string; submissionKey?: string; repeat: boolean };
+
+// Repetition is authorized by an explicit click in the panel. A model argument
+// cannot attest that the user approved a second dispatch.
+export async function authorization(
+  runId: string, args: Args, preparation: Preparation, alwaysReview: boolean,
+) {
+  const { confirmation, submissionKeyMaterial } = preparation;
+  if (!confirmation) {
+    if (submissionKeyMaterial || args.externalEffect === true || args.confirmBeforeAction === true)
+      throw new Error('缺少操作预览，请重新观察目标。');
+    return;
+  }
+  const submissionKey = submissionKeyMaterial ? await fingerprint(submissionKeyMaterial) : undefined;
+  const repeat = !!submissionKey && await db.hasPriorSubmission(runId, submissionKey);
+  const review = repeat || args.confirmBeforeAction === true ||
+    (!!submissionKey && (alwaysReview || args.externalEffect !== true));
+  return { preview: confirmation, submissionKey, repeat, review };
+}
+
+// Retain the v2 byte representation so existing submissions remain protected.
+async function fingerprint(material: string) {
+  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(material)));
+  return Array.from(new Uint8Array(hash), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/** A single optional page lease per run. Never consults the newly active tab. */
+export class BrowserSession {
+  private candidate?: BrowserTarget;
+  private binding?: Binding;
+  private offline = new Set<string>();
+  private urls = new Set<string>();
+  private touched = false;
+  private activation?: AbortController;
+
+  constructor(
+    private run: Run,
+    target: BrowserTarget | Binding | undefined,
+    private rpc: HostRpc,
+    private signal: AbortSignal,
+    private changed: () => void,
+  ) {
+    if (target && 'bind' in target) this.candidate = target;
+    else this.binding = target;
+  }
+
+  get target() { return this.binding ?? this.candidate; }
+  get attached() { return !!this.binding; }
+  get used() { return this.touched; }
+
+  invalidate() {
+    this.candidate = undefined;
+    this.changed();
+  }
+
+  // The adapter checks this signal during click/key preflight. Once a browser
+  // input is dispatched, keep observing it with the run's own signal.
+  interruptActivation() { this.activation?.abort(); }
+
+  async release(keepPlaywright = false) {
+    if (this.binding) await releaseBrowser(this.binding, this.rpc, keepPlaywright).catch(() => {});
+  }
+
+  scope(observation?: PageObservation) {
+    return JSON.stringify([this.binding?.tabId, this.binding?.documentId, observation?.pageVisit, observation?.url]);
+  }
+
+  remember(url: string) { this.urls.add(url); }
+
+  rememberUrls(text: string) {
+    for (const match of text.matchAll(/https?:\/\/[^\s<>"'\\()，。；]+/g)) {
+      try {
+        this.remember(new URL(match[0]).href);
+      } catch {
+        // Prose can contain an incomplete URL.
+      }
+    }
+  }
+
+  disable(name: string) { this.offline.add(name.split('_')[0]!); }
+
+  async tools() {
+    if (!this.target) return [];
+    const ready = this.binding && !this.offline.has('pw') && await playwrightReady(this.binding, this.rpc);
+    return browserTools.filter(({ name }) => {
+      if (this.offline.has(name.split('_')[0]!)) return false;
+      if (!this.binding) return name === 'dom_observe' || name === 'cdp_screenshot';
+      if (ready) return name !== 'cdp_find_clickables';
+      return !name.startsWith('pw_');
+    });
+  }
+
+  private async acquire() {
+    if (this.binding) return this.binding;
+    const target = this.candidate;
+    if (!target) throw new Error('选定网页已变化，请在目标网页重新发消息。');
+    const siteKey = await fingerprint(target.origin);
+    await db.updateRun(this.run.id, { tabId: target.tabId, siteKey }, 'running');
+    this.signal.throwIfAborted();
+    if (this.candidate !== target) throw new Error('目标页已变化');
+    const binding = await target.bind();
+    if (this.signal.aborted || this.candidate !== target ||
+        binding.tabId !== target.tabId || binding.origin !== target.origin) {
+      await releaseBrowser(binding, this.rpc, true).catch(() => {});
+      throw new Error('网页绑定已失效');
+    }
+    this.binding = binding;
+    this.candidate = undefined;
+    this.run.tabId = binding.tabId;
+    this.run.siteKey = siteKey;
+    this.changed();
+    return binding;
+  }
+
+  async prepare(name: string, args: Args) {
+    const binding = await this.acquire();
+    this.signal.throwIfAborted();
+    if (name === 'dom_navigate' && !this.urls.has(String(args.url)))
+      throw new Error('请先从已观察页面、用户指令或对话原文核对目标链接');
+    return prepareAction(binding, name, args);
+  }
+
+  async read() {
+    const binding = this.binding;
+    if (!binding) throw new Error('未接入网页');
+    this.signal.throwIfAborted();
+    try {
+      return await observe(binding);
+    } catch (error) {
+      if ((error as {code?: string})?.code !== 'stale_document') throw error;
+      await this.release();
+      this.signal.throwIfAborted();
+      this.binding = await bindTab(binding.tabId, binding.origin);
+      this.signal.throwIfAborted();
+      return observe(this.binding);
+    }
+  }
+
+  async execute(
+    name: string, args: Args, approval: string | undefined, expectedRef: string | undefined,
+    before: PageObservation | undefined, expected: string[],
+  ) {
+    const binding = this.binding;
+    if (!binding) throw new Error('未接入网页');
+    this.signal.throwIfAborted();
+    const activating = ['dom_click', 'pw_click', 'cdp_click', 'cdp_key'].includes(name);
+    const opened = activating ? watchOpenedTab(binding.tabId, binding.origin, this.signal) : undefined;
+    this.activation = activating ? new AbortController() : undefined;
+    const dispatchSignal = this.activation
+      ? AbortSignal.any([this.signal, this.activation.signal]) : this.signal;
+    let followed = false;
+    const follow = async (graceMs = 0) => {
+      const tabId = await opened?.take(graceMs);
+      if (tabId === undefined) return;
+      this.signal.throwIfAborted();
+      await db.updateRun(this.run.id, { tabId }, 'running');
+      this.signal.throwIfAborted();
+      const child = await bindTab(tabId, binding.origin);
+      this.signal.throwIfAborted();
+      this.binding = child;
+      this.run.tabId = tabId;
+      followed = true;
+      await releaseBrowser(binding, this.rpc).catch(() => {});
+      this.changed();
+    };
+    try {
+      this.touched = true;
+      const result = await executeAction(binding, name, args, this.rpc, approval, dispatchSignal, expectedRef);
+      this.activation = undefined;
+      if (!isWriteTool(name)) return { result };
+      try {
+        // Keep listening through the text wait for an asynchronous popup.
+        await follow(250);
+        const after = await observeAfterWrite(
+          before, expected,
+          async () => { await follow(); return this.read(); },
+          async () => { await follow(); return pageRevision(this.binding!); },
+          this.signal,
+        );
+        return { result, after, followed };
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        throw Object.assign(new Error('操作已发出，但读取操作后的页面失败：' + detail), { code: 'unknown_result' });
+      }
+    } finally {
+      this.activation = undefined;
+      opened?.close();
+    }
+  }
+}

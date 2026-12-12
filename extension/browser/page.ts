@@ -67,6 +67,9 @@ type PageState = {
   byNode: WeakMap<HTMLElement, RefEntry>;
   listenerNodes: WeakSet<Element>;
   clickIdentities: Map<string, string>;
+  // The most recent submission prepared on this document. Routing details for
+  // revalidation (including hidden fields) never leave the isolated world.
+  prepared?: { target: HTMLElement; submitter: HTMLElement; form: HTMLFormElement | null; snapshot: string };
   epoch: number;
   screenEpoch: number;
   observedUrl: string;
@@ -196,6 +199,7 @@ export async function pageKernel(op: string, marker: string, args: Args, approve
     if (op === 'clear_gate') {
       const reason = state.gate?.reason;
       state.gate?.close();
+      state.clickProbe?.close();
       if (reason) fail('confirmation', reason);
       return { ok: true, data: true };
     }
@@ -247,6 +251,7 @@ export async function pageKernel(op: string, marker: string, args: Args, approve
               .join(' ')
           : '') ||
         el.getAttribute('placeholder') ||
+        (el instanceof HTMLInputElement && ['button', 'submit', 'reset'].includes(el.type) && el.value) ||
         el.getAttribute('title') ||
         ((el.matches('button,a,summary') ||
           (el.matches(controlsSelector) && el.matches('[role]:not([role="textbox"]):not([contenteditable])')) ||
@@ -767,45 +772,79 @@ export async function pageKernel(op: string, marker: string, args: Args, approve
     }
     const activation = ['pw_click', 'dom_click', 'cdp_click', 'cdp_drag', 'cdp_key'].includes(name);
     let submissionKeyMaterial: string | undefined;
+
+    // Match a command, not a word embedded in a folder, record or table value.
+    // The model can additionally flag effects whose wording we don't recognize.
+    function intent(raw: string, command = false): 'commit' | 'lookup' | undefined {
+      const label = trim(raw.normalize('NFKC').replace(/[\u200b-\u200f\ufeff]/g, ''), 200);
+      if (/^(搜索|查询|查找|筛选|应用筛选|过滤|排序|升序|降序|下一页|上一页|search|find|filter|apply filters?|sort|next page|previous page)$/i.test(label))
+        return 'lookup';
+      const compact = label.replace(/\s+/g, '').replace(/\([^)]{1,16}\)$/, '');
+      const words = label.replace(/[-_]+/g, ' ');
+      const action = /^(?:立即|重新|再次|批量|永久|彻底|一键|定时)?(?:提交|报名|发送|购买|支付|确认|保存|删除|注销|移除|下单|付款|结算|转账|发布|投递|退订|撤回|清空){1,2}(.*)$/.exec(compact);
+      const object = action?.[1] ?? '';
+      if (action && (!object || command && /^(?:(?:邮件|消息|订单|申请|表单|文件|账号|账户|内容|草稿|更改)$|所选|当前|全部|[¥$€£]?\d)/.test(object)) ||
+          /^(?:confirm|submit|register|checkout|purchase|pay|send|resend|save|delete|remove|buy|publish|unsubscribe|place order|check out)\b/i.test(words) ||
+          /\b(?:submit|pay|send|save|delete|remove) now$/i.test(words)) return 'commit';
+    }
     function preview() {
       if (!el || !activation) return null;
       const form = (el as HTMLInputElement).form || el.closest('form');
-      const nativeClick = ['pw_click', 'dom_click', 'cdp_click'].includes(name);
-      const plainLink = nativeClick && el instanceof HTMLAnchorElement && el.hasAttribute('href') && !form && !el.hasAttribute('onclick');
-      const label = trim(fieldLabel(el), 160);
-      const receiptLookup = plainLink && /^(?:查看|查询|打开).*(?:回执|凭证)|^(?:view|check|look up)\b.*\breceipt/i.test(label);
-      // A verb embedded in an identifier (sample_item_delete_topic) isn't an action label.
-      const identifier = customControl(el) && el.closest(cellSelector) && !form &&
-        !el.closest('dialog,[role="dialog"],[role="form"],[role="alertdialog"]') &&
-        label === el.innerText.trim() && /^[a-z0-9]+(?:_[a-z0-9]+){2,}$/i.test(label) &&
-        !/^(?:confirm|submit|register|checkout|purchase|pay|send|save|delete|remove)_|_(?:confirm|submit|register|checkout|purchase|pay|send|save|delete|remove|now)$/i.test(label);
-      const commit = !receiptLookup && !identifier &&
-        /提交|报名|发送|购买|支付|确认|保存|删除|注销|submit|register|checkout|purchase|pay|send|save|delete|remove/i.test(
-          label,
-        );
-      if (!args.confirmBeforeAction && plainLink && !commit)
-        return null;
-      if (name === 'cdp_drag' && el.matches('canvas,input[type="range"],[role="slider"]')) return null;
-      if (
-        !args.confirmBeforeAction && name === 'cdp_key' &&
-        /^Arrow|^(Home|End|Escape)$/.test(String(args.key)) &&
-        el.matches('input,textarea,select,[contenteditable],[role="slider"],[role="combobox"]')
-      )
-        return null;
-      if (!args.confirmBeforeAction && nativeClick && el.matches('input[type="checkbox"],input[type="radio"],select,[role="checkbox"]'))
-        return null;
-      const filterLabel =
-        /^(搜索|查询|筛选|应用筛选|过滤|排序|升序|降序|下一页|上一页|search|filter|apply filters?|sort|next page|previous page)$/i;
-      const lookup = nativeClick && filterLabel.test(trim(fieldLabel(el), 100));
-      if (lookup && !args.confirmBeforeAction) return null;
-      const heading =
-        '允许在 ' + location.origin + ' 执行 ' + name + '（' + trim(safe(fieldLabel(el)), 160) + '）？';
+      const enter = name === 'cdp_key' && args.key === 'Enter';
+      const activate = name !== 'cdp_key' || enter || args.key === 'Space';
+      const submits = (e: Element) => (e instanceof HTMLButtonElement && e.type === 'submit') ||
+        (e instanceof HTMLInputElement && (e.type === 'submit' || e.type === 'image'));
+      // Enter in a text field activates the form's default submitter, which
+      // may be outside <form>. Use that same identity for clicks and Enter.
+      const implicit = form && enter && el instanceof HTMLInputElement &&
+        /^(?:text|search|email|number|tel|url|date|time|month|week|datetime-local)$/.test(el.type);
+      const submitter = implicit
+        ? Array.from(document.querySelectorAll<HTMLElement>('button,input')).find(e =>
+            submits(e) && (e as HTMLInputElement).form === form) ?? el
+        : el;
+      const nativeSubmit = !!form && activate && (implicit || submits(submitter));
+      const label = trim(fieldLabel(submitter), 160);
+      const signals = [label, submitter.title, submitter.getAttribute('data-action') || ''];
+      if (submitter.matches('button,a,[role=button],[role=menuitem],[role=tab]') && !submitter.querySelector(privateSelector))
+        signals.push(submitter.innerText);
+      if (submitter instanceof HTMLInputElement && /^(button|submit|image)$/.test(submitter.type))
+        signals.push(submitter.value, submitter.alt);
+      const command = submitter.matches('button,[role=button],[role=menuitem],input[type=button],input[type=submit]') ||
+        customControl(submitter);
+      const intents = signals.filter(Boolean).map(s => intent(s, command));
+      const link = el instanceof HTMLAnchorElement && el.hasAttribute('href') ? el : null;
+      const destination = link?.href || (nativeSubmit && submitter.hasAttribute('formaction')
+        ? (submitter as HTMLButtonElement).formAction : form?.action);
+      const endpoint = (nativeSubmit || link) && destination && new URL(destination, location.href);
+      const destructiveRoute = endpoint && (/(?:^|\/)(?:submit|delete|send|save|remove|pay|checkout)\/?$/i.test(endpoint.pathname)
+        || intent(endpoint.searchParams.get('action') || '') === 'commit');
+      // A search field alone does not make every submitter a query.
+      const search = intents.includes('lookup') || !!form && (implicit && submitter === el || !submitter.innerText?.trim()) &&
+        (form.matches('[role=search]') || !!form.querySelector('input[type=search],[role=searchbox]'));
+      // A model signal only adds risk. Navigation semantics never override a
+      // submit button, an imperative verb or a destructive destination.
+      const commit = args.externalEffect === true || (activate && (intents.includes('commit') ||
+        !!destructiveRoute || (nativeSubmit && !search)));
+      const navigation = !!link || intents.includes('lookup') ||
+        (nativeSubmit && search) || el.matches('[role=tab],[role=link],summary') ||
+        !!el.closest('nav,[role=navigation],[role=tablist]');
+      const adjustment = name === 'cdp_drag' && el.matches('canvas,input[type="range"],[role="slider"]') ||
+        name === 'cdp_key' && !activate && el.matches('input,textarea,select,[contenteditable],[role="slider"],[role="combobox"]') ||
+        el.matches('input[type="checkbox"],input[type="radio"],select,[role="checkbox"]');
+      const heading = '允许在 ' + location.origin + ' 执行 ' + name + '（' + trim(safe(fieldLabel(el)), 160) + '）？';
+      const coordinates = args.stamp
+        ? '\n坐标 ' + [args.x, args.y, args.endX, args.endY].filter(n => n !== undefined).join(', ')
+        : '';
+      const key = args.key ? '\n按键 ' + args.key : '';
+      const title = heading + coordinates + key;
+      if (!commit && !nativeSubmit && (navigation || adjustment))
+        return args.confirmBeforeAction ? title : null;
+
       const container = el.closest('[role="form"],[role="dialog"],dialog,fieldset');
       const nearby = form
-        ? [...form.elements, ...els.filter(e => isEditor(e) && form.contains(e))]
-        : container
-          ? Array.from(container.querySelectorAll<HTMLElement>(controlsSelector))
-          : els.filter((e) => (e as HTMLInputElement).form == null && inViewport(e));
+        ? [...form.elements, ...Array.from(form.querySelectorAll<HTMLElement>('[contenteditable]')).filter(isEditor)]
+        : Array.from((container ?? document).querySelectorAll<HTMLElement>(controlsSelector))
+            .filter(e => !!container || ((e as HTMLInputElement).form == null && inViewport(e)));
       const fields = nearby.filter(
         (e): e is HTMLElement =>
           e instanceof HTMLElement &&
@@ -813,30 +852,50 @@ export async function pageKernel(op: string, marker: string, args: Args, approve
           readValue(e) !== undefined,
       );
       if (fields.some(isPrivate)) fail('privacy', '操作涉及受保护的表单字段，请在网页中手动处理');
-      const details = fields.map((f) => safe(fieldLabel(f)) + ' = ' + safe(readValue(f) ?? ''));
-      const nativeSubmit = form && (
-        (name === 'cdp_key' && args.key === 'Enter')
-        || (nativeClick && el.matches('button:not([type]),button[type="submit"],input[type="submit"],input[type="image"]'))
-      );
-      if (!lookup && (nativeSubmit || commit)) {
-        const submitter =
-          form && name === 'cdp_key' && args.key === 'Enter'
-            ? form.querySelector<HTMLElement>(
-                'button:not([type]),button[type="submit"],input[type="submit"]',
-              ) || el
-            : el;
+      if (!commit && !args.confirmBeforeAction) return null;
+      const details = fields.map(f => safe(fieldLabel(f)) + ' = ' + safe(readValue(f) ?? ''));
+      if (commit) {
+        const row = rowContext(submitter);
+        const target = publicUrl(destination || location.href);
+        // A nearby search box or navigation filter belongs to a different
+        // operation. Keep it in the immediate approval snapshot, not its key.
+        const effectFields = form || container ? details : details.filter((_, i) => {
+          const f = fields[i]!;
+          return !disabled(f) && !f.matches('input[type=search],[role=searchbox]') &&
+            !f.closest('nav,search,[role=navigation],[role=search]') && intent(fieldLabel(f)) !== 'lookup';
+        });
+        // Keep legacy form fingerprints stable across tools, binding changes
+        // and repeated approvals. Never use transient DOM refs or coordinates.
         submissionKeyMaterial = JSON.stringify({
           origin: location.origin,
-          target: form ? publicUrl(form.action) : publicUrl(location.href),
-          label: trim(safe(fieldLabel(submitter)), 160),
-          fields: details,
+          target,
+          label: safe(label),
+          fields: effectFields,
+          ...(row && { row: row.key ?? row.hint }),
         });
+        const snapshot = JSON.stringify([
+          submissionKeyMaterial, location.href, destination, form?.method, form?.target,
+          submitter.getAttribute('formmethod'), submitter.getAttribute('formtarget'),
+          submitter.getAttribute('name'), submitter.getAttribute('value'),
+          submitter.getAttribute('data-action'),
+          fields.map(f => [f.getAttribute('name'), readValue(f)]),
+          form && Array.from(form.elements).filter(e => e.matches('input[type=hidden]'))
+            .map(e => [(e as HTMLInputElement).name, (e as HTMLInputElement).value]),
+        ]);
+        if (op === 'prepare') {
+          state!.prepared = { target: el, submitter, form, snapshot };
+        } else {
+          const prior = state!.prepared;
+          if (prior?.target !== el || prior.submitter !== submitter || prior.form !== form || prior.snapshot !== snapshot)
+            fail('confirmation', '提交目标或内容已变化，请重新确认');
+        }
+        const operation = signals.find(s => s && intent(s, command) === 'commit');
+        if (submitter !== el || (operation && operation !== label))
+          details.unshift('提交控件 ' + trim(safe(operation || label), 160));
+        if (row?.hint) details.unshift('目标行 ' + row.hint);
+        if (destination && target) details.unshift('操作地址 ' + target);
       }
-      const coordinates = args.stamp
-        ? '\n坐标 ' + [args.x, args.y, args.endX, args.endY].filter((n) => n !== undefined).join(', ')
-        : '';
-      const key = args.key ? '\n按键 ' + args.key : '';
-      const result = [heading + coordinates + key, ...details].join('\n');
+      const result = [title, ...details].join('\n');
       if (result.length > 12000) fail('permission', '表单内容超过确认预览长度，请手动处理');
       return result;
     }
@@ -1053,6 +1112,7 @@ export async function pageKernel(op: string, marker: string, args: Args, approve
     if (op === 'arm_click' && name === 'cdp_click' && el) {
       if (args.expectedRef && args.expectedRef !== entryFor(el).ref)
         fail('needs_observation', '坐标对应的目标已经变化，请重新观察');
+      if (submissionKeyMaterial || approved) armGate(el);
       state.clickProbe?.close();
       const target = el;
       const probe = {
@@ -1085,37 +1145,44 @@ export async function pageKernel(op: string, marker: string, args: Args, approve
       window.addEventListener('click', record, { capture: true, passive: true });
       return { ok: true, data: true };
     }
-    if (op === 'arm_gate' && el && name === 'pw_click') {
-      state.gate?.close();
-      const target = el,
-        entry = state.refs.get(String(args.ref));
-      const eventNames = ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'submit'];
+    // Revalidate at the browser event too. Focus and pointer handlers run
+    // between the controller's last check and the actual key, click or submit.
+    function armGate(target: HTMLElement) {
+      const current = state!;
+      current.gate?.close();
+      const keyboard = name === 'cdp_key';
+      const expected = submissionKeyMaterial ? current.prepared : undefined;
+      const signature = sig(target);
+      const eventNames = keyboard
+        ? ['keydown', ...(args.key === 'Space' ? ['keyup'] : []), 'click', 'submit']
+        : ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'submit'];
       const gate = {
         reason: null as string | null,
         close() {
           for (const type of eventNames) window.removeEventListener(type, intercept, true);
-          if (state.gate === gate) state.gate = undefined;
+          if (current.gate === gate) current.gate = undefined;
           clearTimeout(timer);
         },
       };
       function intercept(event: Event) {
         const path = event.composedPath();
-        const refHit = path.find(
-          (node) => node instanceof Element && node.getAttribute(refAttr) === args.ref,
-        );
-        if (
-          !path.includes(target) &&
-          !refHit &&
-          !(event instanceof SubmitEvent && event.submitter === target)
-        )
-          return;
-        if (
-          (refHit && refHit !== target) ||
-          !entry ||
-          !target.isConnected ||
-          sig(target) !== entry.signature ||
-          root.getAttribute(docAttr) !== marker
-        )
+        if (event instanceof KeyboardEvent) {
+          if (!event.isTrusted || event.code !== args.key) return;
+          if (document.activeElement !== target || !path.includes(target)) gate.reason = '输入焦点已变化';
+        } else if (event instanceof SubmitEvent) {
+          if (event.submitter !== target && event.target !== expected?.form) return;
+          if (event.submitter && event.submitter !== (expected?.submitter ?? target)) gate.reason = '提交控件已变化';
+        } else if (keyboard) {
+          // Enter can activate the form's default submitter via a trusted click.
+          if (!expected || !path.includes(expected.submitter)) return;
+        } else if (!path.includes(target)) {
+          const retargeted = name === 'cdp_click' && event instanceof MouseEvent && event.isTrusted &&
+            Math.abs(event.clientX - Number(args.x)) <= 1 && Math.abs(event.clientY - Number(args.y)) <= 1;
+          if (!retargeted && !path.some(n => n instanceof Element && n.getAttribute(refAttr) === args.ref)) return;
+          gate.reason = '控件已变化';
+        }
+        if (!target.isConnected || sig(target) !== signature || disabled(target) ||
+            root.getAttribute(docAttr) !== marker || isPrivate(target))
           gate.reason = '控件已变化';
         try {
           if (preview() !== approved) gate.reason = '确认内容已变化';
@@ -1128,13 +1195,20 @@ export async function pageKernel(op: string, marker: string, args: Args, approve
         }
       }
       const timer = setTimeout(() => gate.close(), 30000);
-      state.gate = gate;
+      current.gate = gate;
       for (const type of eventNames) window.addEventListener(type, intercept, true);
+    }
+    if (op === 'arm_gate' && el && (name === 'pw_click' || name === 'cdp_key')) {
+      if (name === 'cdp_key' && document.activeElement !== el)
+        fail('confirmation', '输入焦点已变化，请重新确认');
+      armGate(el);
       return { ok: true, data: true };
     }
     if (op === 'focus' && el) {
       el.focus({ preventScroll: true });
       if (document.activeElement !== el) fail('needs_observation', '控件未获得键盘焦点');
+      // Focus listeners can change an implicit submitter or an associated field.
+      if (preview() !== approved) fail('confirmation', '确认内容已变化');
       return { ok: true, data: true };
     }
     if (op === 'execute') {

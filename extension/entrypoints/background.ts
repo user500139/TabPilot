@@ -4,12 +4,18 @@ import { historyStore as db } from '../history';
 import { AgentRun, type Binding } from '../agent/run';
 import { NativeClient } from '../native';
 
+function messageText(input: unknown) {
+  if (typeof input !== 'string' || !input.trim() || input.length > 16000)
+    throw new Error('消息应在 1 至 16000 个字符内');
+  return input.trim();
+}
+
 export default defineBackground(() => {
-  const ready = db.recoverInterruptedTasks();
+  const ready = db.recoverInterruptedRuns();
   const native = new NativeClient();
   const panels = new Set<chrome.runtime.Port>();
   const runs = new Set<AgentRun>();
-  // Only an explicit Playwright connection needs to keep a page binding between tasks.
+  // Only an explicit Playwright connection needs to keep a page binding between runs.
   const bridges = new Map<number, Binding>();
   function pageOrigin(tab?: chrome.tabs.Tab) {
     if (!tab?.url || !/^https?:\/\//.test(tab.url)) return '';
@@ -43,7 +49,7 @@ export default defineBackground(() => {
   function tabChanged(tabId: number, origin?: string) {
     for (const run of runs) {
       if (!run.done && run.target?.tabId === tabId && run.target.origin !== origin)
-        void run.stop(true, '目标页已关闭或跨站，请在目标网页重新发送任务。');
+        run.invalidateTarget();
     }
     const bridge = bridges.get(tabId);
     if (bridge && bridge.origin !== origin) {
@@ -128,51 +134,51 @@ export default defineBackground(() => {
         case 'transcript':
           return {
             messages: await db.listMessages(params.id),
-            tasks: await db.listTasks(params.id),
+            runs: await db.listRuns(params.id),
           };
         case 'start': {
           if (pendingBridge) throw new Error('请先完成或取消 Playwright 连接');
-          if (starting || (run && !run.done)) throw new Error('当前任务仍在进行');
-          if (typeof params.goal !== 'string' || !params.goal.trim() || params.goal.length > 16000)
-            throw new Error('目标应在 1 至 16000 个字符内');
+          if (starting || (run && !run.done)) throw new Error('当前对话仍在运行');
+          const input = messageText(params.input);
           starting = true;
           try {
-            const tab = await activeTab();
+            const [tab, preferences] = await Promise.all([
+              activeTab(),
+              chrome.storage.local.get(['reviewActions', 'reviewAnswers']),
+            ]);
             const cid = params.conversationId || (await db.createConversation()).id;
             const origin = pageOrigin(tab);
-            const task = await db.createTask(cid, origin ? tab!.id! : -(1 + (windowId ?? 0)), params.goal.trim());
-            let binding: Binding | undefined;
-            try {
-              if (origin) {
-                binding = await bindingFor(tab!);
-                const current = await activeTab();
-                if (current?.id !== tab!.id || pageOrigin(current) !== origin)
-                  throw new Error('发送期间当前网页已变化，请在目标页重新发送。');
-              }
-            } catch (error) {
-              await db.updateTask(task.id, { status: 'failed', detail: String(error) });
-              throw error;
-            }
-            run = new AgentRun(task, binding, native, send);
-            runs.add(run);
-            try {
-              await db.appendMessage(cid, { role: 'user', taskId: task.id, text: task.goal });
-              if (!panels.has(port)) await run.stop(true);
-            } catch (error) {
-              await run.stop(true);
-              throw error;
-            }
-            return { taskId: task.id, conversationId: cid };
+            // Keep only a candidate. No page script, snapshot or tab lock until a tool is used.
+            const target = origin && tab?.id !== undefined ? {
+              tabId: tab.id,
+              origin,
+              bind: async () => {
+                const current = await chrome.tabs.get(tab.id!);
+                if (pageOrigin(current) !== origin || current.url !== tab.url)
+                  throw new Error('选定网页已变化，请在目标页重新发消息。');
+                return bindingFor(current);
+              },
+            } : undefined;
+            const record = await db.startRun(cid, input);
+            run = new AgentRun(record, target, native, send, {
+              reviewActions: preferences.reviewActions === true,
+              reviewAnswers: preferences.reviewAnswers === true,
+            });
+            if (!panels.has(port)) await run.stop(true);
+            else runs.add(run);
+            return { runId: record.id, conversationId: cid };
           } finally {
             starting = false;
           }
         }
+        case 'steer':
         case 'step':
         case 'confirm':
         case 'stop': {
-          if (!run || params.taskId !== run.task.id) throw new Error('当前侧栏未绑定此任务');
+          if (!run || params.runId !== run.record.id) throw new Error('当前侧栏未绑定此轮对话');
           const current = run;
           try {
+            if (method === 'steer') return await current.steer(messageText(params.input));
             if (method === 'step') return await current.step();
             if (method === 'confirm')
               return await current.confirm(params.callId, params.approved === true);

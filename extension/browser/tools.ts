@@ -23,6 +23,10 @@ function tool(name: string, description: string, properties: Record<string, Para
   if (['dom_click', 'cdp_click', 'cdp_key', 'pw_click'].includes(name)) {
     properties = {
       ...properties,
+      externalEffect: {
+        type: 'boolean',
+        description: 'True if this action can commit a change outside the current draft, e.g. send, pay, submit, save or delete. False for opening a view, reading history, searching or editing a draft. Cannot override browser checks or grant permission.',
+      },
       confirmBeforeAction: {
         type: 'boolean',
         description: 'Set true only if the user explicitly asked to review this action before execution. Otherwise false.',

@@ -10,6 +10,7 @@ export type Role = 'user' | 'assistant' | 'tool';
 export interface NewMessage {
   role: Role;
   text: string;
+  /** The persisted foreign key keeps its original name for existing histories. */
   taskId?: string;
   callId?: string;
   data?: unknown;
@@ -22,7 +23,7 @@ export interface HistoryMessage extends NewMessage {
   createdAt: number;
 }
 
-export type TaskStatus =
+export type RunStatus =
   | 'running'
   | 'awaiting_confirmation'
   | 'paused'
@@ -31,12 +32,13 @@ export type TaskStatus =
   | 'failed'
   | 'stopped';
 
-export interface Task {
+export interface Run {
   id: string;
   conversationId: string;
-  tabId: number;
-  goal: string;
-  status: TaskStatus;
+  input: string;
+  tabId?: number;
+  siteKey?: string;
+  status: RunStatus;
   detail?: string;
   createdAt: number;
   updatedAt: number;
@@ -44,12 +46,21 @@ export interface Task {
 
 export type ActionStatus = 'reserved' | 'dispatched' | 'succeeded' | 'failed' | 'unknown' | 'rejected';
 
+/** The agent's conclusion about a submission, separate from its dispatch status. */
+export interface Assessment {
+  runId: string;
+  observedBy: string;
+  outcome: 'confirmed' | 'failed' | 'unknown';
+}
+
 export interface Action {
   taskId: string;
   callId: string;
   tool: string;
   args: unknown;
   submissionKey?: string;
+  siteKey?: string;
+  assessment?: Assessment;
   status: ActionStatus;
   result?: unknown;
   createdAt: number;
@@ -85,6 +96,8 @@ export interface HistorySegment {
 }
 
 export interface ContextOptions {
+  /** Current messages are passed verbatim in the turn, not again in the history. */
+  currentRunId?: string;
   /** Budget already net of instructions, page observations, tool schemas and response allowance. */
   budgetTokens?: number;
   summarize?: (input: { messages: HistoryMessage[] }) => Promise<SummaryFact[]>;

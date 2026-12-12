@@ -19,7 +19,7 @@ export class PanelClient {
     });
     port.onDisconnect.addListener(() => {
       this.connection = undefined;
-      const error = new Error(chrome.runtime.lastError?.message || '后台连接已中断，请核对任务状态。');
+      const error = new Error(chrome.runtime.lastError?.message || '后台连接已中断，请核对执行状态。');
       this.pending.forEach((req) => req.reject(error));
       this.pending.clear();
       this.onEvent({ type: 'disconnect', detail: error.message });

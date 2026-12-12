@@ -25,7 +25,8 @@ export async function testBridge(base, directory = process.env.TAB_PILOT_BRIDGE_
   const bytes = await readFile(crx);
   assert.equal(
     createHash('sha256').update(bytes).digest('hex'),
-    '843be64a74cdc0ca24138499ab6ce9cd028877bcb5eaa57433c8036437cf5c6c',
+    // Playwright Extension 0.7.0, Chrome Web Store, 2026-12-12.
+    '5d917cdc64b849d9f431c6e217a458bd84207dc7f78a78b873ba05f804d2d8ad',
     'Web Store package changed. Review the official release or pass an unpacked extension directory.',
   );
   const zip = path.join(base, 'bridge.zip');

@@ -34,17 +34,17 @@ const submit = (id: string) => ({
 const answer = (text: string) => ({
   output: [{ type: 'message', content: [{ type: 'output_text', text }] }],
 });
-async function start(model: (params: { input: { content?: string }[]; tools: { name: string }[] }) => Promise<unknown>, goal = '提交报名，提交前给我确认') {
+async function start(model: (params: { input: { content?: string }[]; tools: { name: string }[] }) => Promise<unknown>, goal = '提交报名，提交前给我确认', preferences = {}) {
   const conversation = await db.createConversation('任务控制测试');
-  const task = await db.createTask(conversation.id, binding.tabId, goal);
-  await db.appendMessage(conversation.id, { role: 'user', taskId: task.id, text: task.goal });
+  const task = await db.startRun(conversation.id, goal);
+  await db.updateRun(task.id, { tabId: binding.tabId });
   const native = {
     request: async (method: string, params: { input: { content?: string }[] }) => {
       if (method !== 'model.turn') throw new Error('意外的方法 ' + method);
       return model(params);
     },
   } as NativeClient;
-  return { task, run: new AgentRun(task, binding, native, () => {}) };
+  return { task, run: new AgentRun(task, binding, native, () => {}, preferences) };
 }
 
 describe('agent stop, interruption and submission delivery', () => {
@@ -64,7 +64,7 @@ describe('agent stop, interruption and submission delivery', () => {
       await run.step();
       await run.step();
       expect(transport.execute).toHaveBeenCalledTimes(1);
-      const saved = await db.getTask(task.id);
+      const saved = await db.getRun(task.id);
       expect(saved?.status).toBe('paused');
       expect(saved?.detail).toContain('未执行发送或提交');
       expect(saved?.detail).not.toContain('动作已发出');
@@ -103,7 +103,7 @@ describe('agent stop, interruption and submission delivery', () => {
     }));
     for (let i = 0; i < 51; i++) await run.step();
     expect(count).toBe(50);
-    expect(await db.getTask(task.id)).toMatchObject({
+    expect(await db.getRun(task.id)).toMatchObject({
       status: 'paused',
       detail: expect.stringContaining('50'),
     });
@@ -174,7 +174,7 @@ describe('agent stop, interruption and submission delivery', () => {
     expect(transport.prepare.mock.calls.filter(([, name]) => name === 'cdp_screenshot')).toHaveLength(3);
     expect(transport.execute.mock.calls.filter(([, name]) => name === 'cdp_screenshot')).toHaveLength(3);
     expect((await db.listActions(task.id)).find(a => a.callId === '7')?.status).toBe('rejected');
-    expect(await db.getTask(task.id)).toMatchObject({ status: 'paused', detail: expect.stringContaining('3 次') });
+    expect(await db.getRun(task.id)).toMatchObject({ status: 'paused', detail: expect.stringContaining('3 次') });
   });
 
   it('resets on success, counts different errors separately and re-enables screenshots on a new page visit', async () => {
@@ -214,7 +214,7 @@ describe('agent stop, interruption and submission delivery', () => {
     const { run, task } = await start(async () => calls.shift());
     for (let i = 0; i < 5; i++) await run.step();
     expect(transport.execute).toHaveBeenCalledTimes(1);
-    expect(await db.getTask(task.id)).toMatchObject({
+    expect(await db.getRun(task.id)).toMatchObject({
       status: 'paused', detail: expect.stringMatching(/第 3 轮.*dom_click.*covered.*被遮挡.*失败 3 次/),
     });
     const reply = (await db.listMessages(task.conversationId)).at(-1)?.text;
@@ -253,7 +253,7 @@ describe('agent stop, interruption and submission delivery', () => {
     }, '检查详情');
     for (let i = 0; i < 22; i++) await run.step();
     expect(wait).toHaveBeenCalledTimes(3);
-    const detail = (await db.getTask(task.id))?.detail;
+    const detail = (await db.getRun(task.id))?.detail;
     expect(detail).toMatch(/第 15 轮.*cdp_click.*详情.*3 次.*未观察到预期结果/);
     expect(detail).not.toContain('截图');
     const reply = (await db.listMessages(task.conversationId)).at(-1)?.text;
@@ -300,7 +300,7 @@ describe('agent stop, interruption and submission delivery', () => {
     for (let i = 0; i < 4; i++) await run.step();
     expect(transport.prepare).toHaveBeenCalledTimes(3);
     expect(transport.execute).not.toHaveBeenCalled();
-    expect(await db.getTask(task.id)).toMatchObject({ status: 'paused' });
+    expect(await db.getRun(task.id)).toMatchObject({ status: 'paused' });
   });
 
   it('saves a partial answer on the last round without dispatching another browser operation', async () => {
@@ -315,7 +315,7 @@ describe('agent stop, interruption and submission delivery', () => {
     });
     for (let i = 0; i < 51; i++) await run.step();
     expect(calls).toBe(50);
-    expect(await db.getTask(task.id)).toMatchObject({ status: 'paused' });
+    expect(await db.getRun(task.id)).toMatchObject({ status: 'paused' });
     const messages = await db.listMessages(task.conversationId);
     expect(messages.at(-1)?.text).toContain('权限已核实，consumer 列表仍待核实。');
     expect(transport.execute).not.toHaveBeenCalled();
@@ -329,13 +329,13 @@ describe('agent stop, interruption and submission delivery', () => {
         call_id: 'round-' + calls, arguments: '{"query":"报名"}' }] };
     });
     for (let i = 0; i < 50; i++) await run.step();
-    expect((await db.getTask(task.id))?.status).toBe('awaiting_confirmation');
+    expect((await db.getRun(task.id))?.status).toBe('awaiting_confirmation');
     expect(transport.execute).not.toHaveBeenCalled();
     await run.confirm('last-submit', true);
     await run.step();
     expect(calls).toBe(50);
     expect(transport.execute).toHaveBeenCalledTimes(1);
-    expect((await db.getTask(task.id))?.status).toBe('uncertain');
+    expect((await db.getRun(task.id))?.status).toBe('uncertain');
     expect((await db.listMessages(task.conversationId)).at(-1)?.text).toContain('回执仍待核实');
   });
 
@@ -343,10 +343,9 @@ describe('agent stop, interruption and submission delivery', () => {
     transport.prepare
       .mockResolvedValueOnce({ confirmation: '打开详情' })
       .mockResolvedValueOnce({ confirmation: '展开报名表' });
-    const responses = [submit('detail'), submit('expand'), submit('send'), {
-      output: [{ type: 'function_call', name: 'finish_submission', call_id: 'receipt',
-        arguments: JSON.stringify({ state: 'confirmed', evidence: 'E1', answer: '已报名' }) }],
-    }];
+    const responses = [submit('detail'), submit('expand'),
+      toolCall('send', 'dom_click', { ref: 'submit', externalEffect: true, confirmBeforeAction: false }),
+      answer('报名已登记，回执 B-42')];
     transport.observe.mockResolvedValue({ text: '报名', controls: [] });
     const { task, run } = await start(async () => responses.shift(), '打开报名表并提交报名');
     for (let i = 0; i < 2; i++) expect((await run.step()).awaiting).toBe(false);
@@ -355,6 +354,82 @@ describe('agent stop, interruption and submission delivery', () => {
     expect((await run.step()).done).toBe(true);
     expect(transport.execute).toHaveBeenCalledTimes(3);
     expect((await db.listMessages(task.conversationId)).at(-1)?.text).toContain('B-42');
+  });
+
+  it('does not let the model override mandatory review or edit the request under approval', async () => {
+    const { run, task } = await start(async () =>
+      toolCall('always', 'dom_click', { ref: 'submit', externalEffect: true, confirmBeforeAction: false }),
+      '提交报名', { reviewActions: true });
+    expect((await run.step()).awaiting).toBe(true);
+    await expect(run.steer('直接提交')).rejects.toThrow('确认');
+    await expect(run.confirm('different-call', true)).rejects.toThrow('失效');
+    await run.confirm('always', false);
+    expect(transport.execute).not.toHaveBeenCalled();
+    expect((await db.listActions(task.id))[0].status).toBe('rejected');
+  });
+
+  it('keeps optional planning local and ends a clarification without a web action or review', async () => {
+    const respond = vi.fn().mockResolvedValueOnce(toolCall('plan', 'update_plan', { steps: ['核对信息', '填写'] }))
+      .mockImplementationOnce(async ({ input }) => {
+        expect(input[0].content).toContain('核对信息');
+        return answer('先告诉我日期好吗？');
+      });
+    const { run, task } = await start(respond, '帮我报名', { reviewAnswers: true });
+    await run.step();
+    await run.step();
+    expect(respond).toHaveBeenCalledTimes(2);
+    expect(transport.execute).not.toHaveBeenCalled();
+    expect((await db.listMessages(task.conversationId)).at(-1)?.text).toBe('先告诉我日期好吗？');
+  });
+
+  it.each(['correct', 'timeout', 'tool', 'deadline'])('isolates the optional reviewer and keeps a usable answer on %s', async mode => {
+    transport.prepare.mockResolvedValue({ confirmation: null });
+    transport.execute.mockResolvedValue({ data: { text: '已发送', controls: [] }, summary: '已读取' });
+    const respond = vi.fn().mockResolvedValueOnce(toolCall('observe', 'dom_observe'))
+      .mockResolvedValueOnce(answer('候选答案')).mockImplementationOnce(async () => {
+        if (mode === 'timeout') throw new Error('复核超时');
+        if (mode === 'tool') return submit('forbidden');
+        if (mode === 'deadline') vi.setSystemTime(Date.now() + 300_001);
+        return answer('已核实的答案');
+      });
+    const { run, task } = await start(respond, '查一下记录', { reviewAnswers: true });
+    await run.step();
+    if (mode === 'deadline') vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      await run.step();
+    } finally {
+      if (mode === 'deadline') vi.useRealTimers();
+    }
+    expect(respond).toHaveBeenCalledTimes(3);
+    expect(respond.mock.calls[2][0].tools).toEqual([]);
+    expect(transport.execute).toHaveBeenCalledTimes(1);
+    const messages = await db.listMessages(task.conversationId);
+    expect(messages.map(m => m.role)).toEqual(['user', 'assistant']);
+    expect(messages.at(-1)?.text).toBe(mode === 'correct' ? '已核实的答案' : '候选答案');
+    expect((await db.listModelCalls(task.id))).toHaveLength(3);
+  });
+
+  it('discards a stale model proposal when a clarification arrives during preparation', async () => {
+    const preparing = Promise.withResolvers<void>();
+    const proceed = Promise.withResolvers<void>();
+    transport.prepare.mockImplementation(async () => {
+      preparing.resolve();
+      await proceed.promise;
+      return { confirmation: null };
+    });
+    const respond = vi.fn().mockResolvedValueOnce(submit('before'))
+      .mockResolvedValueOnce(answer('只讨论，不再点击。'));
+    const { run, task } = await start(respond);
+    const step = run.step();
+    await preparing.promise;
+    await run.steer('先不用点击');
+    proceed.resolve();
+    await step;
+    await run.step();
+    expect(transport.execute).not.toHaveBeenCalled();
+    expect(respond.mock.calls[1][0].input[0].content).toContain('先不用点击');
+    expect((await db.listActions(task.id))[0].status).toBe('rejected');
+    expect((await db.listMessages(task.conversationId)).map(m => m.role)).toEqual(['user','user','assistant']);
   });
 
   it('ignores a late model answer after the user stops', async () => {
@@ -369,7 +444,7 @@ describe('agent stop, interruption and submission delivery', () => {
     await run.stop();
     late.resolve(answer('迟到的成功'));
     await step;
-    expect((await db.getTask(task.id))?.status).toBe('stopped');
+    expect((await db.getRun(task.id))?.status).toBe('stopped');
     expect((await db.listMessages(task.conversationId)).map((m) => m.role)).toEqual(['user']);
     expect(transport.execute).not.toHaveBeenCalled();
   });
@@ -390,69 +465,78 @@ describe('agent stop, interruption and submission delivery', () => {
     await approval;
     await run.step();
     expect(transport.execute).toHaveBeenCalledTimes(1);
-    expect((await db.getTask(task.id))?.status).toBe('uncertain');
+    expect((await db.getRun(task.id))?.status).toBe('uncertain');
     expect(
       (await db.listMessages(task.conversationId)).filter((m) => m.role === 'assistant'),
     ).toHaveLength(0);
   });
 
-  it('records an unknown browser receipt and suppresses subsequent dispatch for that task', async () => {
-    transport.execute.mockRejectedValue(
+  it('allows observation after an uncertain dispatch and rejects another submit in the same run', async () => {
+    transport.execute.mockRejectedValueOnce(
       Object.assign(new Error('提交已发出，回执断开'), { code: 'unknown_result' }),
-    );
-    const { task, run } = await start(async () => submit('lost'));
+    ).mockResolvedValue({ data: { text: '暂无记录', controls: [] }, summary: '已读取' });
+    transport.prepare.mockResolvedValueOnce({ confirmation: '预览', submissionKeyMaterial: 's' })
+      .mockResolvedValueOnce({ confirmation: '预览', submissionKeyMaterial: 's' })
+      .mockResolvedValue({ confirmation: null });
+    const responses = [submit('lost'), toolCall('repeat', 'dom_click', { ref: 'submit', externalEffect: true }),
+      toolCall('lookup', 'dom_observe'), answer('已尝试发送，暂未查到记录。')];
+    const { task, run } = await start(async () => responses.shift());
+    await run.step();
+    await run.confirm('lost', true);
+    for (let i = 0; i < 3; i++) await run.step();
+    expect((await db.getRun(task.id))?.status).toBe('completed');
+    const actions = await db.listActions(task.id);
+    expect(actions.find(a => a.callId === 'lost')?.status).toBe('unknown');
+    expect(actions.find(a => a.callId === 'repeat')?.status).toBe('rejected');
+    expect(transport.execute.mock.calls.map(args => args[1])).toEqual(['dom_click', 'dom_observe']);
+    expect((await db.listMessages(task.conversationId)).at(-1)?.text).toBe('已尝试发送，暂未查到记录。');
+  });
+
+  it('persists an answer even when post-dispatch observation is unavailable', async () => {
+    transport.execute.mockRejectedValue(Object.assign(new Error('回执断开'), { code: 'unknown_result' }));
+    const responses = [submit('lost'), answer('提交状态暂时无法查明。')];
+    const { task, run } = await start(async () => responses.shift());
     await run.step();
     await run.confirm('lost', true);
     await run.step();
-    expect((await db.getTask(task.id))?.status).toBe('uncertain');
-    expect(await db.listActions(task.id)).toMatchObject([{ callId: 'lost', status: 'unknown' }]);
-    expect(transport.execute).toHaveBeenCalledTimes(1);
+    expect((await db.getRun(task.id))?.status).toBe('uncertain');
+    expect((await db.listMessages(task.conversationId)).at(-1)).toMatchObject({
+      role: 'assistant', text: '提交状态暂时无法查明。',
+    });
   });
 
-  it('verifies a new receipt by its evidence number and saves it against the original tool call', async () => {
-    transport.prepare.mockResolvedValue({
-      confirmation: '确认提交',
-      submissionKeyMaterial: 'target and fields',
+  it('stores a semantic assessment separately without appending page text to the reply', async () => {
+    transport.observe.mockResolvedValueOnce({ text: '提交表单', controls: [] })
+      .mockResolvedValue({ text: '报名已完成，回执 ABC-42，其他敏感信息', controls: [] });
+    const responses = [submit('submit-7'),
+      toolCall('verify-8', 'record_outcome', { actionId: 'A1', outcome: 'confirmed' }),
+      answer('报名成功，回执 ABC-42')];
+    const { task, run } = await start(async ({tools}) => {
+      expect(tools.map(t => t.name)).not.toContain('finish_submission');
+      return responses.shift();
     });
-    transport.observe
-      .mockResolvedValueOnce({ text: '提交表单', controls: [] })
-      .mockResolvedValue({ text: '提交表单\n报名成功，回执 ABC-42', controls: [] });
-    const responses = [
-      submit('submit-7'),
-      {
-        output: [
-          {
-            type: 'function_call',
-            name: 'finish_submission',
-            call_id: 'verify-8',
-            arguments: JSON.stringify({ state: 'confirmed', evidence: 'E1', answer: '报名成功' }),
-          },
-        ],
-      },
-    ];
-    const { task, run } = await start(async () => responses.shift());
     expect((await run.step()).awaiting).toBe(true);
     await run.confirm('submit-7', true);
+    expect((await run.step()).done).toBe(false);
     expect((await run.step()).done).toBe(true);
-    expect(await db.getTask(task.id)).toMatchObject({ status: 'completed' });
-    expect((await db.listMessages(task.conversationId)).at(-1)?.text).toContain('ABC-42');
-    expect(await db.listActions(task.id)).toMatchObject([
-      { callId: 'submit-7', status: 'succeeded' },
-      { callId: 'verify-8', status: 'succeeded' },
-    ]);
+    expect(await db.getRun(task.id)).toMatchObject({ status: 'completed' });
+    expect((await db.listMessages(task.conversationId)).at(-1)?.text).toBe('报名成功，回执 ABC-42');
+    expect((await db.listActions(task.id)).find(a => a.callId === 'submit-7')).toMatchObject({
+      status: 'succeeded', assessment: { runId: task.id, observedBy: 'submit-7', outcome: 'confirmed' },
+    });
     expect(transport.execute).toHaveBeenCalledTimes(1);
   });
 
   it('honors persisted stops across independent worker connections', async () => {
     const c = await db.createConversation();
-    const t = await db.createTask(c.id, 99, '查找');
+    const t = await db.startRun(c.id, '查找');
     const nextWorker = new HistoryStore();
     try {
       await db.reserveAction(t.id, 'call', 'read', {});
-      await nextWorker.updateTask(t.id, { status: 'stopped' }, 'running');
+      await nextWorker.updateRun(t.id, { status: 'stopped' }, 'running');
       expect(await db.beginDispatched(t.id, 'call')).toBe(false);
       await expect(db.completeWithAnswer(t.id, '迟到的回复')).rejects.toThrow();
-      expect(await nextWorker.listMessages(c.id)).toEqual([]);
+      expect((await nextWorker.listMessages(c.id)).map(m => m.role)).toEqual(['user']);
     } finally {
       await nextWorker.close();
     }
@@ -460,7 +544,7 @@ describe('agent stop, interruption and submission delivery', () => {
 
   it('blocks the same submission under a new call ID and requires verification after a worker restart', async () => {
     const c = await db.createConversation();
-    const t = await db.createTask(c.id, 97, '报名');
+    const t = await db.startRun(c.id, '报名');
     const key = 'a'.repeat(64);
     await db.reserveAction(t.id, 'a', 'dom_click', { fingerprint: 'one' });
     expect(await db.beginDispatched(t.id, 'a', key)).toBe(true);
@@ -469,8 +553,8 @@ describe('agent stop, interruption and submission delivery', () => {
     expect(await db.beginDispatched(t.id, 'b', key)).toBe(false);
     const secondWorker = new HistoryStore();
     try {
-      await secondWorker.recoverInterruptedTasks();
-      expect(await secondWorker.getTask(t.id)).toMatchObject({ status: 'uncertain' });
+      await secondWorker.recoverInterruptedRuns();
+      expect(await secondWorker.getRun(t.id)).toMatchObject({ status: 'uncertain' });
       expect((await secondWorker.listActions(t.id)).map((a) => a.status).sort()).toEqual([
         'rejected',
         'succeeded',

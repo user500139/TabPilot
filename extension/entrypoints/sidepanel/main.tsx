@@ -1,15 +1,16 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import type { Conversation, HistoryMessage, Task } from '../../history/types';
+import type { Conversation, Run } from '../../history/types';
 import { PanelClient } from './client';
 import { configStatus, configUpdate, selectedSource, type ModelConfig, type ModelSource } from './model-settings';
+import { ReviewSettings } from './review-settings';
+import { transcriptRows, type Transcript } from './transcript';
 import './style.css';
 
 const client = new PanelClient();
 const extensionVersion = chrome.runtime.getManifest().version;
-type Transcript = { messages: HistoryMessage[]; tasks: Task[] };
 type Approval = { callId: string; preview: string };
-const statusLabels: Record<Task['status'], string> = {
+const statusLabels: Record<Run['status'], string> = {
   running: '执行中',
   awaiting_confirmation: '等待确认',
   paused: '已暂停',
@@ -67,12 +68,18 @@ function App() {
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [selected, setSelected] = useState('');
   const selection = useRef('');
-  const [transcript, setTranscript] = useState<Transcript>({ messages: [], tasks: [] });
+  const [transcript, setTranscript] = useState<Transcript>({ messages: [], runs: [] });
+  const rows = useMemo(() => transcriptRows(transcript), [transcript]);
+  const reloadRequest = useRef(0);
   const [target, setTarget] = useState<{ origin: string; tabId?: number }>({ origin: '' });
   const { origin } = target;
-  const [goal, setGoal] = useState('');
+  const [draft, setDraft] = useState('');
+  const drafts = useRef(new Map<string, string>());
+  const [posting, setPosting] = useState(false);
+  const [confirming, setConfirming] = useState(false);
+  const [stopping, setStopping] = useState(false);
   const [active, setActive] = useState('');
-  const taskRef = useRef('');
+  const runRef = useRef('');
   const [progress, setProgress] = useState('');
   const [approval, setApproval] = useState<Approval>();
   const [error, setError] = useState('');
@@ -83,21 +90,26 @@ function App() {
   const [key, setKey] = useState('');
   const [configMessage, setConfigMessage] = useState('');
   const [saving, setSaving] = useState(false);
+  const [savingReview, setSavingReview] = useState(false);
   const end = useRef<HTMLDivElement>(null);
   const select = (id: string) => {
     setTarget({ origin: '' });
+    setTranscript({ messages: [], runs: [] });
     selection.current = id;
     setSelected(id);
+    setDraft(drafts.current.get(id) || '');
   };
   async function reload(id = selection.current) {
+    const request = ++reloadRequest.current;
     const list = await client.call<Conversation[]>('conversations');
+    if (selection.current !== id || reloadRequest.current !== request) return;
     setConversations(list);
-    if (!id) {
-      setTranscript({ messages: [], tasks: [] });
-      return;
-    }
+    if (!id) return;
     const data = await client.call<Transcript>('transcript', { id });
-    if (selection.current === id) setTranscript(data);
+    if (selection.current === id && reloadRequest.current === request) setTranscript(data);
+  }
+  function refreshTranscript() {
+    void reload().catch((e) => setError(errText(e)));
   }
   const targetRequest = useRef(0);
   async function refreshTarget() {
@@ -109,16 +121,18 @@ function App() {
   }
   useEffect(() => {
     client.onEvent = (event) => {
-      if (event.type === 'progress') setProgress('第 ' + event.round + ' 轮 · ' + event.detail);
-      if (event.type === 'confirmation') setApproval({ callId: event.callId, preview: event.preview });
+      if (event.type === 'progress') setProgress('第 ' + event.round + ' 步 · ' + event.detail);
+      if (event.type === 'confirmation' && runRef.current) {
+        setApproval({ callId: event.callId, preview: event.preview });
+        setProgress('等待你确认操作');
+      }
       if (event.type === 'target' || event.type === 'tabChanged')
         void refreshTarget().catch((e) => setError(errText(e)));
-      if (event.type === 'refresh') void reload().catch((e) => setError(errText(e)));
-      if (event.type === 'disconnect' && taskRef.current) {
+      if (event.type === 'refresh') refreshTranscript();
+      if (event.type === 'disconnect' && runRef.current) {
         setError(event.detail);
-        setActive('');
-        taskRef.current = '';
-        setApproval(undefined);
+        clearRun(runRef.current);
+        refreshTranscript();
       }
     };
     void (async () => {
@@ -144,10 +158,22 @@ function App() {
   }, []);
   useEffect(() => {
     end.current?.scrollIntoView({ block: 'end' });
-  }, [transcript.messages.length, approval, active]);
+  }, [rows.length, approval, active, error, settings, selected]);
+  useEffect(() => {
+    // The driver is idle during approval. Closing the target can still end
+    // the run in the background, invalidating the card without another step.
+    if (!approval || confirming) return;
+    const run = transcript.runs.find((item) => item.id === active);
+    if (run && run.status !== 'running' && run.status !== 'awaiting_confirmation') {
+      clearRun(run.id);
+      void refreshTarget().catch((e) => setError(errText(e)));
+    }
+  }, [transcript.runs, active, approval, confirming]);
   async function selectConversation(id: string) {
     setReady(false);
     try {
+      if (draft) drafts.current.set(selection.current, draft);
+      else drafts.current.delete(selection.current);
       select(id || (await client.call<Conversation>('create')).id);
       setError('');
       await Promise.all([reload(), refreshTarget()]);
@@ -198,83 +224,108 @@ function App() {
     }
   }
   function clearRun(id: string) {
-    if (taskRef.current !== id) return;
-    taskRef.current = '';
+    if (runRef.current !== id) return;
+    runRef.current = '';
     setActive('');
     setProgress('');
     setApproval(undefined);
   }
   async function drive(id: string) {
     try {
-      while (taskRef.current === id) {
-        const state = await client.call('step', { taskId: id });
+      while (runRef.current === id) {
+        const state = await client.call('step', { runId: id });
+        if (runRef.current !== id) return;
         if (state.done) {
           clearRun(id);
-          await reload();
+          refreshTranscript();
           return;
         }
         if (state.awaiting) return;
       }
     } catch (e) {
+      if (runRef.current !== id) return;
       clearRun(id);
       setError(errText(e));
-      await reload();
+      refreshTranscript();
     }
   }
-  async function start(event: React.FormEvent) {
+  const locked = !ready || posting || !!approval || confirming || stopping;
+  async function send(event: React.FormEvent) {
     event.preventDefault();
-    if (!goal.trim() || taskRef.current) return;
-    const text = goal.trim();
-    taskRef.current = 'starting';
-    setActive('starting');
+    const input = draft.trim();
+    if (!input || locked || active !== runRef.current) return;
+    setPosting(true);
     setError('');
-    setProgress('正在创建任务');
     try {
-      const { taskId, conversationId } = await client.call('start', {
-        goal: text,
-        conversationId: selection.current,
-      });
-      if (selection.current !== conversationId) select(conversationId);
-      taskRef.current = taskId;
-      setActive(taskId);
-      setGoal('');
-      await reload(conversationId);
-      await drive(taskId);
+      if (active) {
+        // The current driver continues. A late rejection must leave the draft
+        // intact, without implicitly starting a different run.
+        const accepted = await client.call<boolean>('steer', { runId: active, input });
+        if (!accepted) throw new Error('未能追加说明，输入内容已保留。');
+      } else {
+        const { runId, conversationId } = await client.call('start', {
+          input,
+          conversationId: selection.current,
+        });
+        if (selection.current !== conversationId) select(conversationId);
+        runRef.current = runId;
+        setActive(runId);
+        setProgress('正在处理消息');
+        void drive(runId);
+      }
+      drafts.current.delete(selection.current);
+      setDraft('');
+      refreshTranscript();
     } catch (e) {
-      clearRun(taskRef.current);
       setError(errText(e));
+    } finally {
+      setPosting(false);
     }
   }
   async function confirm(approved: boolean) {
-    if (!approval) return;
+    if (!approval || confirming || stopping) return;
     const { callId } = approval;
-    const id = taskRef.current;
-    setApproval(undefined);
+    const id = runRef.current;
+    if (!id) return;
+    setConfirming(true);
+    setError('');
+    setProgress(approved ? '正在执行已确认的操作' : '正在取消操作');
     try {
-      const state = await client.call('confirm', { taskId: id, callId, approved });
+      const state = await client.call('confirm', { runId: id, callId, approved });
+      if (runRef.current !== id) return;
+      setApproval(undefined);
       if (state.done) {
         clearRun(id);
-        await reload();
-      } else await drive(id);
+        refreshTranscript();
+      } else void drive(id);
     } catch (e) {
-      setError(errText(e));
+      if (runRef.current === id) {
+        setError(errText(e));
+        setProgress('请核对当前操作');
+      }
+    } finally {
+      setConfirming(false);
     }
   }
   async function stop() {
-    const id = taskRef.current;
+    const id = runRef.current;
+    if (!id || stopping) return;
+    setStopping(true);
     try {
-      await client.call('stop', { taskId: id });
+      await client.call('stop', { runId: id });
       clearRun(id);
-      await reload();
+      refreshTranscript();
     } catch (e) {
-      setError(errText(e));
+      if (runRef.current === id) setError(errText(e));
+    } finally {
+      setStopping(false);
     }
   }
   return (
     <div className="shell">
       <header>
         <h1>Tab Pilot <small>v{extensionVersion}</small></h1>
-        <button className="quiet" disabled={saving} onClick={() => void openSettings()}>
+        <button className="quiet" disabled={saving || !!active || posting} onClick={() => void openSettings()}>
           模型设置
         </button>
       </header>
@@ -327,6 +378,7 @@ function App() {
             <div className="actions">
               <button
                 type="button"
+                disabled={savingReview}
                 onClick={() => {
                   setKey('');
                   setSettings(false);
@@ -339,13 +391,14 @@ function App() {
               </button>
             </div>
           </form>
+          <ReviewSettings writing={savingReview} setWriting={setSavingReview} />
         </main>
       ) : (
         <>
           <nav>
             <select
               aria-label="历史对话"
-              disabled={!!active || !ready}
+              disabled={!!active || locked}
               value={selected}
               onChange={(e) => void selectConversation(e.target.value)}
             >
@@ -356,41 +409,34 @@ function App() {
                 </option>
               ))}
             </select>
-            <button disabled={!!active || !ready} onClick={() => void selectConversation('')}>
+            <button disabled={!!active || locked} onClick={() => void selectConversation('')}>
               新对话
             </button>
           </nav>
-          <div className="target">
+          <div className="target" title="仅在需要网页工具时读取目标页面">
             <span className={'dot ' + (origin ? 'bound' : '')} />
             <span>{origin || '当前没有可操作的网页'}</span>
           </div>
           <PlaywrightConnection conversationId={selected} tabId={target.tabId} origin={origin} active={!!active} onError={setError} />
           <main className="thread" aria-label="对话记录">
-            {!transcript.messages.length && (
+            {!rows.length && !active && (
               <section className="empty">
-                <h2>你想在这个网页上做什么？</h2>
-                <p>发送目标后，Tab Pilot 会自动接入当前网页。</p>
+                <h2>有什么可以帮你？</h2>
+                <p>可以直接聊天，也可以让我操作网页。需要时我才会读取页面。</p>
               </section>
             )}
-            {transcript.messages
-              .filter((m) => m.role !== 'tool')
-              .map((m) => (
-                <article key={m.id} className={'message ' + m.role}>
-                  <div className="speaker">{m.role === 'user' ? '你' : 'Tab Pilot'}</div>
-                  <div>{m.text}</div>
-                </article>
-              ))}
-            {transcript.tasks
-              .filter((t) => !['running', 'awaiting_confirmation', 'completed'].includes(t.status))
-              .slice(0, 3)
-              .reverse()
-              .map((t) => (
-                <div className="notice" key={t.id}>
-                  <strong>{statusLabels[t.status]}</strong>
-                  <p>{t.goal}</p>
-                  <p>{t.detail}</p>
-                </div>
-              ))}
+            {rows.map((row) => row.kind === 'message' ? (
+              <article key={row.message.id} className={'message ' + row.message.role}>
+                <div className="speaker">{row.message.role === 'user' ? '你' : 'Tab Pilot'}</div>
+                <div>{row.message.text}</div>
+              </article>
+            ) : (
+              <div className="notice" key={row.run.id}>
+                <strong>{statusLabels[row.run.status]}</strong>
+                {row.input && <p>{row.input}</p>}
+                {row.detail && <p>{row.detail}</p>}
+              </div>
+            ))}
             {active && (
               <div className="live" role="status">
                 {progress}
@@ -401,8 +447,8 @@ function App() {
                 <h2>确认操作</h2>
                 <pre>{approval.preview}</pre>
                 <div className="actions">
-                  <button onClick={() => void confirm(false)}>拒绝</button>
-                  <button className="primary" onClick={() => void confirm(true)}>
+                  <button disabled={confirming || stopping} onClick={() => void confirm(false)}>拒绝</button>
+                  <button className="primary" disabled={confirming || stopping} onClick={() => void confirm(true)}>
                     确认执行
                   </button>
                 </div>
@@ -415,28 +461,34 @@ function App() {
             )}
             <div ref={end} />
           </main>
-          <form className="composer" onSubmit={start}>
+          <form className="composer" onSubmit={send}>
             <textarea
               aria-label="任务目标"
-              placeholder="描述目标，或接着上次的对话提问…"
+              placeholder={approval
+                ? '请先确认或拒绝上方操作…'
+                : active ? '补充要求，下一步会参考你的说明…' : '提问、聊聊，或让我帮你操作网页…'}
               rows={3}
-              value={goal}
+              value={draft}
+              disabled={!ready || !!approval || confirming || stopping}
+              readOnly={posting}
               maxLength={16000}
-              onChange={(e) => setGoal(e.target.value)}
+              onChange={(e) => setDraft(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) e.currentTarget.form?.requestSubmit();
+                if (!e.nativeEvent.isComposing && e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+                  e.preventDefault();
+                  e.currentTarget.form?.requestSubmit();
+                }
               }}
             />
             <div className="actions">
-              {active ? (
-                <button type="button" disabled={active === 'starting'} onClick={() => void stop()}>
-                  停止任务
-                </button>
-              ) : (
-                <button className="primary" disabled={!goal.trim() || !ready}>
-                  发送
+              {active && (
+                <button type="button" aria-label="停止任务" disabled={stopping} onClick={() => void stop()}>
+                  {stopping ? '正在停止…' : '停止执行'}
                 </button>
               )}
+              <button className="primary" disabled={!draft.trim() || locked}>
+                {posting ? '正在发送…' : active ? '追加说明' : '发送'}
+              </button>
             </div>
           </form>
         </>

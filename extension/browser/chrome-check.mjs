@@ -10,6 +10,7 @@ import { chromium } from 'playwright';
 import { build } from 'vite';
 import { startSite } from '../../tests/site.mjs';
 import { checkCustomControls } from '../../tests/custom-controls.mjs';
+import { checkActionRisk } from '../../tests/action-risk.mjs';
 import { checkTableActions } from '../../tests/table-actions.mjs';
 import { checkScreenshotStability } from '../../tests/screenshot-stability.mjs';
 import { checkRichText } from '../../tests/rich-text.mjs';
@@ -72,7 +73,9 @@ try {
     executablePath: process.env.TABPILOT_CFT_EXECUTABLE,
     channel: 'chromium',
     headless: true,
-    viewport: { width: 900, height: 650 },
+    // Use the browser's own viewport. Playwright's device metrics override
+    // competes with the extension's CDP screenshot session in Chromium 145.
+    viewport: null,
     args: [`--disable-extensions-except=${ext}`, `--load-extension=${ext}`],
   });
   const worker =
@@ -121,6 +124,7 @@ try {
   const rejected = async (promise, code) => assert.equal((await promise).error, code);
   await checkRichText({ p, worker, binding, invoke, ok });
   await checkCustomControls({ p, binding, invoke, ok, rejected });
+  await checkActionRisk({ p, worker, binding, invoke, ok, rejected });
   await checkTableActions({ p, binding, invoke, ok, rejected });
   await checkScreenshotStability({ worker, page: p });
   const firstObservation = await obs();
@@ -167,7 +171,8 @@ try {
   });
   const asyncQuery = await worker.evaluate(async ({ binding, ref }) => {
     const conversation = await historyStore.createConversation('异步查询');
-    const task = await historyStore.createTask(conversation.id, binding.tabId, '筛选后读取结果');
+    const task = await historyStore.startRun(conversation.id, '筛选后读取结果');
+    await historyStore.updateRun(task.id, { tabId: binding.tabId });
     const feedback = [];
     const native = {
       request: async (method, params) => {
@@ -199,7 +204,8 @@ try {
   });
   const repeated = await worker.evaluate(async ({ binding, position, filter }) => {
     const chat = await historyStore.createConversation('重复点击');
-    const task = await historyStore.createTask(chat.id, binding.tabId, '查看消费组');
+    const task = await historyStore.startRun(chat.id, '查看消费组');
+    await historyStore.updateRun(task.id, { tabId: binding.tabId });
     let round = 0;
     const feedback = [];
     const native = { request: async (_method, params) => {
@@ -224,7 +230,7 @@ try {
     } };
     const run = new AgentRun(task, binding, native, () => {});
     for (let i = 0; i < 10 && !run.done; i++) await run.step();
-    return { task: await historyStore.getTask(task.id), actions: await historyStore.listActions(task.id), feedback };
+    return { task: await historyStore.getRun(task.id), actions: await historyStore.listActions(task.id), feedback };
   }, { binding, position, filter });
   assert.equal(repeated.task.status, 'paused', JSON.stringify(repeated));
   assert.equal(await p.evaluate(() => window.fixtureClicks), 3);
@@ -239,7 +245,8 @@ try {
   console.log('Repeated-click fixture passed: 3 dispatched clicks, 3 unmet expectations, fourth click blocked across executors.');
   const late = await worker.evaluate(async ({ binding, filter }) => {
     const chat = await historyStore.createConversation('迟到的核验结果');
-    const task = await historyStore.createTask(chat.id, binding.tabId, '查询列表');
+    const task = await historyStore.startRun(chat.id, '查询列表');
+    await historyStore.updateRun(task.id, { tabId: binding.tabId });
     let round = 0;
     const native = { request: async () => {
       round++;
@@ -257,7 +264,7 @@ try {
     } };
     const run = new AgentRun(task, binding, native, () => {});
     for (let i = 0; i < 3; i++) await run.step();
-    return { task: await historyStore.getTask(task.id), actions: await historyStore.listActions(task.id) };
+    return { task: await historyStore.getRun(task.id), actions: await historyStore.listActions(task.id) };
   }, { binding, filter });
   assert.equal(late.task.status, 'completed');
   assert.equal(late.actions.find(a => a.callId === 'late-2').status, 'rejected');
@@ -294,7 +301,8 @@ try {
     detail.catch(() => {});
     const result = await worker.evaluate(async ({ binding, ref }) => {
       const chat = await historyStore.createConversation('新标签页查询');
-      const task = await historyStore.createTask(chat.id, binding.tabId, '查询消费组');
+      const task = await historyStore.startRun(chat.id, '查询消费组');
+      await historyStore.updateRun(task.id, { tabId: binding.tabId });
       let turns = 0, sawDetail = false;
       const native = {
         request: async (method, params) => {
@@ -311,7 +319,7 @@ try {
       const run = new AgentRun(task, binding, native, () => {});
       await run.step();
       await run.step();
-      return { task: await historyStore.getTask(task.id), target: run.target, sawDetail, turns, actions: await historyStore.listActions(task.id) };
+      return { task: await historyStore.getRun(task.id), target: run.target, sawDetail, turns, actions: await historyStore.listActions(task.id) };
     }, { binding, ref });
     assert.ok(result.target.tabId !== binding.tabId || /跨站/.test(result.task.detail), mode + ' ' + JSON.stringify(result));
     const popup = await detail;

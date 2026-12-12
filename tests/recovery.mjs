@@ -62,7 +62,9 @@ function installFaults() {
       onDisconnect: port.onDisconnect,
       disconnect: () => port.disconnect(),
       postMessage: (message) => {
-        if (t.mode === 'hold' && message.method === 'model.turn')
+        // Pause after the lazy first observation so the test exercises a bound target.
+        if (t.mode === 'hold' && message.method === 'model.turn' &&
+            message.params.input.some(item => item.type === 'function_call_output'))
           t.held.push(() => port.postMessage(message));
         else port.postMessage(message);
       },
@@ -267,6 +269,7 @@ try {
     const label = scenario + '-' + Date.now();
     const id = await launch(label, 'hold');
     await until(() => worker.evaluate(() => tabPilotTest.held.length > 0));
+    const before = await readState();
     if (scenario === 'stop')
       await panel.getByRole('button', { name: '停止任务', exact: true }).evaluate((b) => b.click());
     else
@@ -284,12 +287,14 @@ try {
     });
     const end = await until(async () => {
       const t = await readState();
-      return t.id === id && t.calls > 0 ? t : false;
+      return t.id === id && t.calls > before.calls ? t : false;
     }, 52_000);
     const pass =
       end.status === expected &&
       !end.answer &&
-      end.actions.length === 0 &&
+      before.actions.length === 1 &&
+      ['dom_observe', 'cdp_screenshot'].includes(before.actions[0].tool) &&
+      JSON.stringify(end.actions) === JSON.stringify(before.actions) &&
       site.searches(label).length === 0;
     report.cases.push({ scenario, pass, ...end });
   }

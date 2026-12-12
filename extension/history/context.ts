@@ -93,7 +93,7 @@ function cleanFacts(facts: SummaryFact[], messages: HistoryMessage[]): SummaryFa
 }
 
 function oldBlock(messages: HistoryMessage[], liveIds: Set<string>): HistoryMessage[] {
-  // A later user turn closes earlier transcript turns. Never summarize the latest turn or a live task.
+  // A later user turn closes earlier turns. Keep every message in a live run, including steering.
   const latestUser = messages.findLast((m) => m.role === 'user');
   if (!latestUser) return [];
   const closed = [];
@@ -177,6 +177,8 @@ export async function context(
   let segments = await db.listSegments(conversationId);
   let messages = await db.listMessages(conversationId, segments.at(-1)?.end);
   const lastUser = messages.findLast((m) => m.role === 'user');
+  if (options.currentRunId)
+    messages = messages.filter(m => m.taskId !== options.currentRunId);
   const results = await db.recentResults(conversationId);
   const summarySize = segments.reduce(
     (n, s) => n + s.facts.reduce((a, f) => a + size(f.text) + 80, 0),
@@ -185,9 +187,9 @@ export async function context(
   const rawSize = messages.reduce((n, m) => n + size(raw(m)), 0);
   // At most one model request per build. Persist contiguous coverage once, then move to the next block.
   if (summarySize + rawSize > budget) {
-    const tasks = await db.listTasks(conversationId);
+    const runs = await db.listRuns(conversationId);
     const liveIds = new Set(
-      tasks
+      runs
         .filter((t) => t.status === 'running' || t.status === 'awaiting_confirmation')
         .map((t) => t.id),
     );
@@ -227,7 +229,7 @@ export async function context(
   }
 
   const win = new Window(budget);
-  if (lastUser && !addGroup(win, [lastUser])) {
+  if (lastUser && (!options.currentRunId || lastUser.taskId !== options.currentRunId) && !addGroup(win, [lastUser])) {
     // Extremely long inputs remain retrievable by ID. Truncate at a Unicode character boundary.
     const prefix = '[' + lastUser.seq + ' user ' + lastUser.id + '，原文可回查] ';
     let remaining = win.left - size(prefix) - size('…');

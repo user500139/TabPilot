@@ -1,22 +1,57 @@
 import type {
   Action,
   ActionStatus,
+  Assessment,
   Conversation,
   HistoryMessage,
   HistorySegment,
   NewMessage,
-  Task,
-  TaskStatus,
+  Run,
+  RunStatus,
   ModelCallInfo,
   ModelCallRecord,
 } from './types';
 
 type Store = 'conversations' | 'messages' | 'tasks' | 'actions' | 'summaries' | 'modelCalls';
-const live = (s: TaskStatus) => s === 'running' || s === 'awaiting_confirmation';
-const terminal = (s: TaskStatus) => s === 'completed' || s === 'failed' || s === 'stopped';
+const live = (s: RunStatus) => s === 'running' || s === 'awaiting_confirmation';
+const terminal = (s: RunStatus) => s === 'completed' || s === 'failed' || s === 'stopped';
 const key = () => crypto.randomUUID();
 const compoundRange = (id: string, start = 0, end = Number.MAX_SAFE_INTEGER) =>
   IDBKeyRange.bound([id, start], [id, end]);
+
+// Keep the v2 stores and foreign keys. A negative tab ID was a window placeholder.
+type StoredRun = Run | (Omit<Run, 'input'> & { goal: string });
+function asRun(record: StoredRun): Run {
+  if ('input' in record) return record;
+  const { goal, tabId, ...rest } = record;
+  return { ...rest, input: goal, ...(tabId !== undefined && tabId >= 0 && { tabId }) };
+}
+
+function sent(action: Action) {
+  return !!action.submissionKey && ['dispatched', 'succeeded', 'unknown'].includes(action.status);
+}
+
+function unresolved(action: Action) {
+  return !action.assessment || action.assessment.outcome === 'unknown';
+}
+
+// Only submission rows need denormalized keys for conversation-wide lookups.
+function indexSubmissions(actions: IDBObjectStore, tasks: IDBObjectStore) {
+  const old = actions.index('submission').openCursor();
+  old.onsuccess = () => {
+    const row = old.result;
+    if (!row) return;
+    const owner = tasks.get(row.value.taskId);
+    owner.onsuccess = () => {
+      if (owner.result) row.update({
+        ...row.value,
+        conversationId: owner.result.conversationId,
+        submissionOrder: row.value.createdAt,
+      });
+      row.continue();
+    };
+  };
+}
 
 function request<T>(r: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -76,7 +111,7 @@ export class HistoryDatabase {
   private open(): Promise<IDBDatabase> {
     if (this.connection) return this.connection;
     this.connection = new Promise((resolve, reject) => {
-      const open = indexedDB.open(this.name, 2);
+      const open = indexedDB.open(this.name, 3);
       open.onupgradeneeded = (event) => {
         const db = open.result;
         if (event.oldVersion === 0) {
@@ -95,11 +130,19 @@ export class HistoryDatabase {
         }
         const tx = open.transaction!;
         const tasks = tx.objectStore('tasks');
-        tasks.createIndex('tabStatus', ['tabId', 'status']);
-        tasks.createIndex('status', 'status');
         const actions = tx.objectStore('actions');
-        actions.createIndex('status', 'status');
-        actions.createIndex('submission', ['taskId', 'submissionKey']);
+        if (event.oldVersion < 2) {
+          tasks.createIndex('tabStatus', ['tabId', 'status']);
+          tasks.createIndex('status', 'status');
+          actions.createIndex('status', 'status');
+          actions.createIndex('submission', ['taskId', 'submissionKey']);
+        }
+        if (event.oldVersion < 3) {
+          tasks.createIndex('conversationStatus', ['conversationId', 'status']);
+          actions.createIndex('conversationSubmission', ['conversationId', 'submissionKey']);
+          actions.createIndex('recentSubmission', ['conversationId', 'submissionOrder']);
+          if (event.oldVersion > 0) indexSubmissions(actions, tasks);
+        }
       };
       open.onsuccess = () => {
         open.result.onversionchange = () => {
@@ -163,9 +206,15 @@ export class HistoryDatabase {
   }
 
   async appendMessage(conversationId: string, input: NewMessage): Promise<HistoryMessage> {
-    return this.tx(['conversations', 'messages'], 'readwrite', (tx) =>
-      this.insertMessage(tx, conversationId, input),
-    );
+    return this.tx(['conversations', 'messages', 'tasks'], 'readwrite', async tx => {
+      // A steering message can race with cancellation or the final answer.
+      if (input.taskId !== undefined) {
+        const run: StoredRun | undefined = await request(tx.objectStore('tasks').get(input.taskId));
+        if (run?.conversationId !== conversationId || run.status !== 'running')
+          throw new Error('此对话已不在本轮运行中，请重新发送');
+      }
+      return this.insertMessage(tx, conversationId, input);
+    });
   }
 
   private async insertMessage(
@@ -207,22 +256,22 @@ export class HistoryDatabase {
   ): Promise<HistoryMessage> {
     return this.tx(['tasks', 'conversations', 'messages'], 'readwrite', async (tx) => {
       const store = tx.objectStore('tasks');
-      const task: Task | undefined = await request(store.get(taskId));
-      if (task?.status !== 'running') throw new Error('任务已结束或暂停');
-      const reply = await this.insertMessage(tx, task.conversationId, {
+      const run: StoredRun | undefined = await request(store.get(taskId));
+      if (run?.status !== 'running') throw new Error('本轮已结束或暂停');
+      const reply = await this.insertMessage(tx, run.conversationId, {
         role: 'assistant',
         text,
         data,
         taskId,
       });
-      await request(store.put({ ...task, ...outcome, updatedAt: reply.createdAt }));
+      await request(store.put({ ...run, ...outcome, updatedAt: reply.createdAt }));
       return reply;
     });
   }
 
   async recordModelCall(taskId: string, info: ModelCallInfo): Promise<void> {
     await this.tx(['tasks', 'modelCalls'], 'readwrite', async (tx) => {
-      if (!(await request(tx.objectStore('tasks').getKey(taskId)))) throw new Error('任务不存在');
+      if (!(await request(tx.objectStore('tasks').getKey(taskId)))) throw new Error('运行记录不存在');
       // Persist only this allowlist; provider payloads and model inputs can contain private page data.
       const { responseId, callId, model, elapsedMs, inputTokens, outputTokens, error } = info;
       const record: ModelCallRecord = {
@@ -335,64 +384,79 @@ export class HistoryDatabase {
     });
   }
 
-  async createTask(conversationId: string, tabId: number, goal: string): Promise<Task> {
-    return this.tx(['conversations', 'tasks'], 'readwrite', async (tx) => {
-      if (!(await request(tx.objectStore('conversations').getKey(conversationId))))
-        throw new Error('会话不存在');
+  async startRun(conversationId: string, input: string): Promise<Run> {
+    if (!input.trim()) throw new Error('消息不能为空');
+    return this.tx(['conversations', 'messages', 'tasks'], 'readwrite', async (tx) => {
       const store = tx.objectStore('tasks');
-      await this.ensureTabFree(store, tabId);
+      await this.ensureFree(store, 'conversationStatus', conversationId);
       const now = Date.now();
-      const task: Task = {
+      const run: Run = {
         id: key(),
         conversationId,
-        tabId,
-        goal,
+        input,
         status: 'running',
         createdAt: now,
         updatedAt: now,
       };
-      await request(store.add(task));
-      return task;
+      await request(store.add(run));
+      await this.insertMessage(tx, conversationId, { role: 'user', taskId: run.id, text: input });
+      return run;
     });
   }
 
-  private async ensureTabFree(store: IDBObjectStore, tabId: number, except?: string) {
+  private async ensureFree(
+    store: IDBObjectStore,
+    index: 'tabStatus' | 'conversationStatus',
+    id: number | string,
+    except?: string,
+  ) {
     for (const status of ['running', 'awaiting_confirmation']) {
-      const occupied = await request(store.index('tabStatus').getAllKeys([tabId, status]));
-      if (occupied.some((id) => id !== except)) throw new Error('此标签页已有运行中的任务');
+      const occupied = await request(store.index(index).getAllKeys([id, status]));
+      if (occupied.some((key) => key !== except)) {
+        throw new Error(index === 'tabStatus' ? '此标签页已有运行中的任务' : '此对话正在运行');
+      }
     }
   }
 
-  getTask(id: string): Promise<Task | undefined> {
-    return this.tx(['tasks'], 'readonly', (tx) => request(tx.objectStore('tasks').get(id)));
+  async getRun(id: string): Promise<Run | undefined> {
+    const row: StoredRun | undefined = await this.tx(['tasks'], 'readonly', tx => request(tx.objectStore('tasks').get(id)));
+    return row && asRun(row);
   }
 
-  async listTasks(conversationId: string): Promise<Task[]> {
-    const rows: Task[] = await this.tx(['tasks'], 'readonly', (tx) =>
+  async listRuns(conversationId: string): Promise<Run[]> {
+    const rows: StoredRun[] = await this.tx(['tasks'], 'readonly', (tx) =>
       request(tx.objectStore('tasks').index('conversationId').getAll(conversationId)),
     );
-    return rows.sort((a, b) => b.createdAt - a.createdAt);
+    return rows.map(asRun).sort((a, b) => b.createdAt - a.createdAt);
   }
 
-  async updateTask(
+  async updateRun(
     id: string,
-    patch: Partial<Pick<Task, 'status' | 'detail' | 'tabId'>>,
-    expectedStatus?: TaskStatus | TaskStatus[],
-  ): Promise<Task> {
+    patch: Partial<Pick<Run, 'status' | 'detail' | 'tabId' | 'siteKey'>>,
+    expectedStatus?: RunStatus | RunStatus[],
+  ): Promise<Run> {
     return this.tx(['tasks'], 'readwrite', async (tx) => {
       const store = tx.objectStore('tasks');
-      const task: Task | undefined = await request(store.get(id));
-      if (!task) throw new Error('任务不存在');
+      const row: StoredRun | undefined = await request(store.get(id));
+      if (!row) throw new Error('运行记录不存在');
+      const run = asRun(row);
       const expected = typeof expectedStatus === 'string' ? [expectedStatus] : expectedStatus;
       if (
-        (expected && !expected.includes(task.status)) ||
-        (terminal(task.status) && patch.status !== task.status)
+        (expected && !expected.includes(run.status)) ||
+        (terminal(run.status) && patch.status !== run.status)
       ) {
-        throw new Error('任务状态已变化');
+        throw new Error('运行状态已变化');
       }
-      if (live(patch.status ?? task.status) && (!live(task.status) || (patch.tabId !== undefined && patch.tabId !== task.tabId)))
-        await this.ensureTabFree(store, patch.tabId ?? task.tabId, id);
-      const updated = { ...task, ...patch, updatedAt: Date.now() };
+      if (patch.siteKey !== undefined && (!sha256.test(patch.siteKey) || (run.siteKey && run.siteKey !== patch.siteKey)))
+        throw new Error('网页授权范围已变化');
+      const updated = { ...run, ...patch, updatedAt: Date.now() };
+      if (live(updated.status)) {
+        if (!live(run.status)) await this.ensureFree(store, 'conversationStatus', run.conversationId, id);
+        if (updated.tabId !== undefined && (!live(run.status) || updated.tabId !== run.tabId)) {
+          if (!Number.isSafeInteger(updated.tabId) || updated.tabId < 0) throw new Error('无效的标签页');
+          await this.ensureFree(store, 'tabStatus', updated.tabId, id);
+        }
+      }
       await request(store.put(updated));
       return updated;
     });
@@ -417,8 +481,8 @@ export class HistoryDatabase {
         }
         return { fresh: false, action: existing };
       }
-      const task: Task | undefined = await request(tx.objectStore('tasks').get(taskId));
-      if (task?.status !== 'running') throw new Error('任务未运行');
+      const run: StoredRun | undefined = await request(tx.objectStore('tasks').get(taskId));
+      if (run?.status !== 'running') throw new Error('本轮未运行');
       const now = Date.now();
       const action: Action = {
         taskId,
@@ -434,32 +498,108 @@ export class HistoryDatabase {
     });
   }
 
-  async beginDispatched(taskId: string, callId: string, submissionKey?: string): Promise<boolean> {
+  async hasPriorSubmission(runId: string, submissionKey: string): Promise<boolean> {
+    if (!sha256.test(submissionKey)) throw new Error('提交指纹应为 SHA-256 十六进制摘要');
+    return this.tx(['tasks', 'actions'], 'readonly', async (tx) => {
+      const run: StoredRun | undefined = await request(tx.objectStore('tasks').get(runId));
+      if (!run) throw new Error('运行记录不存在');
+      const index = tx.objectStore('actions').index('conversationSubmission');
+      const matches: Action[] = await request(index.getAll([run.conversationId, submissionKey]));
+      return matches.some(a => a.taskId !== runId && sent(a));
+    });
+  }
+
+  // The earlier lookup is only a UI hint. Recheck in the transaction that claims the action.
+  async beginDispatched(taskId: string, callId: string, submissionKey?: string, allowRepeat = false): Promise<boolean> {
     if (submissionKey !== undefined && !sha256.test(submissionKey)) {
       throw new Error('提交指纹应为 SHA-256 十六进制摘要');
     }
     return this.tx(['tasks', 'actions'], 'readwrite', async (tx) => {
       const store = tx.objectStore('actions');
       const action: Action | undefined = await request(store.get([taskId, callId]));
-      const task: Task | undefined = await request(tx.objectStore('tasks').get(taskId));
-      if (task?.status !== 'running' || action?.status !== 'reserved') return false;
+      const runs = tx.objectStore('tasks');
+      const run: StoredRun | undefined = await request(runs.get(taskId));
+      if (run?.status !== 'running' || action?.status !== 'reserved') return false;
       // The number of in-flight operations is bounded by active tabs, regardless of transcript size.
       const inflight: Action[] = await request(store.index('status').getAll('dispatched'));
       for (const active of inflight) {
-        const owner: Task | undefined = await request(tx.objectStore('tasks').get(active.taskId));
-        if (owner?.tabId === task.tabId) return false;
+        if (active.taskId === taskId) return false;
+        if (run.tabId === undefined) continue;
+        const owner: StoredRun | undefined = await request(runs.get(active.taskId));
+        if (owner?.tabId === run.tabId) return false;
       }
-      const taskActions: Action[] = await request(store.index('taskId').getAll(taskId));
-      if (taskActions.some((a) => a.status === 'unknown')) return false;
-      if (submissionKey) {
-        const matches: Action[] = await request(
-          store.index('submission').getAll([taskId, submissionKey]),
-        );
-        if (matches.some((a) => a.status === 'succeeded' || a.status === 'unknown')) return false;
+      const dispatch = { ...action, status: 'dispatched', updatedAt: Date.now() };
+      if (!submissionKey) {
+        await request(store.put(dispatch));
+        return true;
       }
-      await request(store.put({ ...action, submissionKey, status: 'dispatched', updatedAt: Date.now() }));
+      const current: Action[] = await request(store.index('taskId').getAll(taskId));
+      if (current.some(a => a.status === 'unknown' && unresolved(a))) return false;
+      const { conversationId } = run;
+      const matches: Action[] = await request(
+        store.index('conversationSubmission').getAll([conversationId, submissionKey]),
+      );
+      if (matches.some(a => sent(a) && (a.taskId === taskId || a.status === 'dispatched' || !allowRepeat)))
+        return false;
+      // Keep stable ordering even if two actions share the same millisecond.
+      const last = await request(store.index('recentSubmission').openKeyCursor(compoundRange(conversationId), 'prev'));
+      const previous = last ? (last.key as [string, number])[1] : 0;
+      const submissionOrder = Math.max(dispatch.updatedAt, previous + 1);
+      await request(store.put({ ...dispatch, submissionKey, siteKey: run.siteKey, conversationId, submissionOrder }));
       return true;
     });
+  }
+
+  async recordAssessment(
+    conversationId: string,
+    sourceRunId: string,
+    callId: string,
+    assessment: Assessment,
+  ): Promise<void> {
+    const { runId, observedBy, outcome } = assessment;
+    if (!['confirmed', 'failed', 'unknown'].includes(outcome)) throw new Error('无效的核验结论');
+    await this.tx(['tasks', 'actions'], 'readwrite', async tx => {
+      const runs = tx.objectStore('tasks');
+      const actions = tx.objectStore('actions');
+      const source: StoredRun | undefined = await request(runs.get(sourceRunId));
+      const current: StoredRun | undefined = await request(runs.get(runId));
+      if (source?.conversationId !== conversationId || current?.conversationId !== conversationId ||
+          current.status !== 'running') throw new Error('核验须在同一对话的当前运行中完成');
+      const submission: Action | undefined = await request(actions.get([sourceRunId, callId]));
+      if (!submission || !sent(submission)) throw new Error('未找到已派发的提交');
+      if (submission.siteKey && current.siteKey !== submission.siteKey)
+        throw new Error('需要在原网站核对操作');
+      const observation: Action | undefined = await request(actions.get([runId, observedBy]));
+      if (observation?.status !== 'succeeded' || observation.updatedAt < submission.createdAt)
+        throw new Error('请使用本轮提交后成功的网页观察核验');
+      await request(actions.put({ ...submission, assessment: { runId, observedBy, outcome } }));
+    });
+  }
+
+  async recentSubmissions(conversationId: string, limit = 5): Promise<Action[]> {
+    const count = Math.max(0, Math.floor(limit));
+    if (!count) return [];
+    return this.tx(['actions'], 'readonly', tx => new Promise<Action[]>((resolve, reject) => {
+      const rows: Action[] = [];
+      const index = tx.objectStore('actions').index('recentSubmission');
+      const cursor = index.openCursor(compoundRange(conversationId), 'prev');
+      cursor.onerror = () => reject(cursor.error);
+      cursor.onsuccess = () => {
+        const row = cursor.result;
+        if (!row) return resolve(rows);
+        const action: Action = row.value;
+        if (sent(action)) {
+          const { taskId, callId, tool, status, createdAt, updatedAt, submissionKey, siteKey, assessment } = action;
+          const summary = (action.result as { summary?: unknown } | undefined)?.summary;
+          rows.push({
+            taskId, callId, tool, status, createdAt, updatedAt, submissionKey, siteKey, assessment, args: {},
+            ...(typeof summary === 'string' && { result: { summary: summary.slice(0, 240) } }),
+          });
+        }
+        if (rows.length >= count) return resolve(rows);
+        row.continue();
+      };
+    }));
   }
 
   async markAction(
@@ -492,12 +632,12 @@ export class HistoryDatabase {
     return rows.sort((a, b) => a.createdAt - b.createdAt);
   }
 
-  async recoverInterruptedTasks(): Promise<Task[]> {
+  async recoverInterruptedRuns(): Promise<Run[]> {
     return this.tx(['tasks', 'actions'], 'readwrite', async (tx) => {
       const tasks = tx.objectStore('tasks');
       const actions = tx.objectStore('actions');
-      const restored: Task[] = [];
-      const activeTasks: Task[] = [
+      const restored: Run[] = [];
+      const activeRuns: StoredRun[] = [
         ...(await request(tasks.index('status').getAll('running'))),
         ...(await request(tasks.index('status').getAll('awaiting_confirmation'))),
       ];
@@ -513,25 +653,20 @@ export class HistoryDatabase {
           );
         }
       }
-      for (const task of activeTasks) {
-        const rows: Action[] = await request(actions.index('taskId').getAll(task.id));
-        const unknown = rows.filter(
-          (a) =>
-            a.status === 'unknown' ||
-            a.status === 'dispatched' ||
-            (a.submissionKey && a.status === 'succeeded'),
-        );
-        const restoredTask: Task = {
-          ...task,
+      for (const record of activeRuns) {
+        const rows: Action[] = await request(actions.index('taskId').getAll(record.id));
+        const unknown = rows.filter(a => (a.status === 'unknown' || sent(a)) && unresolved(a));
+        const restoredRun: Run = {
+          ...asRun(record),
           status: unknown.length ? 'uncertain' : 'paused',
           detail: unknown.length
             ? '以下动作已发出，需核对结果：' +
               unknown.map((a) => a.tool + ' (' + a.callId + ')').join('、')
-            : '任务已中断，重新授权后可继续',
+            : '本轮已中断，可以在对话中继续',
           updatedAt: Date.now(),
         };
-        await request(tasks.put(restoredTask));
-        restored.push(restoredTask);
+        await request(tasks.put(restoredRun));
+        restored.push(restoredRun);
       }
       return restored;
     });

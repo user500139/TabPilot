@@ -165,6 +165,7 @@ nav select {
 }
 .notice p {
   margin-top: 4px;
+  white-space: pre-wrap;
 }
 .approval pre {
   white-space: pre-wrap;
@@ -198,4 +199,31 @@ nav select {
 }
 .settings .actions {
   margin-top: 12px;
+}
+.review-settings {
+  border: 0;
+  border-top: 1px solid #dce4de;
+  margin: 20px 0 0;
+  padding: 0;
+  min-width: 0;
+}
+.review-settings legend {
+  font-weight: 600;
+  padding: 0 8px 0 0;
+}
+.settings .review-settings label {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-bottom: 0;
+}
+.review-settings input {
+  margin: 0;
+  accent-color: #195d49;
+}
+.review-settings p {
+  font-size: 12px;
+}
+.review-settings [role="alert"] {
+  color: #98311f;
 }

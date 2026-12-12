@@ -148,6 +148,7 @@ function normalized(binding: Binding, name: string, args: Args): Args {
     relative = true;
   }
   const coords: Args = { action: relative ? 'cdp_drag' : name, stamp: shot.stamp };
+  if (args.externalEffect === true) coords.externalEffect = true;
   if (args.confirmBeforeAction === true) coords.confirmBeforeAction = true;
   for (const k of ['x', 'y', 'endX', 'endY']) {
     if (!(k in args)) continue;
@@ -599,6 +600,10 @@ export async function executeAction(
   active();
   let a = normalized(binding, name, args);
   const confirmed = approval ?? null;
+  const clearGate = () => page(binding, 'clear_gate').catch((error) => {
+    // An approved action may have navigated away from the bound document.
+    if (error instanceof BrowserActionError && error.code === 'confirmation') throw error;
+  });
   if (!name.startsWith('cdp_')) await detachDebugger(binding);
   const checked = await page<{ richText?: boolean; needsFocus?: boolean }>(binding, 'check', a, confirmed);
   active();
@@ -625,7 +630,7 @@ export async function executeAction(
       throw new BrowserActionError('unavailable', 'Playwright 尚未连接当前授权页');
     const op = name.slice(3);
     const params = { tabId: binding.tabId, origin: binding.origin, marker: binding.marker, ref: a.ref };
-    let sendingClick = false;
+    let armed = false, sendingClick = false;
     try {
       if (op === 'click') {
         // Check the document on the existing connection before arming the click gate.
@@ -633,6 +638,7 @@ export async function executeAction(
         active();
         if (!playwrightBindings.has(binding.marker)) throw new BrowserActionError('cancelled', '操作已取消');
         await page(binding, 'arm_gate', a, confirmed);
+        armed = true;
         active();
         if (!playwrightBindings.has(binding.marker)) throw new BrowserActionError('cancelled', '操作已取消');
         sendingClick = true;
@@ -651,10 +657,7 @@ export async function executeAction(
       if (sendingClick && (!code || code === 'OUTCOME_UNKNOWN')) throw unknownResult();
       throw new BrowserActionError('unavailable', e instanceof Error ? e.message : 'Playwright 连接不可用');
     } finally {
-      if (sendingClick)
-        await page(binding, 'clear_gate').catch((e) => {
-          if (e instanceof BrowserActionError && e.code === 'confirmation') throw e;
-        });
+      if (armed) await clearGate();
     }
   }
   const takingScreenshot = name === 'cdp_screenshot' || name === 'cdp_inspect_control';
@@ -675,20 +678,29 @@ export async function executeAction(
         throw new BrowserActionError('needs_observation', '控件位置或轨道已变化，请重新观察');
       a = normalized(binding, name, { ...args, snapshot: latest.id });
     }
-    // Revalidate after attaching; attachment can change the viewport or current document.
-    if (name === 'cdp_click') await page(binding, 'arm_click', { ...a, expectedRef }, confirmed);
-    else await page(binding, 'check', a, confirmed);
-    active();
-    let dispatched = false;
+    let armed = false, dispatched = false;
     try {
+      // Revalidate after attaching; attachment can change the viewport or current document.
+      if (name === 'cdp_click') {
+        await page(binding, 'arm_click', { ...a, expectedRef }, confirmed);
+        armed = true;
+      } else await page(binding, 'check', a, confirmed);
+      active();
       if (name === 'cdp_key') {
         await page(binding, 'focus', a, confirmed);
+        active();
+        // Re-read after the page's focus handlers and their microtasks.
+        await page(binding, 'arm_gate', a, confirmed);
+        armed = true;
         active();
         const keyName = String(a.key),
           [key, vk] = keys[keyName]!;
         const payload = { key, code: keyName, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk };
         dispatched = true;
-        await command(binding.tabId, 'Input.dispatchKeyEvent', { type: 'keyDown', ...payload });
+        // Chromium needs the key's text for Enter's native form activation.
+        await command(binding.tabId, 'Input.dispatchKeyEvent', {
+          type: 'keyDown', ...payload, ...(keyName === 'Enter' && { text: '\r' }),
+        });
         await command(binding.tabId, 'Input.dispatchKeyEvent', { type: 'keyUp', ...payload });
       } else {
         const x = Number(a.x),
@@ -719,6 +731,8 @@ export async function executeAction(
     } catch (e) {
       if (dispatched) throw unknownResult();
       throw e;
+    } finally {
+      if (armed) await clearGate();
     }
   });
 }

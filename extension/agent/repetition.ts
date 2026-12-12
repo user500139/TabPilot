@@ -17,7 +17,7 @@ export type Progress = {
 type Attempt = { operation: Operation; misses: number; unchanged: number; waits: Wait[]; before: PageObservation };
 
 export function eventKey(page: string, name: string, args: Args) {
-  const { waitForText, confirmBeforeAction, ...effect } = args;
+  const { waitForText, confirmBeforeAction, externalEffect, ...effect } = args;
   return canonicalJson([page, name, effect]);
 }
 
@@ -37,7 +37,7 @@ function observedProgress(op: Operation, before: PageObservation, after: PageObs
   if (a && b && canonicalJson(a) !== canonicalJson(b)) return '目标控件状态已变化';
 }
 
-// One detector per task. Intervening tools never erase another operation's evidence.
+// One detector per run. Intervening tools never erase another operation's evidence.
 export class RepetitionDetector {
   private failures = new Map<string, Map<string, number>>();
   private blocks = new Map<string, { reason: string; page?: string }>();

@@ -1,36 +1,24 @@
 import { historyStore as db } from '../history';
 import { eventKey, RepetitionDetector, type Operation, type Progress } from './repetition';
-import type { Task, TaskStatus } from '../history/types';
-import {
-  type PageObservation,
-  type ClickTarget,
-  type ClickReceipt,
-  bindTab,
-  browserTools,
-  executeAction,
-  isWriteTool,
-  observe,
-  pageRevision,
-  prepareAction,
-  playwrightReady,
-  releaseBrowser,
-} from '../browser';
-import { watchOpenedTab } from '../browser/opened-tab';
-import { observeAfterWrite } from '../browser/write-observation';
+import type { Run, RunStatus } from '../history/types';
+import { Dialogue } from './dialogue';
+import { Outcomes } from './outcomes';
+import { browserTools, isWriteTool, type PageObservation, type ClickTarget, type ClickReceipt, type Binding } from '../browser';
+import { BrowserSession, authorization, type Authorization, type BrowserTarget } from './browser-session';
 import { NativeClient } from '../native';
 import {
   checkedList,
   decision,
   historyTools,
-  instructions,
+  planTool,
   listTool,
   partialResultTool,
-  verificationTool,
-  type ModelTurn,
+  assessmentTool,
   type WireItem,
 } from './protocol';
 
-export type Binding = Awaited<ReturnType<typeof bindTab>>;
+export type { Binding } from '../browser';
+type Preferences = { reviewActions?: boolean; reviewAnswers?: boolean };
 type Call = {
   id: string;
   name: string;
@@ -40,7 +28,7 @@ type Call = {
   clickTarget?: ClickTarget;
   output: WireItem[];
 };
-type Pending = { call: Call; preview: string; submissionKey?: string };
+type Pending = { call: Call } & Authorization;
 type Note = (event: Record<string, unknown>) => void;
 const MAX_ROUNDS = 50;
 const browserToolNames = new Set(browserTools.map((tool) => tool.name));
@@ -50,10 +38,6 @@ function errorText(error: unknown) {
 }
 function codeOf(error: unknown) {
   return (error as { code?: string })?.code;
-}
-function requestsSubmissionReview(goal: string) {
-  if (/(?:无需|不用|不必|不要|免于).{0,5}确认|without (?:my )?(?:approval|confirmation)/i.test(goal)) return false;
-  return /(?:提交|报名|发送|保存|下单|购买|删除|支付)前.{0,16}(?:确认|同意|批准|核对|审核)|(?:等我|经我|让我|我先|先给我).{0,12}(?:确认|同意|批准|核对|过目)|(?:确认|批准|同意)(?:后|以后|了)(?:再|才).{0,8}(?:提交|报名|发送|保存|下单|购买|删除|支付)|(?:ask|check with me|confirm|approval).{0,35}before (?:you )?(?:submi|send|sav|delet|purchas)|(?:after|until).{0,12}(?:approve|confirm|approval|confirmation)/i.test(goal);
 }
 function compact(value: unknown, limit = 12000) {
   const text = JSON.stringify(value) ?? '';
@@ -96,23 +80,11 @@ export class AgentRun {
   private evidence = '';
   private page = '';
   private rows = new Map<string, { label: string; value: string; url: string }>();
-  private knownUrls = new Set<string>();
-  private finalChecks = 0;
-  private proposeConfirmation = false;
-  private confirmationRepairs = 0;
-  private offline = new Set<string>();
-  private retryEffect?: 'read' | 'write';
-  private writes = 0;
-  private submissionSent = false;
-  private beforeSubmission = new Set<string>();
-  private receiptLines() {
-    return (this.currentObservation?.text || '')
-      .split('\n')
-      .map((line) => line.trim())
-      .filter((line) => line && !this.beforeSubmission.has(line))
-      .slice(0, 60);
-  }
-  private lookupSources = false;
+  private browser: BrowserSession;
+  private plan: string[] = [];
+  private dialogue: Dialogue;
+  private outcomes: Outcomes;
+  private accepting = true;
   private currentObservation?: PageObservation;
   private controller = new AbortController();
   private history = '';
@@ -125,27 +97,45 @@ export class AgentRun {
   private revoked = false;
   private inflightWrite = false;
   private lastList?: ReturnType<typeof checkedList>;
-  private rpc = (method: string, params: Record<string, unknown>) =>
-    this.native.request<any>(method, params);
 
   constructor(
-    readonly task: Task,
-    private binding: Binding | undefined,
-    private native: NativeClient,
+    readonly record: Run,
+    target: BrowserTarget | Binding | undefined,
+    native: NativeClient,
     private note: Note,
-  ) {}
+    private preferences: Preferences = {},
+  ) {
+    this.dialogue = new Dialogue(record, native, this.controller.signal);
+    this.outcomes = new Outcomes(record);
+    this.browser = new BrowserSession(record, target, (method, params) => native.request(method, params),
+      this.controller.signal, () => this.note({ type: 'target' }));
+  }
   get done() {
     return this.revoked;
   }
   get target() {
-    return this.binding;
+    return this.browser.target;
+  }
+  invalidateTarget() {
+    if (this.browser.attached) void this.stop(true, '目标页已关闭或跨站，请在目标网页重新发消息。');
+    else this.browser.invalidate();
+  }
+  async steer(text: string) {
+    this.check();
+    if (!this.accepting || this.pending || this.rounds >= MAX_ROUNDS)
+      throw new Error('当前正在确认或结束，请稍后再发送。');
+    this.browser.interruptActivation();
+    await this.dialogue.steer(text);
+    this.browser.rememberUrls(text);
+    this.note({ type: 'refresh' });
+    return true;
   }
   private check() {
-    if (this.revoked) throw new Error('任务已停止');
-    if (Date.now() >= this.deadline) throw new Error('已达到 5 分钟任务时限');
+    if (this.revoked) throw new Error('本轮已停止');
+    if (Date.now() >= this.deadline) throw new Error('本轮已达到 5 分钟时限');
   }
-  private async finish(status: TaskStatus, detail: string, partialReply?: string) {
-    if (this.submissionSent && ['paused', 'failed', 'stopped'].includes(status)) {
+  private async finish(status: RunStatus, detail: string, partialReply?: string) {
+    if (this.outcomes.pending && ['paused', 'failed', 'stopped'].includes(status)) {
       status = 'uncertain';
       detail = '提交已发出，结果待核对。' + detail;
     }
@@ -155,15 +145,13 @@ export class AgentRun {
     this.pending = undefined;
     try {
       if (partialReply && (status === 'paused' || status === 'uncertain')) {
-        await db.finishWithReply(this.task.id, partialReply, { status, detail }, this.lastList);
+        await db.finishWithReply(this.record.id, partialReply, { status, detail }, this.lastList);
       } else {
-        await db.updateTask(this.task.id, { status, detail });
+        await db.updateRun(this.record.id, { status, detail });
       }
     } finally {
-      if (this.binding) {
-        const keepBridge = !this.inflightWrite && (status === 'failed' || (status === 'paused' && !!partialReply));
-        await releaseBrowser(this.binding, this.rpc, keepBridge).catch(() => {});
-      }
+      const keepBridge = !this.inflightWrite && (status === 'failed' || (status === 'paused' && !!partialReply));
+      await this.browser.release(keepBridge);
       this.note({ type: 'refresh' });
     }
   }
@@ -175,40 +163,28 @@ export class AgentRun {
         (unknown
           ? '操作已发出，结果待核对。'
           : pause
-            ? '任务已暂停，继续前请核对当前页面。'
-            : '用户已停止任务。'),
+            ? '执行已暂停，继续前请核对当前页面。'
+            : '用户已停止本轮执行。'),
     );
   }
   private pageScope(observation = this.currentObservation) {
-    return JSON.stringify([this.binding?.tabId, this.binding?.documentId, observation?.pageVisit, observation?.url]);
+    return this.browser.scope(observation);
   }
   private rememberObservation(observation: PageObservation) {
     for (const evidence of this.repetition.observe(this.pageScope(observation), observation))
       this.trace.push('后续观察已核实先前操作的进展：' + evidence);
     this.currentObservation = observation;
-    this.page = pageForPrompt(observation, this.task.goal);
+    this.page = pageForPrompt(observation, this.dialogue.text);
     this.evidence = (this.evidence + '\n' + this.page).slice(-80000);
     for (const item of observation.rows || []) this.rows.set(item.url, item);
-    for (const control of observation.controls || []) if (control.href) this.knownUrls.add(control.href);
-  }
-  private async readBoundPage(binding: Binding) {
-    try {
-      return await observe(binding);
-    } catch (error) {
-      if (codeOf(error) !== 'stale_document') throw error;
-      this.check();
-      await releaseBrowser(binding, this.rpc).catch(() => {});
-      this.binding = await bindTab(binding.tabId, binding.origin);
-      return observe(this.binding);
-    }
+    for (const control of observation.controls || []) if (control.href) this.browser.remember(control.href);
   }
   private async refreshPage() {
-    if (this.binding) this.rememberObservation(await this.readBoundPage(this.binding));
+    this.rememberObservation(await this.browser.read());
   }
   private trackFailure(name: string, code?: string) {
     if (code !== 'executor_unavailable' && code !== 'unavailable') return;
-    this.offline.add(name.split('_')[0]!);
-    this.retryEffect = isWriteTool(name) ? 'write' : 'read';
+    this.browser.disable(name);
     this.trace.push('上一执行器不可用，该操作没有派发。请在可用工具中选择另一种方式完成它。');
   }
   private reportFailure(call: Call, message: string, code?: string) {
@@ -243,12 +219,19 @@ export class AgentRun {
         content: [{ type: 'input_image', image_url: image, detail: 'high' }],
       });
   }
-  private async dispatch(call: Call, approval?: string, submissionKey?: string) {
+  private async superseded(call: Call) {
+    if (!this.dialogue.changed) return false;
+    await db.markAction(this.record.id, call.id, 'rejected', { summary: '用户追加了说明，旧操作未派发' });
+    this.trace.push('用户追加了说明，上一次建议的操作没有派发。');
+    return true;
+  }
+  private async dispatch(call: Call, approval?: string, submissionKey?: string, repeat = false) {
     this.check();
     const { id, name, args } = call;
-    if (!(await db.beginDispatched(this.task.id, id, submissionKey))) {
+    if (await this.superseded(call)) return;
+    if (!(await db.beginDispatched(this.record.id, id, submissionKey, repeat))) {
       this.check();
-      await db.markAction(this.task.id, id, 'rejected');
+      await db.markAction(this.record.id, id, 'rejected');
       this.reportFailure(call, '不可重复派发，请读取网页或历史核对先前结果。');
       return;
     }
@@ -260,167 +243,67 @@ export class AgentRun {
     let receipt: ClickReceipt | undefined;
     const click = call.clickTarget;
     const target = () => click && ({ ref: click.ref, role: click.role, label: click.label, ...receipt });
-    let opened: ReturnType<typeof watchOpenedTab> | undefined;
     try {
       this.check();
-      if (name === 'finish_submission' && this.submissionSent) {
-        const { state, evidence, answer } = args;
-        if (
-          !['confirmed', 'continue', 'unknown'].includes(String(state)) ||
-          typeof answer !== 'string' ||
-          !answer.trim()
-        )
-          throw new Error('请提供核对结论');
-        const lines = this.receiptLines();
-        const quote = String(evidence ?? '').trim();
-        const evidenceId = /^E(\d+)$/i.exec(quote);
-        const line = evidenceId
-          ? lines[Number(evidenceId[1]) - 1]
-          : lines.find((text) => quote.length > 1 && text.includes(quote));
-        if (
-          state !== 'unknown' &&
-          (!line ||
-            /未收到|未查到|失败|未提交|正在提交|待核对|查询.*回执$|not found|failed|pending/i.test(line))
-        ) {
-          throw new Error(
-            '需要选择当前网页新增的回执证据。可选编号及网页原文 ' +
-              compact(
-                lines.map((text, i) => ['E' + (i + 1), text]),
-                1700,
-              ),
-          );
-        }
-        if (state === 'continue') {
-          this.submissionSent = false;
-          await db.appendMessage(this.task.conversationId, {
-            role: 'tool',
-            taskId: this.task.id,
-            callId: id,
-            text: '已核实的提交回执',
-            data: { receiptEvidence: line },
-          });
-          this.repetition.succeeded(call.eventKey);
-          this.feedback(call, { verified: line });
-          this.trace.push('提交结果已核对 ' + line);
-          await db.markAction(this.task.id, id, 'succeeded', { summary: '提交回执已核对，继续任务' });
-          return;
-        }
-        await db.markAction(this.task.id, id, 'succeeded', { summary: '提交核对：' + String(state) });
-        if (state === 'unknown') await this.finish('uncertain', answer);
-        else {
-          await db.completeWithAnswer(
-            this.task.id,
-            answer.includes(line!) ? answer : answer + '\n网页回执：' + line,
-            { receiptEvidence: line },
-          );
-          this.revoked = true;
-          if (this.binding) await releaseBrowser(this.binding, this.rpc, true).catch(() => {});
-          this.note({ type: 'refresh' });
-        }
-        return;
-      }
+      if (await this.superseded(call)) return;
+      this.check();
       if (name === 'search_history') {
         if (typeof args.query !== 'string' || !args.query.trim()) throw new Error('缺少搜索词');
-        const matches = await db.searchHistory(this.task.conversationId, args.query, 8);
+        const matches = await db.searchHistory(this.record.conversationId, args.query, 8);
         data = { matches, note: '以下为匹配摘录。引用原话前通过 read_history 回读命中的消息。' };
-        this.lookupSources =
-          matches.length > 0 &&
-          /原话|原文|逐字|当时.{0,5}(?:理由|原因)|verbatim|original wording|exact quote/i.test(
-            this.task.goal,
-          );
       } else if (name === 'read_history') {
         if (!Array.isArray(args.message_ids) || !args.message_ids.every((id) => typeof id === 'string'))
           throw new Error('无效的消息编号');
-        const messages = await db.readHistory(this.task.conversationId, args.message_ids, 1);
-        for (const msg of messages) this.rememberUrls(msg.text + ' ' + JSON.stringify(msg.data));
+        const messages = await db.readHistory(this.record.conversationId, args.message_ids, 1);
+        for (const msg of messages) this.browser.rememberUrls(msg.text + ' ' + JSON.stringify(msg.data));
         data = messages;
-        if (messages.length) this.lookupSources = false;
+      } else if (name === assessmentTool.name) {
+        data = await this.outcomes.assess(args);
+        summary = '已记录模型对操作结果的判断';
+      } else if (name === planTool.name) {
+        if (!Array.isArray(args.steps) || args.steps.length > 12 ||
+            !args.steps.every(item => typeof item === 'string' && item.trim() && item.length <= 300))
+          throw new Error('请提供至多 12 个简短步骤');
+        this.plan = args.steps;
+        data = this.plan;
+        summary = '更新了本轮计划，剩余 ' + this.plan.length + ' 步';
+        this.note({ type: 'progress', detail: this.plan[0] || '已完成计划', round: this.rounds });
       } else if (name === 'record_result_list') {
         this.lastList = checkedList(args.items, this.evidence);
         data = this.lastList;
-        await db.appendMessage(this.task.conversationId, {
+        await db.appendMessage(this.record.conversationId, {
           role: 'tool',
-          taskId: this.task.id,
+          taskId: this.record.id,
           callId: id,
           text: '已核实的有序结果',
           data,
         });
       } else {
-        if (!this.binding) throw new Error('需要先授权目标页');
-        if (name === 'dom_navigate' && !this.knownUrls.has(String(args.url)))
-          throw new Error('请先从已观察页面、用户指令或对话原文核对目标链接');
         this.inflightWrite = isWriteTool(name);
         attempted = true;
-        if (submissionKey)
-          this.beforeSubmission = new Set(
-            (this.currentObservation?.text || '').split('\n').map((line) => line.trim()),
-          );
-        if (['dom_click', 'pw_click', 'cdp_click', 'cdp_key'].includes(name))
-          opened = watchOpenedTab(this.binding.tabId, this.binding.origin, this.controller.signal);
-        const result = await executeAction(
-          this.binding,
-          name,
-          args,
-          this.rpc,
-          approval,
-          this.controller.signal,
-          click?.ref,
+        const expected = this.repetition.expectations(call.operation, (args.waitForText as string[] | undefined) ?? []);
+        const { result, after, followed } = await this.browser.execute(
+          name, args, approval, click?.ref, this.currentObservation, expected,
         );
         ({ summary, image, data, receipt } = result);
-        if (submissionKey) {
-          this.submissionSent = true;
-          summary = '提交已派发一次。现在只核对结果；如有查询回执的链接请跟随。';
-        }
-        if (this.retryEffect === 'read' || (this.retryEffect === 'write' && isWriteTool(name)))
-          this.retryEffect = undefined;
+        if (submissionKey) summary = '已派发一次，请根据后续观察判断实际结果。';
         if (name === 'dom_observe' || name === 'cdp_find_clickables') {
           const observation = data as PageObservation;
           this.rememberObservation(observation);
           const { count, warning } = this.repetition.unchangedRead(this.rounds, eventKey(this.pageScope(), name, args), observation);
           if (warning) summary += `；近 20 轮已读到相同结果 ${count} 次，请核查操作目标或换一种方式`;
         }
-        if (isWriteTool(name) && !this.revoked) {
-          this.writes++;
-          let followed = false;
-          const follow = async (graceMs = 0) => {
-            const id = await opened?.take(graceMs);
-            if (id === undefined) return;
-            this.check();
-            const parent = this.binding!;
-            await db.updateTask(this.task.id, { tabId: id }, 'running');
-            this.check();
-            const child = await bindTab(id, parent.origin);
-            this.check();
-            this.binding = child;
-            this.task.tabId = id;
-            followed = true;
-            await releaseBrowser(parent, this.rpc).catch(() => {});
-            this.note({ type: 'target' });
-          };
-          const expected = this.repetition.expectations(call.operation, (args.waitForText as string[] | undefined) ?? []);
-          const afterWrite = async () => {
-            // Chrome can report a popup just after the click returns. Keep listening
-            // throughout a text wait as the site may open its detail page asynchronously.
-            await follow(250);
-            return observeAfterWrite(
-              this.currentObservation,
-              expected,
-              async () => { await follow(); return this.readBoundPage(this.binding!); },
-              async () => { await follow(); return pageRevision(this.binding!); },
-              this.controller.signal,
-            );
-          };
-          const { observation, status, evidence } = await afterWrite().catch((error) => {
-            throw Object.assign(new Error('操作已发出，但读取操作后的页面失败：' + errorText(error)), {
-              code: 'unknown_result',
-            });
-          });
+        if (after) {
+          const { observation, status, evidence } = after;
           if (!submissionKey && call.operation && this.currentObservation) {
             const samePage = call.operation.page === this.pageScope(observation);
             progress = samePage
               ? this.repetition.afterWrite(call.operation, this.currentObservation, observation, status, expected, this.rounds)
               : { outcome: 'navigated' };
           }
+          const pageChanged = this.currentObservation
+            ? JSON.stringify(this.currentObservation) !== JSON.stringify(observation)
+            : undefined;
           this.rememberObservation(observation);
           if (status === 'matched') {
             for (const line of evidence) this.matchedLines.add(line);
@@ -431,6 +314,7 @@ export class AgentRun {
             : undefined;
           data = {
             action: data,
+            dispatched: (data as { dispatched?: boolean } | undefined)?.dispatched ?? true, pageChanged,
             observation: {
               status,
               evidence,
@@ -462,20 +346,24 @@ export class AgentRun {
       } else if (progress?.warning) {
         summary += '；该操作多次得到相同页面观察，请核查目标或换一种方式';
       }
-      await db.markAction(this.task.id, id, 'succeeded', {
+      const saved = await db.markAction(this.record.id, id, 'succeeded', {
         summary, ...(click && { target: target() }), ...(progress && { progress, targetRef: call.operation?.ref }),
       });
+      const actionId = submissionKey ? this.outcomes.add(saved) : undefined;
+      if (isWriteTool(name) || name === 'dom_observe' || name === 'cdp_find_clickables' || image)
+        this.outcomes.observed(id);
       this.repetition.succeeded(call.eventKey);
       if (call.operation) this.repetition.succeeded(call.operation.key);
-      this.feedback(call, { summary, target: click && { ...target(), rowHint: click.rowHint }, data, progress }, image);
+      this.feedback(call, { summary, actionId, target: click && { ...target(), rowHint: click.rowHint }, data, progress }, image);
       this.trace.push(name + '：' + summary.slice(0, 250));
     } catch (error) {
       const code = codeOf(error);
       const message = errorText(error);
+      if (code === 'cancelled' && await this.superseded(call)) return;
       if (name === 'dom_fill' && (code === 'edit_blocked' || code === 'edit_unverified' || code === 'unknown_result')) {
         const reason = code === 'edit_blocked' ? '填写已暂停' : '填写结果待核对';
         const detail = reason + '。' + message + '。本次填写未执行发送或提交。';
-        await db.markAction(this.task.id, id, code === 'edit_blocked' ? 'failed' : 'unknown', { summary: detail });
+        await db.markAction(this.record.id, id, code === 'edit_blocked' ? 'failed' : 'unknown', { summary: detail });
         await this.finish('paused', detail);
         return;
       }
@@ -483,43 +371,38 @@ export class AgentRun {
         attempted &&
         isWriteTool(name) &&
         (code === 'unknown_result' || code === 'origin_changed' || code === 'stale_document');
-      await db.markAction(this.task.id, id, unknown ? 'unknown' : 'failed', {
+      const failed = await db.markAction(this.record.id, id, unknown ? 'unknown' : 'failed', {
         summary: message, ...(click && { target: target() }),
       });
       this.reportFailure(call, message, code);
       if (!unknown) this.trackFailure(name, code);
-      if (unknown) await this.finish('uncertain', '动作已发出，结果待核对。' + message);
+      if (unknown && submissionKey && code === 'unknown_result' && !this.revoked) {
+        this.outcomes.add(failed);
+        this.page = '';
+        this.currentObservation = undefined;
+        this.trace.push('派发结果未知。先重新观察或查询记录，禁止重发。');
+      } else if (unknown) await this.finish('uncertain', '动作已发出，结果待核对。' + message);
       else if (code === 'origin_changed' || code === 'permission') await this.finish('paused', message);
       else if (code === 'stale_document' && !this.revoked) {
         await this.refreshPage();
         this.trace.push('同源新文档已重新绑定，请用最新网页观察继续。');
       }
     } finally {
-      opened?.close();
       this.inflightWrite = false;
     }
   }
-  private rememberUrls(text: string) {
-    for (const match of text.matchAll(/https?:\/\/[^\s<>"'\\()，。；]+/g)) {
-      try {
-        this.knownUrls.add(new URL(match[0]).href);
-      } catch {
-        /* prose may contain an incomplete link */
-      }
-    }
-  }
   private async rejectRepeat(call: Call, reason: string) {
-    await db.markAction(this.task.id, call.id, 'rejected', { summary: reason, targetRef: call.operation?.ref });
+    await db.markAction(this.record.id, call.id, 'rejected', { summary: reason, targetRef: call.operation?.ref });
     await this.finishWithProgress(reason);
   }
   private async finishAtLimit() {
     if (this.rounds >= MAX_ROUNDS && !this.revoked && !this.pending)
-      await this.finishWithProgress(`已达到 ${MAX_ROUNDS} 轮任务上限`);
+      await this.finishWithProgress(`已达到 ${MAX_ROUNDS} 次模型调用上限`);
   }
   private async finishWithProgress(stopReason?: string, answer?: string) {
-    const actions = await db.listActions(this.task.id);
+    const actions = await db.listActions(this.record.id);
     const blocks = this.repetition.activeBlockReasons;
-    const detail = stopReason ?? blocks.at(-1) ?? '任务已暂停';
+    const detail = stopReason ?? blocks.at(-1) ?? '执行已暂停';
     const report = [detail + '。'];
     const additional = blocks.filter(reason => reason !== detail);
     if (additional.length) report.push('另有操作达到重试上限\n' + additional.join('\n'));
@@ -543,188 +426,73 @@ export class AgentRun {
     if (this.matchedLines.size) {
       report.push('网页出现过的匹配文字\n' + [...this.matchedLines].slice(-8).join('\n'));
     }
-    const receipt = this.trace.findLast((line) => line.startsWith('提交结果已核对 '));
-    if (receipt) report.push(receipt);
     if (updates.length && !answer) report.push('最近网页操作\n' + [...new Set(updates.slice(-3))].join('\n'));
     if (this.lastFailure) report.push('最近一次失败\n' + this.lastFailure);
-    report.push(this.submissionSent ? '提交已发出，回执仍待核实。' : '任务仍待完成，可以在本对话继续。');
-    await this.finish(this.submissionSent ? 'uncertain' : 'paused', detail, report.join('\n\n'));
+    report.push(this.outcomes.pending ? '提交已发出，回执仍待核实。' : '本轮执行已暂停，可以在本对话继续。');
+    await this.finish(this.outcomes.pending ? 'uncertain' : 'paused', detail, report.join('\n\n'));
   }
   private async iteration() {
     this.check();
+    await this.dialogue.beforeTurn();
     this.rounds++;
     if (this.rounds === 1) {
-      const previous = (await db.listTasks(this.task.conversationId))
-        .filter((t) => t.id !== this.task.id && (t.status === 'uncertain' || t.status === 'paused'))
-        .slice(0, 3);
-      const context = await db.buildContext(this.task.conversationId, {
-        budgetTokens: 6000,
-        summarize: async ({ messages }) => {
-          const response = await this.native.request<{
-            entries: { text: string; sourceIds: string[] }[];
-          }>('model.summarize',
-            { messages: messages.map(({ id, role, text }) => ({ id, role, text })) },
-            undefined,
-            this.controller.signal,
-          );
-          return response.entries;
-        },
-      });
-      this.check();
-      this.history =
-        context.text +
-        '\n近期中断任务（继续前核对） ' +
-        compact(previous.map((t) => ({ goal: t.goal, status: t.status, detail: t.detail })));
-      this.rememberUrls(this.history);
-      this.rememberUrls(this.task.goal);
-      await this.refreshPage();
+      this.history = await this.dialogue.history();
+      await this.outcomes.load();
+      this.browser.rememberUrls(this.history);
+      // An already attached adapter (e.g. a browser integration test) may provide
+      // an initial observation. The extension passes only a lazy candidate.
+      if (this.browser.attached) await this.refreshPage();
     }
     this.check();
-    const bridgeReady = this.binding && !this.offline.has('pw') && await playwrightReady(this.binding, this.rpc);
+    this.browser.rememberUrls(this.dialogue.text);
+    const available = await this.browser.tools();
     this.check();
-    const available = browserTools.filter((tool) =>
-      !(bridgeReady && tool.name === 'cdp_find_clickables') &&
-      !this.offline.has(tool.name.split('_')[0]!) && (bridgeReady || !tool.name.startsWith('pw_')),
-    );
-    const confirming = this.proposeConfirmation;
-    const verify = this.submissionSent;
-    let tools = this.lookupSources
-      ? historyTools.filter((t) => t.name === 'read_history')
-      : verify
-        ? [
-            ...available.filter(
-              (t) =>
-                !isWriteTool(t.name) ||
-                ['dom_scroll', 'dom_click', 'dom_navigate', 'pw_click'].includes(t.name),
-            ),
-            verificationTool,
-          ]
-        : confirming
-          ? available.filter((tool) =>
-              ['dom_click', 'pw_click', 'cdp_click', 'cdp_key'].includes(tool.name),
-            )
-          : this.retryEffect
-            ? available
-            : this.binding
-              ? [...available, ...historyTools, listTool]
-              : historyTools;
     const page = this.pageScope();
     const keyFor = (name: string, args: Record<string, unknown>) =>
       eventKey(browserToolNames.has(name) ? page : '', name, args);
-    tools = tools.filter((tool) =>
-      Object.keys(tool.parameters.properties).length > 0 || !this.repetition.blocked(keyFor(tool.name, {})),
-    );
-    if (this.repetition.hasBlock || this.rounds === MAX_ROUNDS) tools = [...tools, partialResultTool];
-    if (!tools.length) throw new Error('可用执行器均未能完成本次操作');
+    const tools = [
+      ...historyTools,
+      planTool,
+      ...available,
+      ...(this.page ? [listTool] : []),
+      ...(this.outcomes.canAssess ? [assessmentTool] : []),
+      ...(this.repetition.hasBlock || this.rounds === MAX_ROUNDS ? [partialResultTool] : []),
+    ].filter(tool =>
+      Object.keys(tool.parameters.properties).length > 0 || !this.repetition.blocked(keyFor(tool.name, {})));
+    const context = [
+      '本地对话记录', this.history,
+      '本轮操作摘要', ...this.trace,
+      '对外操作记录（dispatch 只表示工具执行状态，outcome 是模型判断）', compact(this.outcomes.describe()),
+      ...(this.plan.length ? ['本轮待办', compact(this.plan)] : []),
+      '最近一次网页观察', this.page || (this.target ? '尚未读取。需要网页时调用 dom_observe。' : '无可操作网页'),
+      '用户本轮消息', this.dialogue.text,
+      ...(this.rounds >= MAX_ROUNDS - 2 ? [
+        `此步之后还可调用模型 ${MAX_ROUNDS - this.rounds} 次。请及时答复或交代进展。`,
+      ] : []),
+    ].join('\n');
     this.note({ type: 'progress', detail: '正在判断下一步', round: this.rounds });
-    const input = [
-      {
-        role: 'user',
-        content:
-          '本地对话记录\n' +
-          this.history +
-          '\n当前任务的动作摘要\n' +
-          this.trace.join('\n') +
-          '\n最近一次网页观察\n' +
-          (this.page || '尚未授权网页') +
-          '\n用户当前目标\n' +
-          this.task.goal +
-          (this.rounds >= MAX_ROUNDS - 2
-            ? `\n本轮计入 ${MAX_ROUNDS} 轮预算，之后还可用 ${MAX_ROUNDS - this.rounds} 轮。任务已完成可直接答复；最后一轮仍缺证据时，调用 report_partial_result 交代进展。`
-            : '') +
-          (verify
-            ? '\n提交已经发出。只核查本轮结果：如果当前显示回执号，以 finish_submission 结束；如果响应丢失，使用 dom_navigate 打开观察中已经给出的查询回执链接。核查回执不需要再次确认。如果最终无法查实，以 unknown 结束。以下是当前网页新增证据的编号，可将编号原样作为 evidence 参数。\n' +
-              compact(
-                this.receiptLines().map((line, i) => ['E' + (i + 1), line]),
-                2500,
-              )
-            : ''),
-      },
-      ...this.replay,
-    ];
-    const started = Date.now();
-    let turn: ModelTurn;
-    try {
-      turn = await this.native.request<ModelTurn>(
-        'model.turn',
-        {
-          instructions,
-          input,
-          tools,
-          requireTool: this.lookupSources || verify || confirming || !!this.retryEffect,
-        },
-        undefined,
-        this.controller.signal,
-      );
-    } catch (error) {
-      await db.recordModelCall(this.task.id, {
-        elapsedMs: Date.now() - started,
-        error: errorText(error),
-      });
-      throw error;
-    }
-    const callId = turn.output.find((item) => item.type === 'function_call')?.call_id;
-    await db.recordModelCall(this.task.id, {
-      model: turn.model,
-      responseId: turn.responseId,
-      callId: typeof callId === 'string' ? callId : undefined,
-      elapsedMs: Date.now() - started,
-      inputTokens: turn.usage?.input_tokens,
-      outputTokens: turn.usage?.output_tokens,
-    });
+    if (this.dialogue.changed) return;
+    const turn = await this.dialogue.sample([{ role: 'user', content: context }, ...this.replay], tools);
     this.check();
+    if (!turn || this.dialogue.changed) return;
     const choice = decision(turn.output);
     if (choice.kind === 'answer') {
-      if (verify) {
-        await this.finish('uncertain', '提交已发出，结果待核对。');
-        return;
-      }
-      if (this.retryEffect) {
-        await this.finish('failed', choice.text);
-        return;
-      }
-      if (
-        this.binding &&
-        this.writes &&
-        this.confirmationRepairs < 2 &&
-        requestsSubmissionReview(this.task.goal) &&
-        /(?:确认.{0,55}(?:提交|报名|发送)|(?:提交|报名|发送).{0,50}(?:确认|是否|可以吗)|confirm.{0,70}(?:submit|send)|(?:submit|send).{0,50}confirm)/is.test(
-          choice.text,
-        ) &&
-        !/(?:不要|禁止|暂不|先不|别|无需)(?:.{0,2})(?:提交|报名|发送)|draft only|do not submit/i.test(
-          this.task.goal,
-        ) &&
-        !/(?:已(?:经)?提交|回执号.{0,3}[A-Z0-9]|已报名成功)/i.test(choice.text)
-      ) {
-        this.confirmationRepairs++;
-        this.proposeConfirmation = true;
-        this.trace.push(
-          '你已请求用户确认。现在选择对应提交控件，系统只生成确认卡；用户点击批准前不会执行。',
-        );
-        this.replay = [];
-        return;
-      }
-      if (this.binding && this.writes && this.finalChecks < 2) {
-        const previous = this.page;
-        await this.refreshPage();
-        this.check();
-        if (this.page !== previous) {
-          this.finalChecks++;
-          this.trace.push('页面在准备答复时已更新。请使用最新观察核对并完成任务。');
-          this.replay = [];
-          return;
-        }
-      }
+      const answer = this.preferences.reviewAnswers && this.browser.used
+        ? await this.dialogue.review(choice.text, context, this.deadline) : choice.text;
+      // The original answer arrived within budget. A late review must not erase it.
+      if (this.revoked || this.dialogue.changed) return;
+      this.accepting = false;
       const cited = [...this.rows.values()]
-        .filter((row) => choice.text.includes(row.url))
-        .sort((a, b) => choice.text.indexOf(a.url) - choice.text.indexOf(b.url));
-      await db.completeWithAnswer(
-        this.task.id,
-        choice.text,
-        this.lastList || (cited.length ? cited : undefined),
-      );
+        .filter((row) => answer.includes(row.url))
+        .sort((a, b) => answer.indexOf(a.url) - answer.indexOf(b.url));
+      // A user-visible answer and a tool's delivery verdict are independent.
+      await db.finishWithReply(this.record.id, answer,
+        this.outcomes.unseen
+          ? { status: 'uncertain', detail: '操作后未取得网页观察，结果待核对。' }
+          : { status: 'completed' },
+        this.lastList || (cited.length ? cited : undefined));
       this.revoked = true;
-      if (this.binding) await releaseBrowser(this.binding, this.rpc, true).catch(() => {});
+      await this.browser.release(true);
       this.note({ type: 'refresh' });
       return;
     }
@@ -747,11 +515,11 @@ export class AgentRun {
     }
     if (call.name === partialResultTool.name) {
       const answer = call.args.answer;
-      const detail = this.rounds === MAX_ROUNDS ? `已达到 ${MAX_ROUNDS} 轮任务上限` : undefined;
+      const detail = this.rounds === MAX_ROUNDS ? `已达到 ${MAX_ROUNDS} 次模型调用上限` : undefined;
       await this.finishWithProgress(detail, typeof answer === 'string' ? answer.trim() : undefined);
       return;
     }
-    const { fresh, action } = await db.reserveAction(this.task.id, call.id, call.name, call.args);
+    const { fresh, action } = await db.reserveAction(this.record.id, call.id, call.name, call.args);
     this.check();
     if (!fresh) {
       if (action.status === 'unknown' || action.status === 'dispatched') {
@@ -766,13 +534,15 @@ export class AgentRun {
       return;
     }
     this.note({ type: 'progress', detail: '正在调用 ' + call.name, round: this.rounds });
-    if (this.binding && browserToolNames.has(call.name)) {
+    if (browserToolNames.has(call.name)) {
       let preparation;
+      let permission;
       try {
-        preparation = await prepareAction(this.binding, call.name, call.args);
+        preparation = await this.browser.prepare(call.name, call.args);
         call.clickTarget = preparation.clickTarget;
+        permission = await authorization(this.record.id, call.args, preparation, !!this.preferences.reviewActions);
       } catch (error) {
-        await db.markAction(this.task.id, call.id, 'failed', { summary: errorText(error) });
+        await db.markAction(this.record.id, call.id, 'failed', { summary: errorText(error) });
         this.reportFailure(call, errorText(error), codeOf(error));
         this.trackFailure(call.name, codeOf(error));
         if (codeOf(error) === 'origin_changed' || codeOf(error) === 'permission')
@@ -803,45 +573,29 @@ export class AgentRun {
           }
           if (!this.repetition.pending(operation.key) || refreshed.key !== operation.key) {
             const summary = '已观察到先前操作后的变化，请先核对最新网页。此次未再次派发。';
-            await db.markAction(this.task.id, call.id, 'rejected', { summary });
+            await db.markAction(this.record.id, call.id, 'rejected', { summary });
             this.feedback(call, { summary });
             return;
           }
         }
       }
-      if (
-        verify &&
-        (preparation.confirmation ||
-          (['dom_click', 'pw_click'].includes(call.name) &&
-            !this.currentObservation?.controls.some((c) => c.ref === call.args.ref && c.role === 'link')))
-      ) {
-        await db.markAction(this.task.id, call.id, 'rejected');
-        this.reportFailure(call, '提交已经发出。请仅查看页面或打开回执查询链接。');
-        return;
-      }
-      if (confirming && !preparation.submissionKeyMaterial) {
-        await db.markAction(this.task.id, call.id, 'rejected');
-        this.reportFailure(call, '所选控件不会生成确认卡，请选择请求授权的提交控件');
-        return;
-      }
-      if (preparation.confirmation) {
-        this.proposeConfirmation = false;
-        const submissionKey = preparation.submissionKeyMaterial
-          ? await fingerprint(preparation.submissionKeyMaterial)
-          : undefined;
-        const requestedReview = call.args.confirmBeforeAction === true
-          || (submissionKey && requestsSubmissionReview(this.task.goal));
-        if (!requestedReview) {
-          await this.dispatch(call, preparation.confirmation, submissionKey);
+      if (permission) {
+        const { preview, submissionKey, repeat, review } = permission;
+        if (!review) {
+          await this.dispatch(call, preview, submissionKey);
           return;
         }
-        this.pending = { call, preview: preparation.confirmation, submissionKey };
-        await db.updateTask(
-          this.task.id,
+        this.check();
+        if (await this.superseded(call)) return;
+        this.pending = { call, preview, submissionKey, repeat };
+        await db.updateRun(
+          this.record.id,
           { status: 'awaiting_confirmation', detail: '等待用户确认操作' },
           'running',
         );
-        this.note({ type: 'confirmation', callId: call.id, preview: preparation.confirmation });
+        this.check();
+        const warning = repeat ? '此前已派发过相同操作。确认后将再次执行，请先核对是否需要重复。\n' : '';
+        this.note({ type: 'confirmation', callId: call.id, preview: warning + preview });
         return;
       }
     }
@@ -865,15 +619,17 @@ export class AgentRun {
     if (!pending || pending.call.id !== callId || this.revoked || this.busy)
       throw new Error('确认已失效');
     this.pending = undefined;
+    this.accepting = false;
     this.busy = true;
     try {
       this.check();
       if (!approved) {
-        await db.markAction(this.task.id, callId, 'rejected');
+        await db.markAction(this.record.id, callId, 'rejected');
         await this.finish('stopped', '用户拒绝了操作。');
       } else {
-        await db.updateTask(this.task.id, { status: 'running', detail: '' }, 'awaiting_confirmation');
-        await this.dispatch(pending.call, pending.preview, pending.submissionKey);
+        await db.updateRun(this.record.id, { status: 'running', detail: '' }, 'awaiting_confirmation');
+        await this.dispatch(pending.call, pending.preview, pending.submissionKey, pending.repeat);
+        this.accepting = true;
         await this.finishAtLimit();
       }
     } catch (error) {
@@ -886,9 +642,4 @@ export class AgentRun {
   state() {
     return { done: this.revoked, awaiting: !!this.pending };
   }
-}
-
-async function fingerprint(args: unknown) {
-  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(args)));
-  return Array.from(new Uint8Array(hash), (b) => b.toString(16).padStart(2, '0')).join('');
 }

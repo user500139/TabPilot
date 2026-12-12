@@ -1,5 +1,24 @@
 # Tab Pilot 验收记录
 
+## v0.5.0 · 2026 年 12 月 12 日 · 会话式 Agent
+
+从 0.4.3 重构后的本机开发构建。测试采用临时 Chrome 配置、本机回环网页和固定模型响应。详见[设计、迁移与复跑步骤](agent-refactor.md)。
+
+| 检查 | 实测结果 |
+| --- | --- |
+| 类型、构建和静态差异 | `npm run typecheck`、`npm run build`、`git diff --check` 通过 |
+| 扩展逻辑 | Vitest 9 个文件、70 项通过。覆盖历史库 v1/v2 升级、会话互斥、跨轮防重、站点隔离、模型复核失败或超过本轮时限时保留原答复、授权和停止 |
+| 本机组件 | 19 项通过，覆盖模型协议、敏感配置、取消、桥接和文档校验 |
+| [侧栏回归](../tests/conversation.mjs) | 145.0.7632.6 和 159.0.8154.58 上均通过。临时扩展只替换原生通信端口，加载实际打包的侧栏页面、后台、网页控制和 IndexedDB。闲聊、澄清时没有绑定网页。首次观察前切换标签，操作仍指向原页面 |
+| 邮件核验 | 跨轮场景中模拟发送 1 次，第一轮保留独立回复，第二轮通过非链接菜单「已发送」查询 1 次并关联原操作。拒绝重复确认后仍为 1 次。另一独立场景中，批准后同一轮发送 1 次、查询 1 次，答复复核没有可用工具 |
+| [追加说明](../tests/steer-preflight.test.ts) | 模型响应迟到和 Playwright 预检未完成时追加说明都能阻止旧点击。已经交给 Playwright 的点击只派发一次，继续记录结果 |
+| [浏览器适配](../extension/browser/chrome-check.mjs) | Chrome for Testing 159 全套通过，含富文本、文件夹与提交区分、表单和焦点异步变化、取消清理、不同执行器指纹、同源弹窗、重复点击、截图稳定性与隐私遮盖 |
+| Playwright 桥接 | 159 和 [Playwright Extension 0.7.0](https://chromewebstore.google.com/detail/playwright-extension/mmlmfjhmonkocbjadbfplnigmagldckm) 通过读取、等待、点击及 CDP → Playwright → CDP 交接，同网址错误标签写入 0 次。商店包已更新，核对版本、扩展 ID 和 CRX 签名后更新测试用 SHA-256。最后一次复跑遇到商店下载超时，使用已校验的同版解压包通过 |
+
+本机 Playwright 默认的 **Chromium 145.0.7632.6** 在 `test:browser` 的视口变化用例中只截取了 1 帧就返回 `needs_observation`，用例预期连续改变两次尺寸后第 3 帧可用。重构前 0.4.3 在同一浏览器上也出现过视口变化导致的拒绝，发生在较早的自定义控件用例中。将旧版测试切换为浏览器原生视口，单独跑截图用例可以通过。截图重试受 1.2 秒预算和调度延迟影响，尚未确定全部原因。保留生产代码的稳定性和隐私检查，完整复跑可指定 Chrome for Testing 159。
+
+固定模型响应可以验证工具可用性、约束及消息流，不能证明真实模型每次都会主动核验，也不能验证真实邮箱的投递结果。本次未使用个人浏览器配置、真实邮箱或付费模型。
+
 ## v0.4.3 · 2026 年 12 月 12 日 · 正文选区检查
 
 0.4.2 的两次实际暂停记录均为扩展在浏览器输入前拦截选区变化。记录中没有选区端点，无法断定实际页面触发了下面哪一种情况。
@@ -76,6 +95,7 @@
 | --- | --- |
 | `npm run typecheck` 和 `npm test` | 扩展和本机组件的类型，以及历史存储、来源回读、任务取消、动作幂等、回执核对和轮数预算 |
 | `npm run test:host` 和 `npm run verify:model` | Native Messaging 帧、桥接授权、错页保护，并用真实模型查询三组可独立核对的订单结果 |
+| `npm run test:conversation` | 已打包侧栏与后台的离线对话、跨轮核验、授权、中途追加与切换标签 |
 | `npm run test:browser` 和 `npm run test:bridge` | 真实 Chrome 上的 DOM、CDP、局部截图与敏感字段遮盖、双缩放拖动、现有标签页桥接及双向交接 |
 | `node tests/chrome.mjs topic-custom` | 用真实模型核对自定义主题入口、固定操作列、同源详情页和两个随机消费组名 |
 | `node tests/chrome.mjs matrix` 和 `node tests/chrome.mjs forms` | 运行固定 20 个商品任务以及 4 个报名任务，逐次台账写入 `test-results` |

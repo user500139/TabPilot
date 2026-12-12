@@ -1,0 +1,227 @@
+// Exercise the shipped background, side panel, IndexedDB and browser adapter.
+// Only the temporary extension's native port is replaced. No account or key needed.
+import assert from 'node:assert/strict';
+import { cp, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { chromium } from 'playwright';
+
+function installFixture() {
+  const fixture = globalThis.fixture = { queue: [], requests: [], errors: [], held: null };
+  chrome.runtime.connectNative = () => {
+    let receive;
+    return {
+      onMessage: { addListener(fn) { receive = fn; } },
+      onDisconnect: { addListener() {} },
+      postMessage({ id, method, params }) {
+        const respond = (result) => queueMicrotask(() => receive({ id, ok: true, result }));
+        if (method === 'config.status') return respond({ model: 'mock', keySource: 'keychain' });
+        if (method === 'model.cancel') {
+          fixture.held?.();
+          return respond(true);
+        }
+        try {
+          if (method !== 'model.turn') throw Error('Unexpected method ' + method);
+          const tools = params.tools.map(t => t.name);
+          const input = params.input[0].content;
+          fixture.requests.push({ tools, input });
+          const command = fixture.queue.shift();
+          if (!command) throw Error('Unexpected request #' + fixture.requests.length);
+          const { tool, click, answer, hold, expectText, ...args } = command;
+          if (expectText && !input.includes(expectText)) throw Error('Missing context: ' + expectText);
+          const name = click ? 'dom_click' : tool;
+          if (name && !tools.includes(name)) throw Error('Unavailable tool ' + name);
+          if (click) {
+            const page = JSON.parse(input.split('最近一次网页观察\n').at(-1).split('\n')[0]);
+            const control = page.controls.find(c => c.label === click);
+            if (!control) throw Error('Missing control ' + click);
+            Object.assign(args, { ref: control.ref, waitForText: [], confirmBeforeAction: false });
+          }
+          const result = { model: 'fixture', output: [answer
+            ? { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: answer }] }
+            : { type: 'function_call', name, call_id: id, arguments: JSON.stringify(args) }] };
+          const release = () => { fixture.held = null; respond(result); };
+          if (hold) fixture.held = release;
+          else release();
+        } catch (error) {
+          fixture.errors.push(error.message);
+          receive({ id, ok: false, error: { message: error.message } });
+        }
+      },
+    };
+  };
+}
+
+const site = createServer((_, res) => {
+  res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+  res.end(`<!doctype html><title>测试邮箱</title><p>页面标记 XP-391</p>
+    <nav><button type="button" id="sent">已发送</button></nav>
+    <form><label>收件人<input value="fixture@example.invalid"></label>
+      <button type="submit">发送</button></form><output></output>
+    <script>
+      window.counts = { send: 0, lookup: 0 };
+      document.querySelector('form').onsubmit = event => {
+        event.preventDefault();
+        counts.send++;
+        document.querySelector('output').textContent = '正在同步';
+      };
+      document.getElementById('sent').onclick = () => {
+        counts.lookup++;
+        document.querySelector('output').textContent = counts.send
+          ? '发件记录 AB-192 · fixture@example.invalid · 取消订阅' : '无记录';
+      };
+    </script>`);
+});
+const temp = await mkdtemp(path.join(tmpdir(), 'tabpilot-chat-'));
+const ext = path.join(temp, 'extension');
+let context, panel, worker;
+try {
+  await new Promise(resolve => site.listen(0, '127.0.0.1', resolve));
+  const url = 'http://127.0.0.1:' + site.address().port;
+  await cp(path.resolve('.output/chrome-mv3'), ext, { recursive: true });
+  const manifest = JSON.parse(await readFile(path.join(ext, 'manifest.json'), 'utf8'));
+  manifest.host_permissions = ['http://127.0.0.1/*'];
+  await writeFile(path.join(ext, 'manifest.json'), JSON.stringify(manifest));
+  const entry = path.join(ext, manifest.background.service_worker);
+  await writeFile(entry, '(' + installFixture.toString() + ')();\n' + await readFile(entry, 'utf8'));
+  context = await chromium.launchPersistentContext(path.join(temp, 'profile'), {
+    executablePath: process.env.TABPILOT_CFT_EXECUTABLE || chromium.executablePath(),
+    channel: 'chromium', headless: true, viewport: { width: 900, height: 740 },
+    args: ['--disable-extensions-except=' + ext, '--load-extension=' + ext],
+  });
+  context.setDefaultTimeout(9000);
+  const page = context.pages()[0] ?? await context.newPage();
+  const neighbor = await context.newPage();
+  await page.goto(url);
+  await neighbor.goto(url + '/other');
+  worker = context.serviceWorkers()[0] || await context.waitForEvent('serviceworker');
+  panel = await context.newPage();
+  await panel.goto(new URL('/sidepanel.html', worker.url()).href);
+  const send = async (input, queue, label = '发送') => {
+    await worker.evaluate(commands => fixture.queue.push(...commands), queue);
+    await panel.getByLabel('任务目标').fill(input);
+    await page.bringToFront();
+    await panel.getByRole('button', { name: label, exact: true }).evaluate(b => b.click());
+    await panel.locator('.message.user').filter({ hasText: input }).last().waitFor();
+  };
+  const waitHeld = async () => {
+    for (let check = 0; check < 100; check++) {
+      if (await worker.evaluate(() => !!fixture.held)) return;
+      await new Promise(resolve => setTimeout(resolve, 40));
+    }
+    throw Error('missing held model request');
+  };
+  const expectReply = async (text) => {
+    await panel.locator('.message.assistant').filter({ hasText: text }).last().waitFor();
+    await panel.locator('.live').waitFor({ state: 'detached' });
+    assert.deepEqual(await worker.evaluate(() => [fixture.errors, fixture.queue]), [[], []]);
+  };
+  const records = () => panel.evaluate(async () => {
+    const db = await new Promise(resolve => {
+      const open = indexedDB.open('tab-pilot-history');
+      open.onsuccess = () => resolve(open.result);
+    });
+    try {
+      return await Promise.all(['tasks', 'actions', 'messages'].map(name => new Promise(resolve => {
+        const rows = db.transaction(name).objectStore(name).getAll();
+        rows.onsuccess = () => resolve(rows.result);
+      })));
+    } finally { db.close(); }
+  });
+  await send('闲聊一下', [{ answer: '当然可以。' }]);
+  await expectReply('当然可以。');
+  await send('写封信', [{ expectText: '当然可以。', answer: '主题是什么？' }]);
+  await expectReply('主题是什么？');
+  assert.equal(await page.locator('html').getAttribute('data-tabpilot-document'), null);
+  assert.ok((await records())[0].every(run => run.tabId === undefined));
+  assert.ok(await worker.evaluate(() => fixture.requests.every(r => !r.input.includes('XP-391'))));
+  assert.equal(await worker.evaluate(() => fixture.requests[0].input.split('闲聊一下').length), 2);
+  console.log('PASS chat and clarification without reading or reserving the page');
+
+  const observe = { tool: 'dom_observe' };
+  const submit = { click: '发送', externalEffect: true };
+  const lookup = { click: '已发送', externalEffect: false };
+  await send('取消订阅，请发出', [
+    { ...observe, hold: true }, submit,
+    { answer: '已点击发送，还未查到结果。', expectText: '正在同步' },
+  ]);
+  await waitHeld();
+  await neighbor.bringToFront();
+  await worker.evaluate(() => fixture.held());
+  await expectReply('已点击发送，还未查到结果。');
+  assert.equal(await neighbor.locator('html').getAttribute('data-tabpilot-document'), null);
+  assert.deepEqual(await page.evaluate(() => counts), { send: 1, lookup: 0 });
+  const [runs, actions] = await records();
+  const original = actions.find(a => a.submissionKey);
+  assert.ok(original);
+  assert.equal(runs.filter(run => run.tabId !== undefined).length, 1);
+  console.log('PASS delayed binding to original tab and standalone uncertain reply');
+
+  await send('你去查一下', [
+    { ...observe, expectText: '已点击发送，还未查到结果。' }, lookup,
+    { tool: 'record_outcome', actionId: 'A1', outcome: 'confirmed', expectText: 'AB-192' },
+    { answer: '已核对发送记录 AB-192。' },
+  ]);
+  await expectReply('已核对发送记录 AB-192。');
+  const [, after, messages] = await records();
+  const assessed = after.find(a => a.callId === original.callId);
+  assert.equal(assessed.assessment.outcome, 'confirmed');
+  assert.notEqual(assessed.assessment.runId, original.taskId);
+  assert.equal(after.filter(a => a.submissionKey).length, 1);
+  assert.equal(after.find(a => a.callId === assessed.assessment.observedBy).tool, 'dom_click');
+  assert.deepEqual(messages.sort((a,b) => a.seq - b.seq).map(m => m.role), Array(4).fill(['user','assistant']).flat());
+  assert.equal(await panel.locator('.message.assistant').count(), 4);
+  console.log('PASS cross-turn lookup with non-link folder, no raw receipt appended');
+
+  await send('再次检查一下', [observe, submit]);
+  await panel.locator('.approval pre').waitFor();
+  assert.match(await panel.locator('.approval pre').textContent(), /重复/);
+  await panel.getByRole('button', {name: '拒绝'}).evaluate(b => b.click());
+  await panel.locator('.live').waitFor({ state: 'detached' });
+  assert.deepEqual(await page.evaluate(() => counts), { send: 1, lookup: 1 });
+  console.log('PASS duplicate dispatch requires confirmation');
+
+  await send('再看看菜单', [observe, { ...lookup, hold: true }]);
+  await waitHeld();
+  await send('先别点', [{ answer: '好的，已停下。', expectText: '先别点' }], '追加说明');
+  await expectReply('好的，已停下。');
+  assert.deepEqual(await page.evaluate(() => counts), { send: 1, lookup: 1 });
+  console.log('PASS steering cancels a late action and survives panel reload');
+  await panel.reload();
+  await panel.getByText('好的，已停下。', { exact: true }).waitFor();
+  assert.equal(await panel.locator('.message.assistant').count(), 5);
+  assert.deepEqual(await neighbor.evaluate(() => counts), { send: 0, lookup: 0 });
+  await panel.getByRole('button', { name: '模型设置' }).click();
+  const alwaysAsk = panel.getByLabel('提交前始终确认');
+  const review = panel.getByLabel('网页操作后用模型复核答复');
+  await alwaysAsk.check();
+  await review.check();
+  await panel.getByRole('button', { name: '返回对话' }).click();
+  await panel.getByRole('button', { name: '新对话' }).click();
+  await page.reload();
+  await send('确认后发信，查一下记录', [
+    observe, submit, { ...lookup, expectText: '正在同步' },
+    { tool: 'record_outcome', actionId: 'A1', outcome: 'confirmed', expectText: 'AB-192' },
+    { answer: '已经送达。' }, { answer: '有发送记录，无法确认送达。', expectText: '已经送达。' },
+  ]);
+  await panel.locator('.approval pre').waitFor();
+  assert.match(await panel.locator('.approval pre').textContent(), /fixture@example.invalid/);
+  assert.deepEqual(await page.evaluate(() => counts), { send: 0, lookup: 0 });
+  await panel.getByRole('button', { name: '确认执行' }).evaluate(b => b.click());
+  await expectReply('有发送记录，无法确认送达。');
+  assert.equal(await panel.locator('.message.assistant').count(), 1);
+  assert.deepEqual(await page.evaluate(() => counts), { send: 1, lookup: 1 });
+  assert.deepEqual(await worker.evaluate(() => fixture.requests.at(-1).tools), []);
+  assert.ok(await worker.evaluate(() => fixture.requests.every(r => !r.tools.includes('finish_submission'))));
+  console.log('PASS preference controls, same-run lookup after approval and tool-free answer review');
+  console.log('Chrome ' + context.browser().version() + ' · Tab Pilot ' + manifest.version);
+} catch (error) {
+  console.error(await worker?.evaluate(() => ({ errors: fixture.errors, queue: fixture.queue })).catch(() => null));
+  console.error(await panel?.locator('body').innerText().catch(() => null));
+  throw error;
+} finally {
+  await context?.close();
+  site.close();
+  await rm(temp, { recursive: true, force: true });
+}
