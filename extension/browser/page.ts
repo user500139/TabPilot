@@ -4,6 +4,7 @@ export interface Control {
   ref: string;
   role: string;
   label: string;
+  rowHint?: string;
   disabled: boolean;
   blocked?: boolean;
   selected?: boolean;
@@ -26,10 +27,17 @@ export interface PageObservation {
 }
 export interface ClickTarget {
   ref: string;
+  label?: string;
+  role?: string;
+  rowHint?: string;
   stableId?: string;
   uncertain?: boolean;
   point?: { x: number; y: number };
 }
+export type ClickReceipt = {
+  delivery: 'matched' | 'different' | 'unverified';
+  actual?: { ref?: string; label: string; role: string };
+};
 export interface Box {
   x: number;
   y: number;
@@ -38,6 +46,7 @@ export interface Box {
 }
 export interface Screen {
   stamp: string;
+  geometry: string;
   width: number;
   height: number;
   masks: Box[];
@@ -49,12 +58,15 @@ type PageState = {
   marker: string;
   refs: Map<string, RefEntry>;
   byNode: WeakMap<HTMLElement, RefEntry>;
+  listenerNodes: WeakSet<Element>;
   clickIdentities: Map<string, string>;
   epoch: number;
+  screenEpoch: number;
   observedUrl: string;
   pageVisit: number;
   dispose(): void;
   gate?: { close(): void; reason: string | null };
+  clickProbe?: { close(): void; receipt: ClickReceipt };
   observer: MutationObserver;
 };
 export type KernelReply = { ok: true; data: unknown } | { ok: false; code: string; message: string };
@@ -77,24 +89,40 @@ export function pageKernel(op: string, marker: string, args: Args, approved: str
       if (args.expectedOrigin !== location.origin) fail('origin_changed', '绑定期间页面已跨源');
       stateHolder.__tabPilotBrowser?.dispose();
       const shifted = (event: Event) => {
-        if (event.target !== document && event.target !== window) state.epoch++;
+        if (event.target !== document && event.target !== window) {
+          state.epoch++;
+          state.screenEpoch++;
+        }
       };
       const state: PageState = {
         marker,
         dispose() {
           state.observer.disconnect();
           state.gate?.close();
+          state.clickProbe?.close();
           window.removeEventListener('scroll', shifted, true);
         },
         refs: new Map(),
         byNode: new WeakMap(),
+        listenerNodes: new WeakSet(),
         clickIdentities: new Map(),
         epoch: 0,
+        screenEpoch: 0,
         observedUrl: location.href,
         pageVisit: 0,
         observer: new MutationObserver((mutations) => {
-          if (mutations.some((m) => m.attributeName !== docAttr && m.attributeName !== refAttr))
-            state.epoch++;
+          const changes = mutations.filter(m => m.attributeName !== docAttr && m.attributeName !== refAttr);
+          if (!changes.length) return;
+          state.epoch++; // Always wake post-action observation, even for a redundant attribute write.
+          // Ignore only comments and attributes written back unchanged. Comparing every
+          // record also catches A -> B -> A in one batch, including transient privacy changes.
+          if (changes.some(m => {
+            if (m.type === 'attributes')
+              return m.oldValue !== (m.target as Element).getAttributeNS(m.attributeNamespace, m.attributeName!);
+            if (m.type === 'childList')
+              return [...m.addedNodes, ...m.removedNodes].some(node => node.nodeType !== Node.COMMENT_NODE);
+            return m.target.nodeType !== Node.COMMENT_NODE;
+          })) state.screenEpoch++;
         }),
       };
       stateHolder.__tabPilotBrowser = state;
@@ -103,6 +131,7 @@ export function pageKernel(op: string, marker: string, args: Args, approved: str
       state.observer.observe(root, {
         subtree: true,
         attributes: true,
+        attributeOldValue: true,
         childList: true,
         characterData: true,
       });
@@ -111,8 +140,23 @@ export function pageKernel(op: string, marker: string, args: Args, approved: str
     const state = stateHolder.__tabPilotBrowser;
     if (!state || state.marker !== marker || root.getAttribute(docAttr) !== marker)
       return { ok: false, code: 'stale_document', message: '目标文档已变化，请重新绑定标签页' };
-    if (op === 'revision')
-      return { ok: true, data: [marker, state.epoch, scrollX, scrollY, innerWidth, innerHeight].join(':') };
+    const revision = [marker, state.epoch, scrollX, scrollY, innerWidth, innerHeight].join(':');
+    if (op === 'read_click') {
+      const receipt = state.clickProbe?.receipt ?? { delivery: 'unverified' };
+      state.clickProbe?.close();
+      return { ok: true, data: receipt };
+    }
+    if (op === 'probe_revision' && (document.body?.getElementsByTagName('*').length ?? 0) > 6000)
+      fail('needs_observation', '当前页面节点过多，无法检查全部点击事件，请使用已观察到的控件或截图');
+    if (op === 'revision' || op === 'probe_revision') return { ok: true, data: revision };
+    if (op === 'observe' && Array.isArray(args.listenerIndices)) {
+      if (args.revision !== revision) fail('needs_observation', '检查点击事件期间页面已变化，请重新观察');
+      const nodes = document.body.getElementsByTagName('*');
+      state.listenerNodes = new WeakSet();
+      for (const i of args.listenerIndices) {
+        if (Number.isSafeInteger(i) && i >= 0 && i < 6000 && nodes[i]) state.listenerNodes.add(nodes[i]!);
+      }
+    }
     if (op === 'clear_gate') {
       const reason = state.gate?.reason;
       state.gate?.close();
@@ -131,25 +175,47 @@ export function pageKernel(op: string, marker: string, args: Args, approved: str
     const privateSelector =
       '[data-private],[data-sensitive],[data-1p-ignore],[autocomplete^="cc-"],[autocomplete="one-time-code"],input[type="password"],input[type="file"]';
     const controlsSelector =
-      'a[href],button,select,textarea,input:not([type="hidden"]),[contenteditable]:not([contenteditable="false"]),[role="button"],[role="tab"],[role="link"],[role="checkbox"],[role="slider"],[role="combobox"],[role="textbox"],canvas';
+      'a[href],button,select,textarea,input:not([type="hidden"]),[contenteditable]:not([contenteditable="false"]),[role="button"],[role="tab"],[role="link"],[role="checkbox"],[role="slider"],[role="combobox"],[role="textbox"],[role="menuitem"],[role="switch"],[role="radio"],[role="option"],summary,canvas';
     const els = Array.from(document.querySelectorAll<HTMLElement>(controlsSelector));
+    // A pointer inherited from a parent is not another separate action.
+    function customControl(el: HTMLElement) {
+      if (!(el instanceof HTMLElement)) return false;
+      const explicit = el.hasAttribute('onclick') || el.tabIndex >= 0 || state!.listenerNodes.has(el);
+      if (!explicit && (getComputedStyle(el).cursor !== 'pointer' ||
+          (el.parentElement && getComputedStyle(el.parentElement).cursor === 'pointer'))) return false;
+      if (el.matches('html,body,script,style,template,iframe,object,embed,label,form,input,option') ||
+          el.closest(controlsSelector) || el.closest(privateSelector) ||
+          el.querySelector(controlsSelector + ',' + privateSelector)) return false;
+      return !!(el.innerText?.trim() || el.getAttribute('aria-label') || el.title);
+    }
+    function clickControl(hit: Element): HTMLElement | undefined {
+      const native = hit.closest<HTMLElement>(controlsSelector);
+      if (native) return native;
+      for (let node: Element | null = hit; node; node = node.parentElement)
+        if (node instanceof HTMLElement && customControl(node)) return node;
+    }
     function fieldLabel(el: HTMLElement): string {
       const labels = (el as HTMLInputElement).labels;
+      const publicText = (node: Element | null) =>
+        node && !node.closest(privateSelector) && !node.querySelector(privateSelector) ? node.textContent || '' : '';
       return (
         el.getAttribute('aria-label') ||
         (el.getAttribute('aria-labelledby') || '')
           .split(/\s+/)
           .filter(Boolean)
-          .map((id) => document.getElementById(id)?.textContent || '')
+          .map((id) => publicText(document.getElementById(id))).filter(Boolean)
           .join(' ') ||
         (labels?.length
           ? Array.from(labels)
-              .map((l) => l.textContent || '')
+              .map(publicText).filter(Boolean)
               .join(' ')
           : '') ||
         el.getAttribute('placeholder') ||
         el.getAttribute('title') ||
-        (el.matches('button,a,[role="button"],[role="link"],[role="tab"]') ? el.innerText : '') ||
+        ((el.matches('button,a,summary') ||
+          (el.matches(controlsSelector) && el.matches('[role]:not([role="textbox"]):not([contenteditable])')) ||
+          customControl(el))
+          && !el.querySelector(privateSelector) ? el.innerText : '') ||
         el.getAttribute('name') ||
         el.id ||
         el.tagName.toLowerCase()
@@ -204,7 +270,7 @@ export function pageKernel(op: string, marker: string, args: Args, approved: str
         rect.height > 0 &&
         style.display !== 'none' &&
         style.visibility === 'visible' &&
-        style.opacity !== '0' &&
+        el.checkVisibility({ checkOpacity: true }) &&
         !el.closest('[hidden],[inert],[aria-hidden="true"]')
       );
     }
@@ -218,22 +284,84 @@ export function pageKernel(op: string, marker: string, args: Args, approved: str
       const y = (Math.max(r.top, 0) + Math.min(r.bottom, height)) / 2;
       return el.contains(document.elementFromPoint(x, y));
     }
+    const tableSelector = 'table,[role="grid"],[role="table"]';
+    const rowSelector = 'tr,[role="row"]';
+    const cellSelector = 'td,th,[role="cell"],[role="gridcell"],[role="rowheader"]';
+    function rowKey(row: HTMLElement) {
+      return row.getAttribute('data-row-key') ?? row.getAttribute('data-row-id') ??
+        row.getAttribute('data-key') ?? row.getAttribute('data-id') ?? row.getAttribute('aria-rowindex');
+    }
+    // Only pair a pinned column with an overlapping table inside its own layout
+    // container. A row number alone cannot identify a record after sorting.
+    function underlyingRow(row: HTMLElement) {
+      const table = row.closest<HTMLElement>(tableSelector);
+      if (!table) return;
+      let pin: HTMLElement | null = table;
+      while (pin && pin !== document.body && !['absolute','sticky'].includes(getComputedStyle(pin).position))
+        pin = pin.parentElement;
+      const group = pin?.parentElement;
+      if (!pin || pin === document.body || !group || group === document.body) return;
+      const r = row.getBoundingClientRect();
+      let match: HTMLElement | undefined;
+      for (const peer of group.querySelectorAll<HTMLElement>(tableSelector)) {
+        if (pin.contains(peer) || peer.contains(pin) || !inViewport(peer)) continue;
+        const rect = peer.getBoundingClientRect();
+        if (rect.left >= r.right || rect.right <= r.left) continue;
+        for (const candidate of peer.querySelectorAll<HTMLElement>(rowSelector)) {
+          if (candidate.closest(tableSelector) !== peer || !inViewport(candidate)) continue;
+          const b = candidate.getBoundingClientRect();
+          if (Math.abs(b.top - r.top) > 2 || Math.abs(b.bottom - r.bottom) > 2) continue;
+          if (match || rowKey(row) !== rowKey(candidate)) return;
+          match = candidate;
+        }
+      }
+      return match;
+    }
+    const rowHints = new WeakMap<HTMLElement, { hint: string; key: string | null; cells: string[] }>();
+    function rowContext(el: HTMLElement) {
+      const cell = el.closest<HTMLElement>(cellSelector);
+      const row = cell?.closest<HTMLElement>(rowSelector);
+      if (!cell || !row) return;
+      if (op === 'observe' && rowHints.has(cell)) return rowHints.get(cell);
+      const source = underlyingRow(row) ?? row;
+      const cells: string[] = [];
+      const names: string[] = [];
+      for (const field of source.querySelectorAll<HTMLElement>(cellSelector)) {
+        if (field === cell || field.closest(rowSelector) !== source || !inViewport(field) ||
+            !centerReceivesPointer(field) || isPrivate(field) ||
+            field.querySelector(privateSelector + ',input,textarea,select,[contenteditable],[aria-hidden="true"]')) continue;
+        const text = safe(field.innerText).replace(/\s+/g, ' ').trim();
+        if (!text) continue;
+        cells.push(text);
+        const entry = field.querySelector<HTMLElement>('a[href],[role="link"],[onclick],span,[tabindex]');
+        if (entry && (entry.matches('a[href],[role="link"]') || customControl(entry))) names.push(text);
+      }
+      // Keep the full row identity in the isolated world. Only a short display
+      // hint crosses the boundary, even if two records share a long prefix.
+      const parts = [...new Set([...names, ...cells])].slice(0, 2);
+      const context = { hint: parts.join(' · ').slice(0, 160), key: rowKey(source), cells };
+      rowHints.set(cell, context);
+      return context;
+    }
     function sig(el: HTMLElement) {
       const row = el.closest('tr,[role="row"],li,article,[data-id],[data-key]');
       return JSON.stringify([
         el.tagName,
+        el.matches(controlsSelector) ? role(el) : customControl(el),
         el.getAttribute('type'),
         el.id,
         el.getAttribute('name'),
         el.getAttribute('href'),
-        trim(fieldLabel(el), 250),
+        fieldLabel(el),
         row?.id,
         row?.getAttribute('data-id'),
         row?.getAttribute('data-key'),
+        rowContext(el),
         trim(row?.textContent || '', 320),
       ]);
     }
     function role(el: HTMLElement) {
+      if (!el.matches(controlsSelector) && customControl(el)) return 'clickable';
       return (
         el.getAttribute('role') ||
         { A: 'link', BUTTON: 'button', TEXTAREA: 'textbox', SELECT: 'combobox', CANVAS: 'canvas' }[
@@ -247,7 +375,7 @@ export function pageKernel(op: string, marker: string, args: Args, approved: str
       );
     }
     const disabled = (el: HTMLElement) =>
-      el.matches(':disabled,[aria-disabled="true"]') || Boolean(el.closest('[inert]'));
+      el.matches(':disabled') || Boolean(el.closest('[inert],[aria-disabled="true"]'));
     const readValue = (el: HTMLElement) => {
       if (el instanceof HTMLInputElement)
         return el.type === 'checkbox' || el.type === 'radio' ? String(el.checked) : el.value;
@@ -269,15 +397,17 @@ export function pageKernel(op: string, marker: string, args: Args, approved: str
       const item: Control = {
         ref,
         role: role(el),
-        label: safe(trim(fieldLabel(el), 160)),
+        label: trim(safe(fieldLabel(el)), 160),
         disabled: disabled(el),
       };
+      const hint = rowContext(el)?.hint;
+      if (hint) item.rowHint = hint;
       if (el.hasAttribute('aria-selected')) item.selected = el.getAttribute('aria-selected') === 'true';
       if (el.hasAttribute('aria-expanded')) item.expanded = el.getAttribute('aria-expanded') === 'true';
       if (!centerReceivesPointer(el)) item.blocked = true;
       const val = readValue(el);
       if (val !== undefined) item.value = safe(trim(val, 320));
-      if (el instanceof HTMLAnchorElement) item.href = publicUrl(el.href);
+      if (el instanceof HTMLAnchorElement && el.hasAttribute('href')) item.href = publicUrl(el.href);
       if (el instanceof HTMLSelectElement)
         item.options = Array.from(el.options)
           .slice(0, 40)
@@ -288,7 +418,16 @@ export function pageKernel(op: string, marker: string, args: Args, approved: str
       const controls: Control[] = [],
         next = new Map<string, RefEntry>();
       let truncated = false;
-      for (const el of els) {
+      // Native controls have priority. Bound the extra work on dense, virtualized pages.
+      const candidates = [...els];
+      const nodes = (document.body || root).getElementsByTagName('*');
+      for (let i = 0; i < Math.min(nodes.length, 6000); i++) {
+        const el = nodes[i];
+        if (el instanceof HTMLElement && customControl(el) && inViewport(el) && centerReceivesPointer(el))
+          candidates.push(el);
+      }
+      if (nodes.length > 6000) truncated = true;
+      for (const el of candidates) {
         if (!inViewport(el) || isPrivate(el)) continue;
         if (controls.length >= 110) {
           truncated = true;
@@ -442,35 +581,27 @@ export function pageKernel(op: string, marker: string, args: Args, approved: str
           fail('needs_observation', '控件引用已失效，请重新观察');
         crop = bounds(entry!.node);
       }
-      const controls = [...state!.refs.values()]
-        .filter(
-          (e) =>
-            e.node.matches('canvas,[role="slider"],input[type="range"]') &&
-            inViewport(e.node) &&
-            !isPrivate(e.node),
-        )
-        .map((e) => ({ ref: e.ref, label: safe(trim(fieldLabel(e.node), 160)), rect: bounds(e.node) }));
+      const visibleRefs = [...state!.refs.values()].filter(e => inViewport(e.node) && !isPrivate(e.node));
+      const controls = visibleRefs
+        .filter(e => e.node.matches('canvas,[role="slider"],input[type="range"]'))
+        .map((e) => ({ ref: e.ref, label: trim(safe(fieldLabel(e.node)), 160), rect: bounds(e.node) }));
       const viewport = window.visualViewport;
       if (viewport && (viewport.scale !== 1 || viewport.offsetLeft || viewport.offsetTop))
         fail('needs_observation', '请结束触控放大后再截图');
+      // CSS layout can change without any DOM mutation. Recheck all observed targets,
+      // including occlusion, both around capture and when validating the snapshot for input.
+      const geometry = JSON.stringify([
+        width, height, scrollX, scrollY, devicePixelRatio, viewport?.width, viewport?.height,
+        visibleRefs.map(e => [e.ref, bounds(e.node), centerReceivesPointer(e.node)]),
+      ]);
       return {
         width,
         height,
         masks,
         crop,
         controls,
-        stamp: JSON.stringify([
-          width,
-          height,
-          scrollX,
-          scrollY,
-          devicePixelRatio,
-          viewport?.width,
-          viewport?.height,
-          state!.epoch,
-          masks,
-          controls.map((c) => [c.ref, c.rect]),
-        ]),
+        geometry,
+        stamp: JSON.stringify([state!.screenEpoch, masks, geometry]),
       };
     }
     if (op === 'screen') return { ok: true, data: screen() };
@@ -507,7 +638,8 @@ export function pageKernel(op: string, marker: string, args: Args, approved: str
       const hit = document.elementFromPoint(x, y);
       if (!(hit instanceof HTMLElement) && !(hit instanceof SVGElement))
         fail('needs_observation', '坐标没有可操作目标');
-      el = (hit!.closest(controlsSelector) || hit) as HTMLElement;
+      if (hit!.closest(privateSelector)) fail('privacy', '目标属于受保护内容');
+      el = (clickControl(hit!) || hit) as HTMLElement;
       if (args.endX !== undefined) {
         const target = document.elementFromPoint(Number(args.endX), Number(args.endY)) as HTMLElement | null;
         if (!target || isPrivate(target)) fail('privacy', '拖动终点受保护');
@@ -521,7 +653,7 @@ export function pageKernel(op: string, marker: string, args: Args, approved: str
         if (!centerReceivesPointer(el)) fail('needs_observation', '控件中心被遮挡，请检查当前弹层或截图');
       }
       if (
-        el instanceof HTMLAnchorElement &&
+        el instanceof HTMLAnchorElement && el.hasAttribute('href') &&
         (el.hasAttribute('download') ||
           (el.target && el.target.toLowerCase() !== '_self' &&
             !(el.target.toLowerCase() === '_blank' && el.origin === location.origin)) ||
@@ -535,10 +667,15 @@ export function pageKernel(op: string, marker: string, args: Args, approved: str
       if (!el || !activation) return null;
       const form = (el as HTMLInputElement).form || el.closest('form');
       const nativeClick = ['pw_click', 'dom_click', 'cdp_click'].includes(name);
-      const plainLink = nativeClick && el instanceof HTMLAnchorElement && !form && !el.hasAttribute('onclick');
+      const plainLink = nativeClick && el instanceof HTMLAnchorElement && el.hasAttribute('href') && !form && !el.hasAttribute('onclick');
       const label = trim(fieldLabel(el), 160);
       const receiptLookup = plainLink && /^(?:查看|查询|打开).*(?:回执|凭证)|^(?:view|check|look up)\b.*\breceipt/i.test(label);
-      const commit = !receiptLookup &&
+      // A verb embedded in an identifier (sample_item_delete_topic) isn't an action label.
+      const identifier = customControl(el) && el.closest(cellSelector) && !form &&
+        !el.closest('dialog,[role="dialog"],[role="form"],[role="alertdialog"]') &&
+        label === el.innerText.trim() && /^[a-z0-9]+(?:_[a-z0-9]+){2,}$/i.test(label) &&
+        !/^(?:confirm|submit|register|checkout|purchase|pay|send|save|delete|remove)_|_(?:confirm|submit|register|checkout|purchase|pay|send|save|delete|remove|now)$/i.test(label);
+      const commit = !receiptLookup && !identifier &&
         /提交|报名|发送|购买|支付|确认|保存|删除|注销|submit|register|checkout|purchase|pay|send|save|delete|remove/i.test(
           label,
         );
@@ -558,7 +695,7 @@ export function pageKernel(op: string, marker: string, args: Args, approved: str
       const lookup = nativeClick && filterLabel.test(trim(fieldLabel(el), 100));
       if (lookup && !args.confirmBeforeAction) return null;
       const heading =
-        '允许在 ' + location.origin + ' 执行 ' + name + '（' + safe(trim(fieldLabel(el), 160)) + '）？';
+        '允许在 ' + location.origin + ' 执行 ' + name + '（' + trim(safe(fieldLabel(el)), 160) + '）？';
       const container = el.closest('[role="form"],[role="dialog"],dialog,fieldset');
       const nearby = form
         ? Array.from(form.elements)
@@ -587,7 +724,7 @@ export function pageKernel(op: string, marker: string, args: Args, approved: str
         submissionKeyMaterial = JSON.stringify({
           origin: location.origin,
           target: form ? publicUrl(form.action) : publicUrl(location.href),
-          label: safe(trim(fieldLabel(submitter), 160)),
+          label: trim(safe(fieldLabel(submitter)), 160),
           fields: details,
         });
       }
@@ -600,24 +737,36 @@ export function pageKernel(op: string, marker: string, args: Args, approved: str
       return result;
     }
     const confirmation = preview();
+    function describeHit(node: Element, semantic: boolean) {
+      if (!semantic || !(node instanceof HTMLElement))
+        return { label: '<' + node.tagName.toLowerCase() + '>', role: 'surface' };
+      return { label: trim(safe(fieldLabel(node)), 100), role: trim(safe(role(node)), 40) };
+    }
     if (op === 'prepare') {
       let clickTarget;
       if (el && ['dom_click', 'pw_click', 'cdp_click'].includes(name)) {
         const { ref, signature } = entryFor(el);
         // Keep strict per-node refs for dispatch. Only the repetition detector may
         // reuse an identity after replacement, and only for an unambiguous target.
+        const native = el.matches(controlsSelector);
+        const semantic = native || customControl(el);
         const identity = JSON.stringify([role(el), signature]);
         const identifiable = el.id
           ? document.querySelectorAll('#' + CSS.escape(el.id)).length === 1
-          : el.matches(controlsSelector) && fieldLabel(el) !== el.tagName.toLowerCase()
-            && !els.some(other => other !== el && role(other) === role(el) && sig(other) === signature);
+          : native ? fieldLabel(el) !== el.tagName.toLowerCase()
+            && !els.some(other => other !== el && role(other) === role(el) && sig(other) === signature)
+          : semantic && state.refs.has(ref) &&
+            ![...state.refs.values()].some(other => other.node !== el && other.signature === signature);
         const stableId = identifiable ? state.clickIdentities.get(identity) ?? ref : ref;
         if (identifiable) state.clickIdentities.set(identity, stableId);
         // A canvas or an unlabelled surface can contain multiple distinct click targets.
-        const localized = !!args.stamp && (!el.matches(controlsSelector) || el.matches('canvas'));
+        const localized = !!args.stamp && (!semantic || el.matches('canvas'));
         const rect = el.getBoundingClientRect();
+        const hint = rowContext(el)?.hint;
         clickTarget = {
           ref, stableId,
+          ...describeHit(el, semantic),
+          ...(hint && { rowHint: hint }),
           ...(el.matches('canvas,body,html,svg') && { uncertain: true }),
           ...(localized && { point: { x: Number(args.x) - rect.left, y: Number(args.y) - rect.top } }),
         };
@@ -626,6 +775,41 @@ export function pageKernel(op: string, marker: string, args: Args, approved: str
     }
     if (confirmation !== approved) fail('confirmation', '需按当前内容重新确认');
     if (op === 'check') return { ok: true, data: { confirmation } };
+    if (op === 'arm_click' && name === 'cdp_click' && el) {
+      if (args.expectedRef && args.expectedRef !== entryFor(el).ref)
+        fail('needs_observation', '坐标对应的目标已经变化，请重新观察');
+      state.clickProbe?.close();
+      const target = el;
+      const probe = {
+        receipt: { delivery: 'unverified' } as ClickReceipt,
+        close() {
+          window.removeEventListener('click', record, true);
+          if (state.clickProbe === probe) state.clickProbe = undefined;
+          clearTimeout(timer);
+        },
+      };
+      // Capture only the trusted browser click at the dispatched point. A page
+      // can navigate or stop propagation, in which case delivery stays unknown.
+      const record = (event: MouseEvent) => {
+        if (!event.isTrusted || event.button !== 0 || Math.abs(event.clientX - Number(args.x)) > 1 ||
+            Math.abs(event.clientY - Number(args.y)) > 1 || !(event.target instanceof Element)) return;
+        window.removeEventListener('click', record, true);
+        const hit = clickControl(event.target) ?? event.target;
+        if (hit === target) probe.receipt = { delivery: 'matched' };
+        else {
+          probe.receipt = { delivery: 'different' };
+          if (event.target.closest(privateSelector) || !(hit instanceof HTMLElement) || isPrivate(hit)) return;
+          const actual = state.byNode.get(hit);
+          probe.receipt.actual = actual && state.refs.has(actual.ref) && actual.signature === sig(hit)
+            ? { ref: actual.ref, ...describeHit(hit, true) }
+            : describeHit(hit, false);
+        }
+      };
+      const timer = setTimeout(probe.close, 3000);
+      state.clickProbe = probe;
+      window.addEventListener('click', record, { capture: true, passive: true });
+      return { ok: true, data: true };
+    }
     if (op === 'arm_gate' && el && name === 'pw_click') {
       state.gate?.close();
       const target = el,

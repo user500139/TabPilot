@@ -9,6 +9,9 @@ import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 import { build } from 'vite';
 import { startSite } from '../../tests/site.mjs';
+import { checkCustomControls } from '../../tests/custom-controls.mjs';
+import { checkTableActions } from '../../tests/table-actions.mjs';
+import { checkScreenshotStability } from '../../tests/screenshot-stability.mjs';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
 const dir = await mkdtemp(join(tmpdir(), 'tabpilot-chrome-check-'));
@@ -94,6 +97,8 @@ try {
                     throw Error('No bridge in this fixture');
                   },
                   args[3],
+                  undefined,
+                  args[4],
                 )
               : await api[func](...args);
           return { data };
@@ -112,6 +117,9 @@ try {
   const prepare = (name, args) => ok(invoke('prepareAction', binding, name, args));
   const execute = (name, args, approval = null) => ok(invoke('execute', binding, name, args, approval));
   const rejected = async (promise, code) => assert.equal((await promise).error, code);
+  await checkCustomControls({ p, binding, invoke, ok, rejected });
+  await checkTableActions({ p, binding, invoke, ok, rejected });
+  await checkScreenshotStability({ worker, page: p });
   const firstObservation = await obs();
   assert.deepEqual(firstObservation.rows, [{ label: '样品 Alpha', value: '￥128', url: url + 'alpha' }]);
   // Hash routes can identify different pages even though public URLs omit fragments.
@@ -190,8 +198,10 @@ try {
     const chat = await historyStore.createConversation('重复点击');
     const task = await historyStore.createTask(chat.id, binding.tabId, '查看消费组');
     let round = 0;
+    const feedback = [];
     const native = { request: async (_method, params) => {
       round++;
+      if (round % 3 === 0) feedback.push(JSON.parse(params.input.find(i => i.type === 'function_call_output').output));
       let name = 'dom_observe', args = {};
       if (round === 10) {
         name = 'dom_click';
@@ -211,11 +221,17 @@ try {
     } };
     const run = new AgentRun(task, binding, native, () => {});
     for (let i = 0; i < 10 && !run.done; i++) await run.step();
-    return { task: await historyStore.getTask(task.id), actions: await historyStore.listActions(task.id) };
+    return { task: await historyStore.getTask(task.id), actions: await historyStore.listActions(task.id), feedback };
   }, { binding, position, filter });
   assert.equal(repeated.task.status, 'paused', JSON.stringify(repeated));
   assert.equal(await p.evaluate(() => window.fixtureClicks), 3);
   assert.deepEqual(repeated.actions.filter(a => a.tool === 'cdp_click').map(a => a.result.progress.count), [1, 2, 3]);
+  for (const item of [...repeated.actions.filter(a => a.tool === 'cdp_click').map(a => a.result), ...repeated.feedback]) {
+    assert.deepEqual(item.target, { ref: filter, role: 'button', label: '筛选', delivery: 'matched' });
+    assert.match(item.summary, /命中.*筛选/);
+    assert.match(item.summary, /未达预期/);
+  }
+  assert.match(repeated.feedback[0].summary, /核对目标/);
   assert.equal(repeated.actions.find(a => a.callId === 'attempt-10').status, 'rejected');
   console.log('Repeated-click fixture passed: 3 dispatched clicks, 3 unmet expectations, fourth click blocked across executors.');
   const late = await worker.evaluate(async ({ binding, filter }) => {

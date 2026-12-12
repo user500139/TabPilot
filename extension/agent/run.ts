@@ -3,6 +3,8 @@ import { eventKey, RepetitionDetector, type Operation, type Progress } from './r
 import type { Task, TaskStatus } from '../history/types';
 import {
   type PageObservation,
+  type ClickTarget,
+  type ClickReceipt,
   bindTab,
   browserTools,
   executeAction,
@@ -29,7 +31,15 @@ import {
 } from './protocol';
 
 export type Binding = Awaited<ReturnType<typeof bindTab>>;
-type Call = { id: string; name: string; args: Record<string, unknown>; eventKey: string; operation?: Operation; output: WireItem[] };
+type Call = {
+  id: string;
+  name: string;
+  args: Record<string, unknown>;
+  eventKey: string;
+  operation?: Operation;
+  clickTarget?: ClickTarget;
+  output: WireItem[];
+};
 type Pending = { call: Call; preview: string; submissionKey?: string };
 type Note = (event: Record<string, unknown>) => void;
 const MAX_ROUNDS = 50;
@@ -48,6 +58,33 @@ function requestsSubmissionReview(goal: string) {
 function compact(value: unknown, limit = 12000) {
   const text = JSON.stringify(value) ?? '';
   return text.length > limit ? text.slice(0, limit) + ' …（已截短）' : text;
+}
+
+function pageForPrompt(observation: PageObservation, goal: string) {
+  const limit = 20000;
+  const full = JSON.stringify(observation);
+  if (full.length <= limit) return full;
+  // Custom controls follow native controls in the observation. Reserve room for
+  // the requested record before a long list of unrelated buttons fills the budget.
+  const { controls, rows, ...page } = observation;
+  const relevant = (control: PageObservation['controls'][number]) =>
+    [control.label, ...(control.rowHint?.split(' · ') ?? [])].some(s => s.length > 1 && goal.includes(s));
+  const ranked = [...controls].sort((a, b) => Number(relevant(b)) - Number(relevant(a)));
+  const preview: PageObservation = { ...page, truncated: true, controls: [], rows: [] };
+  let remaining = limit - JSON.stringify(preview).length;
+  for (const item of ranked) {
+    const size = JSON.stringify(item).length + 1;
+    if (size > remaining) continue;
+    preview.controls.push(item);
+    remaining -= size;
+  }
+  for (const row of rows ?? []) {
+    const size = JSON.stringify(row).length + 1;
+    if (size > remaining) break;
+    preview.rows!.push(row);
+    remaining -= size;
+  }
+  return compact(preview, limit);
 }
 
 // Keeps only the most recent protocol exchange in memory. The durable transcript,
@@ -80,6 +117,7 @@ export class AgentRun {
   private controller = new AbortController();
   private history = '';
   private trace: string[] = [];
+  private lastFailure?: string;
   private repetition = new RepetitionDetector();
   private matchedLines = new Set<string>();
   private pending?: Pending;
@@ -148,7 +186,7 @@ export class AgentRun {
     for (const evidence of this.repetition.observe(this.pageScope(observation), observation))
       this.trace.push('后续观察已核实先前操作的进展：' + evidence);
     this.currentObservation = observation;
-    this.page = compact(observation, 20000);
+    this.page = pageForPrompt(observation, this.task.goal);
     this.evidence = (this.evidence + '\n' + this.page).slice(-80000);
     for (const item of observation.rows || []) this.rows.set(item.url, item);
     for (const control of observation.controls || []) if (control.href) this.knownUrls.add(control.href);
@@ -174,14 +212,18 @@ export class AgentRun {
     this.trace.push('上一执行器不可用，该操作没有派发。请在可用工具中选择另一种方式完成它。');
   }
   private reportFailure(call: Call, message: string, code?: string) {
-    const ref = typeof call.args.ref === 'string' ? call.args.ref.slice(0, 100) : '';
+    const ref = call.operation?.ref ?? (typeof call.args.ref === 'string' ? call.args.ref.slice(0, 100) : '');
     const control = this.currentObservation?.controls.find((item) => item.ref === ref);
-    const target = [control?.label, ref].filter(Boolean).join(' ');
+    const target = [(call.operation?.label || control?.label)?.slice(0, 80), ref].filter(Boolean).join(' ');
     const line = [call.name, target, message.slice(0, 250)].filter(Boolean).join(' · ');
     const key = call.operation?.key ?? call.eventKey;
-    const count = this.repetition.failure(key, code, message, line);
-    this.trace.push(`第 ${this.rounds} 轮失败（累计 ${count} 次） ${line}`);
+    const page = browserToolNames.has(call.name) ? this.pageScope() : undefined;
+    const count = this.repetition.failure(key, code, message, `第 ${this.rounds} 轮 · ${line}`, page);
+    const failure = `第 ${this.rounds} 轮失败（累计 ${count} 次） ${line}`;
+    this.trace.push(failure);
     const reason = this.repetition.blocked(key);
+    // A repeated error already has its own entry among the active retry limits.
+    this.lastFailure = reason ? undefined : failure;
     if (reason) {
       this.trace.push(reason + '。请选择其他操作；没有可行路径时使用 report_partial_result 说明阻塞。');
     }
@@ -215,6 +257,9 @@ export class AgentRun {
     let summary = name;
     let attempted = false;
     let progress: Progress | undefined;
+    let receipt: ClickReceipt | undefined;
+    const click = call.clickTarget;
+    const target = () => click && ({ ref: click.ref, role: click.role, label: click.label, ...receipt });
     let opened: ReturnType<typeof watchOpenedTab> | undefined;
     try {
       this.check();
@@ -319,15 +364,16 @@ export class AgentRun {
           this.rpc,
           approval,
           this.controller.signal,
+          click?.ref,
         );
-        ({ summary, image, data } = result);
+        ({ summary, image, data, receipt } = result);
         if (submissionKey) {
           this.submissionSent = true;
           summary = '提交已派发一次。现在只核对结果；如有查询回执的链接请跟随。';
         }
         if (this.retryEffect === 'read' || (this.retryEffect === 'write' && isWriteTool(name)))
           this.retryEffect = undefined;
-        if (name === 'dom_observe') {
+        if (name === 'dom_observe' || name === 'cdp_find_clickables') {
           const observation = data as PageObservation;
           this.rememberObservation(observation);
           const { count, warning } = this.repetition.unchangedRead(this.rounds, eventKey(this.pageScope(), name, args), observation);
@@ -372,7 +418,7 @@ export class AgentRun {
           if (!submissionKey && call.operation && this.currentObservation) {
             const samePage = call.operation.page === this.pageScope(observation);
             progress = samePage
-              ? this.repetition.afterWrite(call.operation, this.currentObservation, observation, status, expected)
+              ? this.repetition.afterWrite(call.operation, this.currentObservation, observation, status, expected, this.rounds)
               : { outcome: 'navigated' };
           }
           this.rememberObservation(observation);
@@ -398,21 +444,30 @@ export class AgentRun {
           if (followed) summary = '已切换到此操作打开的同源新标签页。' + summary;
         }
       }
+      if (click) {
+        const label = '「' + (click.label || click.ref) + '」';
+        const actual = receipt?.actual ? '「' + receipt.actual.label + '」' : '其他元素';
+        const hit = receipt?.delivery === 'matched' ? '点击命中' + label
+          : receipt?.delivery === 'different' ? '预检目标为' + label + '，实际命中' + actual + '，请重新观察'
+          : name === 'cdp_click' ? '预检目标为' + label + '，实际命中未确认'
+          : '已向' + label + '发出点击';
+        summary = hit + '。' + summary;
+      }
       if (progress?.outcome === 'expectation_unmet') {
         summary += `；同一操作未达预期累计 ${progress.count} 次`;
         if (progress.blocked) summary += '，已停止重试，请换用其他操作或报告进展';
-        else if (progress.warning) summary += '，请核对截图中的实际目标再继续';
+        else summary += '，请核对目标和所在行，尝试其他入口';
       } else if (progress?.evidence) {
         summary += '；' + progress.evidence;
       } else if (progress?.warning) {
         summary += '；该操作多次得到相同页面观察，请核查目标或换一种方式';
       }
       await db.markAction(this.task.id, id, 'succeeded', {
-        summary, ...(progress && { progress, targetRef: call.operation?.ref }),
+        summary, ...(click && { target: target() }), ...(progress && { progress, targetRef: call.operation?.ref }),
       });
       this.repetition.succeeded(call.eventKey);
       if (call.operation) this.repetition.succeeded(call.operation.key);
-      this.feedback(call, { summary, data, progress }, image);
+      this.feedback(call, { summary, target: click && { ...target(), rowHint: click.rowHint }, data, progress }, image);
       this.trace.push(name + '：' + summary.slice(0, 250));
     } catch (error) {
       const code = codeOf(error);
@@ -421,7 +476,9 @@ export class AgentRun {
         attempted &&
         isWriteTool(name) &&
         (code === 'unknown_result' || code === 'origin_changed' || code === 'stale_document');
-      await db.markAction(this.task.id, id, unknown ? 'unknown' : 'failed', { summary: message });
+      await db.markAction(this.task.id, id, unknown ? 'unknown' : 'failed', {
+        summary: message, ...(click && { target: target() }),
+      });
       this.reportFailure(call, message, code);
       if (!unknown) this.trackFailure(name, code);
       if (unknown) await this.finish('uncertain', '动作已发出，结果待核对。' + message);
@@ -452,16 +509,20 @@ export class AgentRun {
     if (this.rounds >= MAX_ROUNDS && !this.revoked && !this.pending)
       await this.finishWithProgress(`已达到 ${MAX_ROUNDS} 轮任务上限`);
   }
-  private async finishWithProgress(detail: string, answer?: string) {
+  private async finishWithProgress(stopReason?: string, answer?: string) {
     const actions = await db.listActions(this.task.id);
+    const blocks = this.repetition.activeBlockReasons;
+    const detail = stopReason ?? blocks.at(-1) ?? '任务已暂停';
     const report = [detail + '。'];
+    const additional = blocks.filter(reason => reason !== detail);
+    if (additional.length) report.push('另有操作达到重试上限\n' + additional.join('\n'));
     const counts = new Map<string, number>();
     const updates: string[] = [];
     for (const action of actions) {
       if (action.status !== 'succeeded') continue;
       counts.set(action.tool, (counts.get(action.tool) ?? 0) + 1);
-      const result = action.result as { summary?: string } | undefined;
-      if (isWriteTool(action.tool) && result?.summary) updates.push(result.summary);
+      const result = action.result as { summary?: string; progress?: Progress } | undefined;
+      if (isWriteTool(action.tool) && result?.summary && !result.progress?.blocked) updates.push(result.summary);
     }
     if (answer) report.push(answer);
     if (counts.size && !answer) {
@@ -478,8 +539,7 @@ export class AgentRun {
     const receipt = this.trace.findLast((line) => line.startsWith('提交结果已核对 '));
     if (receipt) report.push(receipt);
     if (updates.length && !answer) report.push('最近网页操作\n' + [...new Set(updates.slice(-3))].join('\n'));
-    const failure = this.trace.findLast((line) => /^第 \d+ 轮失败/.test(line));
-    if (failure) report.push('最近一次失败\n' + failure);
+    if (this.lastFailure) report.push('最近一次失败\n' + this.lastFailure);
     report.push(this.submissionSent ? '提交已发出，回执仍待核实。' : '任务仍待完成，可以在本对话继续。');
     await this.finish(this.submissionSent ? 'uncertain' : 'paused', detail, report.join('\n\n'));
   }
@@ -516,6 +576,7 @@ export class AgentRun {
     const bridgeReady = this.binding && !this.offline.has('pw') && await playwrightReady(this.binding, this.rpc);
     this.check();
     const available = browserTools.filter((tool) =>
+      !(bridgeReady && tool.name === 'cdp_find_clickables') &&
       !this.offline.has(tool.name.split('_')[0]!) && (bridgeReady || !tool.name.startsWith('pw_')),
     );
     const confirming = this.proposeConfirmation;
@@ -672,13 +733,14 @@ export class AgentRun {
     };
     const blocked = this.repetition.blocked(call.eventKey);
     if (!valid || (!blocked && !tools.some((tool) => tool.name === call.name))) {
-      this.trace.push(`第 ${this.rounds} 轮失败：${call.name} · 未知工具或参数无效`);
+      this.lastFailure = `第 ${this.rounds} 轮失败：${call.name} · 未知工具或参数无效`;
+      this.trace.push(this.lastFailure);
       this.feedback(call, { error: '未知工具或参数无效' });
       return;
     }
     if (call.name === partialResultTool.name) {
       const answer = call.args.answer;
-      const detail = this.rounds === MAX_ROUNDS ? `已达到 ${MAX_ROUNDS} 轮任务上限` : '操作已达到重试上限，任务暂停';
+      const detail = this.rounds === MAX_ROUNDS ? `已达到 ${MAX_ROUNDS} 轮任务上限` : undefined;
       await this.finishWithProgress(detail, typeof answer === 'string' ? answer.trim() : undefined);
       return;
     }
@@ -701,6 +763,7 @@ export class AgentRun {
       let preparation;
       try {
         preparation = await prepareAction(this.binding, call.name, call.args);
+        call.clickTarget = preparation.clickTarget;
       } catch (error) {
         await db.markAction(this.task.id, call.id, 'failed', { summary: errorText(error) });
         this.reportFailure(call, errorText(error), codeOf(error));

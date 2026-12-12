@@ -106,6 +106,46 @@ function productPage(variant) {
   );
 }
 
+const customTopics = ['demo_archive_delete_v1_topic', 'demo_archive_delete_v2_topic'];
+
+function customTopicList() {
+  const actions = '<span>详情</span> <button type="button">更多</button>';
+  const rows = (fixed) => customTopics.map((name, i) =>
+    `<tr data-row-key="${i + 1}">${fixed
+      ? `<td>${actions}</td>`
+      : `<td><span>${name}</span></td><td style="visibility:hidden">${actions}</td>`}</tr>`,
+  ).join('');
+  return page(
+    '主题列表',
+    `<style>
+       section{position:relative;max-width:650px} table{border-collapse:collapse;width:100%}
+       tr{height:56px} td:last-child{width:126px} span{color:#1466bc;cursor:pointer}
+       button{display:inline-block;margin:0} aside{position:absolute;right:0;top:0;background:white}
+     </style>
+     <section>
+       <div style="overflow:auto"><table>${rows(false)}</table></div>
+       <aside><table>${rows(true)}</table></aside>
+     </section>`,
+    `window.topicClicks = [];
+     document.querySelector('section').addEventListener('click', event => {
+       const row = event.target.closest('tr');
+       if (!row) return;
+       const key = row.dataset.rowKey;
+       window.topicClicks.push({ key, label: event.target.textContent });
+       if (event.target.matches('span')) window.open('/topic-custom/' + key, '_blank');
+     });`,
+  );
+}
+
+function customTopicDetail(key) {
+  // Only the new document knows these group names.
+  const groups = key === '2'
+    ? ['east', 'west'].map(region => 'group-' + region + '-' + randomUUID().slice(0, 8))
+    : ['group-decoy'];
+  return page('主题详情', `<h2>${customTopics[Number(key) - 1]}</h2><h3>消费者组</h3>
+    <ul>${groups.map(group => `<li>${group}</li>`).join('')}</ul>`);
+}
+
 function formPage() {
   return page(
     '活动报名',
@@ -164,6 +204,9 @@ export async function startSite({ afterReceiptRecorded } = {}) {
       res.end(payload);
     };
     try {
+      if (pathname === '/topic-custom') return send(200, 'text/html', customTopicList());
+      if (pathname === '/topic-custom/1' || pathname === '/topic-custom/2')
+        return send(200, 'text/html', customTopicDetail(pathname.at(-1)));
       if (pathname === '/topics') {
         return send(200, 'text/html', page('Topic 查询',
           '<form><label>Topic 名称<input name="topic"></label><button>查询</button></form><output></output>',

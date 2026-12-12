@@ -34,10 +34,32 @@ describe('same operation and observable progress', () => {
       expect(detector.observe('detail', after)).toEqual([]);
     }
     expect(detector.progressBlock(op.key)).toBeTruthy();
+    expect(detector.activeBlockReasons).toEqual([expect.stringMatching(/dom_click.*消费者组.*3 次/)]);
     expect(detector.expectations(op, [])).toEqual(['消费者组']);
     expect(detector.observe('detail', page('消费者组\n消费者组列表'))).toEqual(['消费者组']);
     expect(detector.progressBlock(op.key)).toBeUndefined();
+    expect(detector.activeBlockReasons).toEqual([]);
     expect(detector.pending(op.key)).toBe(false);
+  });
+
+  it('only reports unresolved limits from the current page and independent tools', () => {
+    const detector = new RepetitionDetector();
+    const before = page('详情');
+    const op = detector.operation('detail', 'dom_click', { ref: 'tab' }, before);
+    for (let n = 1; n <= 3; n++) {
+      detector.afterWrite(op, before, before, 'timed_out', ['结果'], n);
+      detector.failure('screen', 'stale', '变化', '截图时页面变化', 'detail');
+      detector.failure('history', 'missing', '未找到', '未找到历史消息');
+    }
+    expect(detector.activeBlockReasons).toHaveLength(3);
+    detector.observe('detail', page('结果'));
+    expect(detector.activeBlockReasons).toEqual([
+      expect.stringContaining('截图时页面变化'), expect.stringContaining('未找到历史消息'),
+    ]);
+    detector.observe('other', page('新页面'));
+    expect(detector.activeBlockReasons).toEqual([expect.stringContaining('未找到历史消息')]);
+    detector.succeeded('history');
+    expect(detector.hasBlock).toBe(false);
   });
 
   it('recognizes a tab selection and keeps background changes out of the target check', () => {

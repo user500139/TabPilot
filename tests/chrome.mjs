@@ -179,9 +179,11 @@ const cases =
       ? [{ seed: 1, variant: 'canvas' }]
       : suite === 'topic'
         ? [{ topic: 'sample_delivery_topic' }]
-        : suite === 'forms'
-          ? ['auto', 'reject', 'approve', 'loss'].map((form) => ({ form }))
-          : [{ seed: 1, variant: 'plain' }];
+        : suite === 'topic-custom'
+          ? [{ customTopic: 'demo_archive_delete_v2_topic' }]
+          : suite === 'forms'
+            ? ['auto', 'reject', 'approve', 'loss'].map((form) => ({ form }))
+            : [{ seed: 1, variant: 'plain' }];
 const started = new Date().toISOString();
 let cursor = 0;
 async function work(index) {
@@ -202,6 +204,25 @@ async function work(index) {
             && ['fixture-east', 'fixture-west'].every((name) => actual.answer.includes(name))
             && !actual.actions.some(([name]) => name.startsWith('pw_'));
           row = { ...test, ...actual, pass };
+        } else if (test.customTopic) {
+          await s.open(fixture.url + '/topic-custom');
+          const actual = await s.ask('帮我看看 ' + test.customTopic + ' 有哪些消费者组。');
+          const clicks = await s.target.evaluate(() => window.topicClicks);
+          const details = s.ctx.pages().filter(p => p.url().startsWith(fixture.url + '/topic-custom/'));
+          const detail = details[0];
+          const groups = detail ? await detail.locator('li').allTextContents() : [];
+          const followed = details.length === 1 && detail.url() === fixture.url + '/topic-custom/2'
+            && (await detail.opener()) === s.target
+            && (await detail.locator('h2').textContent()) === test.customTopic
+            && !!(await detail.locator('html').getAttribute('data-tabpilot-document'));
+          const domClicks = actual.actions.filter(([tool]) => tool === 'dom_click');
+          const pass = actual.status === 'completed' && actual.previews.length === 0
+            && clicks.length === 1 && clicks[0].key === '2' && ['详情', test.customTopic].includes(clicks[0].label)
+            && domClicks.length === 1 && domClicks[0][1] === 'succeeded'
+            && !actual.actions.some(([tool]) => /^(cdp|pw)_/.test(tool))
+            && followed && groups.length === 2 && groups.every(name => actual.answer.includes(name))
+            && !actual.answer.includes('group-decoy');
+          row = { ...test, ...actual, clicks, followed, groups, pass };
         } else if (test.form) {
           await s.open(fixture.url + '/form?run=' + run + (test.form === 'loss' ? '&loss=1' : ''));
           const actual = await s.ask(

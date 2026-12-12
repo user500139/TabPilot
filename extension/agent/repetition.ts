@@ -5,7 +5,7 @@ import { canonicalJson } from '../history/storage';
 const LIMIT = 3;
 type Args = Record<string, unknown>;
 type Point = { x: number; y: number };
-export type Operation = { key: string; page: string; ref?: string; name: string; uncertain?: boolean };
+export type Operation = { key: string; page: string; ref?: string; name: string; label?: string; uncertain?: boolean };
 type Wait = { baseline: number; text: string };
 export type Progress = {
   outcome: 'progress' | 'navigated' | 'expectation_unmet' | 'unchanged' | 'changed';
@@ -40,7 +40,7 @@ function observedProgress(op: Operation, before: PageObservation, after: PageObs
 // One detector per task. Intervening tools never erase another operation's evidence.
 export class RepetitionDetector {
   private failures = new Map<string, Map<string, number>>();
-  private blocks = new Map<string, string>();
+  private blocks = new Map<string, { reason: string; page?: string }>();
   private attempts = new Map<string, Attempt>();
   private points = new Map<string, Point[]>();
   private recentReads: { round: number; key: string; result: string }[] = [];
@@ -56,20 +56,27 @@ export class RepetitionDetector {
   }
 
   get hasBlock() { return this.blocks.size > 0; }
-  blocked(key: string) { return this.blocks.get(key); }
+  // Keys contain form values and other arguments. Only expose the display text.
+  get activeBlockReasons() { return [...this.blocks.values()].map(block => block.reason); }
+  blocked(key: string) { return this.blocks.get(key)?.reason; }
   pending(key: string) { return this.attempts.has(key); }
 
-  failure(key: string, code: string | undefined, message: string, description: string) {
+  failure(key: string, code: string | undefined, message: string, description: string, page?: string) {
     const reasons = this.failures.get(key) ?? new Map<string, number>();
     const error = canonicalJson([code, message]);
     const count = (reasons.get(error) ?? 0) + 1;
     reasons.set(error, count);
     this.failures.set(key, reasons);
-    if (count >= LIMIT) this.blocks.set(key, `相同操作已因同一错误失败 ${count} 次，已停止重试：${description}`);
+    if (count >= LIMIT) this.blocks.set(key, {
+      page, reason: `${description}，同一操作因相同错误累计失败 ${count} 次，已停止重试`,
+    });
     return count;
   }
 
-  succeeded(key: string) { this.failures.delete(key); }
+  succeeded(key: string) {
+    this.failures.delete(key);
+    this.blocks.delete(key);
+  }
 
   operation(page: string, name: string, args: Args, before?: PageObservation, target?: ClickTarget): Operation {
     const ref = target?.ref ?? (typeof args.ref === 'string' ? args.ref : undefined);
@@ -87,7 +94,7 @@ export class RepetitionDetector {
       if (region < 0) region = anchors.push(point) - 1;
       this.points.set(object, anchors);
     }
-    return { page, name: 'click', ref, uncertain: target?.uncertain, key: canonicalJson(['click', object, region]) };
+    return { page, name, ref, label: target?.label, uncertain: target?.uncertain, key: canonicalJson(['click', object, region]) };
   }
 
   expectations(operation: Operation | undefined, requested: string[]) {
@@ -99,11 +106,14 @@ export class RepetitionDetector {
     this.attempts.delete(key);
     this.blocks.delete('progress:' + key);
   }
-  progressBlock(key: string) { return this.blocks.get('progress:' + key); }
+  progressBlock(key: string) { return this.blocked('progress:' + key); }
 
   // A later observation can supply the evidence missing at the end of the original wait.
   observe(page: string, after: PageObservation) {
     const resolved: string[] = [];
+    for (const [key, block] of this.blocks) {
+      if (block.page && block.page !== page) this.blocks.delete(key);
+    }
     for (const [key, attempt] of this.attempts) {
       if (attempt.operation.page !== page) {
         this.clearAttempt(key);
@@ -125,6 +135,7 @@ export class RepetitionDetector {
     after: PageObservation,
     status: WriteObservationStatus,
     expected: string[],
+    round?: number,
   ): Progress {
     const change = observedProgress(op, before, after);
     if (status === 'matched' || change) {
@@ -144,8 +155,13 @@ export class RepetitionDetector {
     if (status === 'timed_out' || attempt.waits.length) {
       attempt.misses++;
       this.attempts.set(op.key, attempt);
-      if (attempt.misses >= LIMIT && !op.uncertain)
-        this.blocks.set('progress:' + op.key, `同一操作已执行 ${attempt.misses} 次，仍未观察到预期结果，已停止重试`);
+      if (attempt.misses >= LIMIT && !op.uncertain) {
+        const label = op.label || before.controls.find(c => c.ref === op.ref)?.label || op.ref;
+        const action = [round && `第 ${round} 轮`, op.name, label?.slice(0, 80)].filter(Boolean).join(' · ');
+        this.blocks.set('progress:' + op.key, {
+          page: op.page, reason: `${action}，同一操作累计 ${attempt.misses} 次未观察到预期结果，已停止重试`,
+        });
+      }
       return {
         outcome: 'expectation_unmet',
         count: attempt.misses,

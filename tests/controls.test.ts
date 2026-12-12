@@ -4,6 +4,7 @@ import { AgentRun } from '../extension/agent/run';
 import { HistoryStore, historyStore as db } from '../extension/history';
 import type { NativeClient } from '../extension/native';
 import type { Binding } from '../extension/browser';
+import * as writes from '../extension/browser/write-observation';
 
 const transport = vi.hoisted(() => ({
   execute: vi.fn(),
@@ -113,6 +114,26 @@ describe('agent stop, interruption and submission delivery', () => {
     expect(transport.execute).toHaveBeenCalledTimes(1);
   });
 
+  it('keeps the named entry and its row action in a large page observation', async () => {
+    const name = 'demo_archive_delete_v2_topic';
+    const controls = [
+      ...Array.from({ length: 95 }, (_, i) => ({
+        label: '更多', role: 'button', disabled: false, ref: 'other-' + i, rowHint: 'x'.repeat(160),
+      })),
+      { label: name, role: 'clickable', disabled: false, ref: 'topic-name' },
+      { label: '详情', role: 'clickable', disabled: false, ref: 'topic-detail', rowHint: name + ' · 已启用' },
+    ];
+    transport.observe.mockResolvedValue({ text: name, controls });
+    let prompt = '';
+    const { run } = await start(async ({ input }) => {
+      prompt = input[0]?.content ?? '';
+      return answer('已找到主题');
+    }, '查看 ' + name + ' 的消费组');
+    await run.step();
+    expect(prompt).toContain('topic-name');
+    expect(prompt).toContain('topic-detail');
+  });
+
   it('blocks a fourth screenshot before preparation even with successful observations between failures', async () => {
     const page = { controls: [], text: '详情', pageVisit: 0 };
     transport.observe.mockResolvedValue(page);
@@ -174,8 +195,80 @@ describe('agent stop, interruption and submission delivery', () => {
     const { run, task } = await start(async () => calls.shift());
     for (let i = 0; i < 5; i++) await run.step();
     expect(transport.execute).toHaveBeenCalledTimes(1);
-    expect(await db.getTask(task.id)).toMatchObject({ status: 'paused' });
-    expect((await db.listMessages(task.conversationId)).at(-1)?.text).toContain('列表仍被遮挡');
+    expect(await db.getTask(task.id)).toMatchObject({
+      status: 'paused', detail: expect.stringMatching(/第 3 轮.*dom_click.*covered.*被遮挡.*失败 3 次/),
+    });
+    const reply = (await db.listMessages(task.conversationId)).at(-1)?.text;
+    expect(reply).toContain('列表仍被遮挡');
+    expect(reply).toContain('失败 3 次');
+    expect(reply).not.toContain('最近一次失败');
+  });
+
+  it('reports the blocked click separately from a later screenshot failure', async ({ onTestFinished }) => {
+    const page = {
+      pageVisit: 0, url: 'http://localhost/', origin: 'http://localhost', title: '列表',
+      text: '列表', viewport: { width: 800, height: 600 }, truncated: false,
+      controls: [{ ref: 'q', role: 'textbox', label: '筛选', value: 'private-form-value', disabled: false }],
+    };
+    const wait = vi.spyOn(writes, 'observeAfterWrite').mockResolvedValue({
+      observation: page, status: 'timed_out', evidence: [],
+    });
+    onTestFinished(() => wait.mockRestore());
+    transport.observe.mockResolvedValue(page);
+    transport.prepare.mockImplementation(async (_binding, name) => ({
+      confirmation: null, clickTarget: name === 'cdp_click' ? { ref: 'target', label: '详情' } : undefined,
+    }));
+    transport.execute.mockImplementation(async (_binding, name) => {
+      if (name === 'cdp_screenshot') throw new Error('截图时页面变化');
+      return { summary: '已执行', data: page };
+    });
+    let round = 0;
+    const { run, task } = await start(async () => {
+      const id = String(++round);
+      if ([5, 10, 15].includes(round)) return toolCall(id, 'cdp_click', {
+        snapshot: 'private-snapshot-' + id, x: 100, y: 120, waitForText: ['private-expected-text'],
+      });
+      if (round === 21) return toolCall(id, 'cdp_screenshot');
+      if (round === 22) return toolCall(id, 'report_partial_result', { answer: '已打开列表，未能进入详情。' });
+      return toolCall(id, 'dom_observe');
+    }, '检查详情');
+    for (let i = 0; i < 22; i++) await run.step();
+    expect(wait).toHaveBeenCalledTimes(3);
+    const detail = (await db.getTask(task.id))?.detail;
+    expect(detail).toMatch(/第 15 轮.*cdp_click.*详情.*3 次.*未观察到预期结果/);
+    expect(detail).not.toContain('截图');
+    const reply = (await db.listMessages(task.conversationId)).at(-1)?.text;
+    expect(reply).toContain(detail);
+    expect(reply).toContain('已打开列表，未能进入详情。');
+    expect(reply).toMatch(/最近一次失败\n第 21 轮失败（累计 1 次）.*cdp_screenshot.*截图时页面变化/);
+    expect(reply).not.toContain('private-');
+  });
+
+  it('omits an earlier click limit once a delayed result resolves it', async ({ onTestFinished }) => {
+    const page = {
+      url: 'http://localhost/', origin: 'http://localhost', title: '列表', text: '列表',
+      viewport: { width: 800, height: 600 }, truncated: false, controls: [],
+    };
+    const wait = vi.spyOn(writes, 'observeAfterWrite').mockResolvedValue({
+      observation: page, status: 'timed_out', evidence: [],
+    });
+    onTestFinished(() => wait.mockRestore());
+    transport.observe.mockResolvedValue(page);
+    transport.prepare.mockResolvedValue({ confirmation: null });
+    transport.execute.mockImplementation(async (_binding, name) => {
+      if (name === 'cdp_screenshot') throw new Error('截图时页面变化');
+      return { summary: '已执行', data: { ...page, text: '列表\n详情已加载' } };
+    });
+    const calls = [
+      ...[1, 2, 3].map(n => toolCall(String(n), 'dom_click', { ref: 'details', waitForText: ['详情已加载'] })),
+      toolCall('4', 'dom_observe'),
+      ...[5, 6, 7, 8].map(n => toolCall(String(n), 'cdp_screenshot')),
+    ];
+    const { run, task } = await start(async () => calls.shift(), '检查详情');
+    for (let i = 0; i < 8; i++) await run.step();
+    const reply = (await db.listMessages(task.conversationId)).at(-1)?.text;
+    expect(reply).toMatch(/第 7 轮.*cdp_screenshot.*失败 3 次/);
+    expect(reply).not.toMatch(/第 3 轮|未达预期累计 3 次|3 次未观察到预期结果/);
   });
 
   it('rejects the same parameterized target even if the observation options change', async () => {

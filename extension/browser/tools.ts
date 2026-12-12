@@ -59,6 +59,10 @@ export const browserTools = [
     'dom_observe',
     'Read visible page text, interactive control refs, values and links from the authorized document.',
   ),
+  tool(
+    'cdp_find_clickables',
+    'When visible text has no matching control ref, check for JavaScript click listeners and return a fresh observation. Use only if ordinary observation missed the target.',
+  ),
   tool('dom_click', 'Activate a visible control or follow a link using its observed ref.', { ref }),
   tool('dom_fill', 'Replace the value of a visible text field with plain text.', {
     ref,

@@ -1,9 +1,9 @@
-import { pageKernel, type KernelReply, type ClickTarget, type PageObservation, type Screen } from './page';
+import { pageKernel, type KernelReply, type ClickTarget, type ClickReceipt, type PageObservation, type Screen } from './page';
 import { detectSlider, type Slider } from './slider';
 import { checkArgs, type Args } from './tools';
 
 export { browserTools, isWriteTool } from './tools';
-export type { PageObservation, Control } from './page';
+export type { PageObservation, Control, ClickTarget, ClickReceipt } from './page';
 
 export interface Binding {
   tabId: number;
@@ -14,6 +14,7 @@ export interface Binding {
 export type HostRpc = (method: string, args: Record<string, unknown>) => Promise<unknown>;
 export interface BrowserResult {
   summary: string;
+  receipt?: ClickReceipt;
   data?: unknown;
   image?: string;
 }
@@ -251,9 +252,7 @@ async function withDebugger<T>(
   }
 }
 
-async function makeScreenshot(binding: Binding, cropRef?: string, retry = true): Promise<BrowserResult> {
-  const target = cropRef ? { cropRef } : {};
-  const before = await page<Screen>(binding, 'screen', target);
+async function captureFrame(binding: Binding, before: Screen) {
   type View = {
     pageX: number;
     pageY: number;
@@ -267,7 +266,7 @@ async function makeScreenshot(binding: Binding, cropRef?: string, retry = true):
     cssVisualViewport: View;
   }>(binding.tabId, 'Page.getLayoutMetrics');
   const zoom = css.zoom || dip.clientWidth / css.clientWidth || 1;
-  const raw = await command<{ data: string }>(binding.tabId, 'Page.captureScreenshot', {
+  return command<{ data: string }>(binding.tabId, 'Page.captureScreenshot', {
     format: 'jpeg',
     quality: 82,
     captureBeyondViewport: true,
@@ -279,13 +278,82 @@ async function makeScreenshot(binding: Binding, cropRef?: string, retry = true):
       scale: 1,
     },
   });
-  const after = await page<Screen>(binding, 'screen', target);
-  if (before.stamp !== after.stamp || JSON.stringify(before.crop) !== JSON.stringify(after.crop)) {
-    // The first capture on a debugger attachment can settle the viewport to the real Chrome window.
-    // Discard the old image and repeat the privacy/layout checks against the new viewport.
-    if (retry) return makeScreenshot(binding, cropRef, false);
-    throw new BrowserActionError('needs_observation', '截图时页面变化，请重新观察');
+}
+
+function screenChange(a: Screen, b: Screen) {
+  if (a.width !== b.width || a.height !== b.height) return '浏览器视口尺寸变化';
+  if (JSON.stringify(a.masks) !== JSON.stringify(b.masks)) return '敏感内容遮罩变化';
+  if (a.geometry !== b.geometry || JSON.stringify(a.crop) !== JSON.stringify(b.crop))
+    return '滚动位置、缩放或控件布局变化';
+  if (a.stamp !== b.stamp) return '页面内容或属性变化';
+}
+
+async function captureStableFrame(binding: Binding, cropRef: string | undefined, active: () => void) {
+  const target = cropRef ? { cropRef } : {};
+  const deadline = performance.now() + 1200;
+  let previous = await page<Screen>(binding, 'screen', target);
+  let reason;
+  // Attaching the debugger can resize a headed window over several frames. Wait for
+  // consistent samples and always discard an image if the post-capture check fails.
+  for (let checks = 0, captures = 0; checks < 8 && captures < 4; checks++) {
+    if (checks && performance.now() + 50 > deadline) break;
+    await new Promise(resolve => setTimeout(resolve, 50));
+    active();
+    const before = await page<Screen>(binding, 'screen', target);
+    reason = screenChange(previous, before);
+    if (reason) {
+      previous = before;
+      continue;
+    }
+    active();
+    captures++;
+    const raw = await captureFrame(binding, before);
+    active();
+    const after = await page<Screen>(binding, 'screen', target);
+    reason = screenChange(before, after);
+    if (!reason) return { before, raw };
+    previous = after;
   }
+  throw new BrowserActionError('needs_observation', '截图时' + reason + '，请重新观察或使用 DOM 控件');
+}
+
+// Resolve listener nodes in the top document without evaluating page scripts.
+// Only indices cross into the isolated kernel, which checks the revision before
+// applying the same visibility, identity and privacy rules as a normal observation.
+async function findClickables(binding: Binding, active: () => void): Promise<BrowserResult> {
+  const send = <T>(method: string, params: object) => {
+    active();
+    return command<T>(binding.tabId, method, params);
+  };
+  const revision = await page<string>(binding, 'probe_revision');
+  const { root } = await send<{ root: { nodeId: number } }>('DOM.getDocument', { depth: 0 });
+  const { object } = await send<{ object: { objectId: string } }>('DOM.resolveNode', { nodeId: root.nodeId });
+  const { listeners } = await send<{ listeners: { type: string; backendNodeId?: number }[] }>(
+    'DOMDebugger.getEventListeners', { objectId: object.objectId, depth: -1, pierce: false },
+  );
+  const ids = new Set<number>();
+  for (const event of listeners)
+    if (event.type === 'click' && event.backendNodeId) ids.add(event.backendNodeId);
+  const listenerIndices: number[] = [];
+  if (ids.size) {
+    const { nodeIds } = await send<{ nodeIds: number[] }>('DOM.querySelectorAll', {
+      nodeId: root.nodeId, selector: 'body *',
+    });
+    const mapped = await send<{ nodeIds: number[] }>('DOM.pushNodesByBackendIdsToFrontend', {
+      backendNodeIds: [...ids].slice(0, 300),
+    });
+    const clickable = new Set(mapped.nodeIds.filter(Boolean));
+    nodeIds.slice(0, 6000).forEach((id, i) => { if (clickable.has(id)) listenerIndices.push(i); });
+  }
+  active();
+  return {
+    summary: '已检查点击事件并重新观察页面',
+    data: await page<PageObservation>(binding, 'observe', { listenerIndices, revision }),
+  };
+}
+
+async function makeScreenshot(binding: Binding, cropRef: string | undefined, active: () => void): Promise<BrowserResult> {
+  const { before, raw } = await captureStableFrame(binding, cropRef, active);
   const bytes = Uint8Array.from(atob(raw.data), (c) => c.charCodeAt(0));
   const bitmap = await createImageBitmap(new Blob([bytes], { type: 'image/jpeg' }));
   const crop = before.crop,
@@ -338,6 +406,7 @@ async function makeScreenshot(binding: Binding, cropRef?: string, retry = true):
   for (let i = 0; i < data.length; i += 16384)
     parts.push(String.fromCharCode(...data.subarray(i, i + 16384)));
   const id = crypto.randomUUID();
+  active();
   snapshots.set(binding.marker, {
     ...before,
     id,
@@ -444,6 +513,7 @@ export async function executeAction(
   hostRpc: HostRpc,
   approval?: string | null,
   signal?: AbortSignal,
+  expectedRef?: string,
 ): Promise<BrowserResult> {
   const active = () => {
     if (signal?.aborted) throw new BrowserActionError('cancelled', '任务已停止');
@@ -509,22 +579,26 @@ export async function executeAction(
     }
   }
   const takingScreenshot = name === 'cdp_screenshot' || name === 'cdp_inspect_control';
+  if (name === 'cdp_find_clickables' && playwrightBindings.has(binding.marker))
+    throw new BrowserActionError('needs_observation', '当前已连接 Playwright，请使用已有控件');
   return withDebugger(binding, hostRpc, takingScreenshot, async () => {
     active();
+    if (name === 'cdp_find_clickables') return findClickables(binding, active);
     if (takingScreenshot)
-      return makeScreenshot(binding, name === 'cdp_inspect_control' ? String(a.ref) : undefined);
+      return makeScreenshot(binding, name === 'cdp_inspect_control' ? String(a.ref) : undefined, active);
     if (name === 'cdp_move_slider') {
       // Canvas pixels can change without a DOM mutation; derive the actual starting point again before dispatch.
       const previous = snapshots.get(binding.marker)!;
       await page(binding, 'check', a, confirmed);
-      await makeScreenshot(binding, previous.cropRef);
+      await makeScreenshot(binding, previous.cropRef, active);
       const latest = snapshots.get(binding.marker)!;
       if (latest.stamp !== previous.stamp || latest.slider?.axis !== previous.slider?.axis)
         throw new BrowserActionError('needs_observation', '控件位置或轨道已变化，请重新观察');
       a = normalized(binding, name, { ...args, snapshot: latest.id });
     }
     // Revalidate after attaching; attachment can change the viewport or current document.
-    await page(binding, 'check', a, confirmed);
+    if (name === 'cdp_click') await page(binding, 'arm_click', { ...a, expectedRef }, confirmed);
+    else await page(binding, 'check', a, confirmed);
     active();
     let dispatched = false;
     try {
@@ -559,7 +633,10 @@ export async function executeAction(
         await mouse('mouseReleased', endX, endY, false);
       }
       snapshots.delete(binding.marker);
-      return { summary: '已发送浏览器输入事件，请观察实际结果', data: { dispatched: true } };
+      const receipt = name === 'cdp_click'
+        ? await page<ClickReceipt>(binding, 'read_click').catch(() => ({ delivery: 'unverified' } as const))
+        : undefined;
+      return { summary: '已发送浏览器输入事件，请观察实际结果', data: { dispatched: true }, receipt };
     } catch (e) {
       if (dispatched) throw unknownResult();
       throw e;
