@@ -43,17 +43,21 @@ export function durableData(value: unknown): unknown {
   return clean;
 }
 
+export function canonicalJson(input: unknown) {
+  return JSON.stringify(input, (_key, value) =>
+    value && typeof value === 'object' && !Array.isArray(value)
+      ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
+      : value,
+  );
+}
+
 const sha256 = /^[a-f0-9]{64}$/;
 
 async function actionDescriptor(args: unknown): Promise<Record<string, string | number>> {
   const source = args && typeof args === 'object' ? (args as Record<string, unknown>) : {};
   let fingerprint = source.fingerprint;
   if (typeof fingerprint !== 'string' || !sha256.test(fingerprint)) {
-    const canonical = JSON.stringify(args, (_key, value) =>
-      value && typeof value === 'object' && !Array.isArray(value)
-        ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
-        : value,
-    );
+    const canonical = canonicalJson(args);
     const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(canonical ?? 'null'));
     fingerprint = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
   }

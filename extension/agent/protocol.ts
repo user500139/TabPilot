@@ -26,7 +26,7 @@ export const historyTools = [
 
 export const partialResultTool = tool(
   'report_partial_result',
-  '轮数用尽时结束任务。按用户的问题分别写出已核实的结果、卡在哪里，以及仍需核实的部分。',
+  '达到重复失败或轮数上限、无法继续时结束任务。按用户的问题分别写出已核实的结果、卡在哪里，以及仍需核实的部分。',
   { answer: { type: 'string' } },
 );
 

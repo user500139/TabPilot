@@ -13,13 +13,15 @@ function addedLines(before: PageObservation | undefined, after: PageObservation)
   });
 }
 
+export type WriteObservationStatus = 'matched' | 'observed' | 'timed_out';
+
 export async function observeAfterWrite(
   before: PageObservation | undefined,
   targets: string[],
   read: () => Promise<PageObservation>,
   revision: () => Promise<string | undefined>,
   signal: AbortSignal,
-) {
+): Promise<{ observation: PageObservation; status: WriteObservationStatus; evidence: string[] }> {
   const deadline = Date.now() + 4000;
   let previous = before;
   let lastRevision: string | undefined;

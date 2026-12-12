@@ -114,6 +114,14 @@ try {
   const rejected = async (promise, code) => assert.equal((await promise).error, code);
   const firstObservation = await obs();
   assert.deepEqual(firstObservation.rows, [{ label: '样品 Alpha', value: '￥128', url: url + 'alpha' }]);
+  // Hash routes can identify different pages even though public URLs omit fragments.
+  await p.evaluate(() => history.replaceState(null, '', '#detail'));
+  const detailObservation = await obs();
+  assert.equal(detailObservation.url, firstObservation.url);
+  assert.equal(detailObservation.pageVisit, firstObservation.pageVisit + 1);
+  await p.evaluate(() => document.body.dataset.observed = 'true');
+  assert.equal((await obs()).pageVisit, detailObservation.pageVisit);
+  await p.evaluate(() => history.replaceState(null, '', location.pathname));
   const controls = firstObservation.controls;
   const draft = controls.find((e) => e.label === '草稿').ref,
     submit = controls.find((e) => e.label === '报名').ref;
@@ -171,6 +179,76 @@ try {
   assert.deepEqual(asyncQuery.feedback[0].data.observation, {
     status: 'matched', evidence: ['测试 Topic：consumer-a'],
   });
+  // Replay the interleaved screenshot/read/click pattern against a real button.
+  const position = await p.locator('#filter').evaluate(el => {
+    window.fixtureClicks = 0;
+    el.addEventListener('click', () => window.fixtureClicks++);
+    const r = el.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  });
+  const repeated = await worker.evaluate(async ({ binding, position, filter }) => {
+    const chat = await historyStore.createConversation('重复点击');
+    const task = await historyStore.createTask(chat.id, binding.tabId, '查看消费组');
+    let round = 0;
+    const native = { request: async (_method, params) => {
+      round++;
+      let name = 'dom_observe', args = {};
+      if (round === 10) {
+        name = 'dom_click';
+        args = { ref: filter };
+      } else if (round % 3 === 1) {
+        name = 'cdp_screenshot';
+      } else if (round % 3 === 2) {
+        const output = params.input.find(item => item.type === 'function_call_output');
+        const shot = JSON.parse(output.output).data;
+        name = 'cdp_click';
+        args = { snapshot: shot.snapshot,
+          x: Math.round(position.x * shot.imageWidth / shot.viewport.width) + (round === 8 ? 2 : 0),
+          y: Math.round(position.y * shot.imageHeight / shot.viewport.height),
+          waitForText: ['未出现的消费组列表' + round] };
+      }
+      return { output: [{ type: 'function_call', call_id: 'attempt-' + round, name, arguments: JSON.stringify(args) }] };
+    } };
+    const run = new AgentRun(task, binding, native, () => {});
+    for (let i = 0; i < 10 && !run.done; i++) await run.step();
+    return { task: await historyStore.getTask(task.id), actions: await historyStore.listActions(task.id) };
+  }, { binding, position, filter });
+  assert.equal(repeated.task.status, 'paused', JSON.stringify(repeated));
+  assert.equal(await p.evaluate(() => window.fixtureClicks), 3);
+  assert.deepEqual(repeated.actions.filter(a => a.tool === 'cdp_click').map(a => a.result.progress.count), [1, 2, 3]);
+  assert.equal(repeated.actions.find(a => a.callId === 'attempt-10').status, 'rejected');
+  console.log('Repeated-click fixture passed: 3 dispatched clicks, 3 unmet expectations, fourth click blocked across executors.');
+  const late = await worker.evaluate(async ({ binding, filter }) => {
+    const chat = await historyStore.createConversation('迟到的核验结果');
+    const task = await historyStore.createTask(chat.id, binding.tabId, '查询列表');
+    let round = 0;
+    const native = { request: async () => {
+      round++;
+      if (round === 2) await chrome.scripting.executeScript({
+        target: { tabId: binding.tabId }, func: () => {
+          const result = document.createElement('output');
+          result.textContent = '延迟列表已可见';
+          document.querySelector('#filter').after(result);
+        },
+      });
+      if (round === 3)
+        return { output: [{ type: 'message', content: [{ type: 'output_text', text: '延迟列表已可见' }] }] };
+      return { output: [{ type: 'function_call', call_id: 'late-' + round, name: 'dom_click',
+        arguments: JSON.stringify({ ref: filter, waitForText: ['延迟列表已可见'] }) }] };
+    } };
+    const run = new AgentRun(task, binding, native, () => {});
+    for (let i = 0; i < 3; i++) await run.step();
+    return { task: await historyStore.getTask(task.id), actions: await historyStore.listActions(task.id) };
+  }, { binding, filter });
+  assert.equal(late.task.status, 'completed');
+  assert.equal(late.actions.find(a => a.callId === 'late-2').status, 'rejected');
+  assert.equal(await p.evaluate(() => window.fixtureClicks), 4, 'Only one additional click for the late result');
+  const oldTarget = (await prepare('dom_click', { ref: filter })).clickTarget;
+  await p.locator('#filter').evaluate(el => el.replaceWith(el.cloneNode(true)));
+  const replacement = (await obs()).controls.find(c => c.label === '筛选').ref;
+  const newTarget = (await prepare('dom_click', { ref: replacement })).clickTarget;
+  assert.notEqual(oldTarget.ref, newTarget.ref);
+  assert.equal(oldTarget.stableId, newTarget.stableId);
   for (const mode of ['link', 'script', 'cross-site']) {
     await p.bringToFront();
     await p.evaluate((mode) => {

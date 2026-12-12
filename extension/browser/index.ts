@@ -1,4 +1,4 @@
-import { pageKernel, type KernelReply, type PageObservation, type Screen } from './page';
+import { pageKernel, type KernelReply, type ClickTarget, type PageObservation, type Screen } from './page';
 import { detectSlider, type Slider } from './slider';
 import { checkArgs, type Args } from './tools';
 
@@ -163,7 +163,11 @@ export async function prepareAction(
   binding: Binding,
   name: string,
   args: Args,
-): Promise<{ confirmation: string | null; submissionKeyMaterial?: string }> {
+): Promise<{
+  confirmation: string | null;
+  submissionKeyMaterial?: string;
+  clickTarget?: ClickTarget;
+}> {
   return page(binding, 'prepare', normalized(binding, name, args));
 }
 

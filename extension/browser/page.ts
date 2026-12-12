@@ -6,11 +6,15 @@ export interface Control {
   label: string;
   disabled: boolean;
   blocked?: boolean;
+  selected?: boolean;
+  expanded?: boolean;
   value?: string;
   href?: string;
   options?: { value: string; label: string }[];
 }
 export interface PageObservation {
+  pageVisit?: number;
+  scrollY?: number;
   origin: string;
   url: string;
   title: string;
@@ -19,6 +23,12 @@ export interface PageObservation {
   rows?: { label: string; value: string; url: string }[];
   viewport: { width: number; height: number };
   truncated: boolean;
+}
+export interface ClickTarget {
+  ref: string;
+  stableId?: string;
+  uncertain?: boolean;
+  point?: { x: number; y: number };
 }
 export interface Box {
   x: number;
@@ -39,7 +49,10 @@ type PageState = {
   marker: string;
   refs: Map<string, RefEntry>;
   byNode: WeakMap<HTMLElement, RefEntry>;
+  clickIdentities: Map<string, string>;
   epoch: number;
+  observedUrl: string;
+  pageVisit: number;
   dispose(): void;
   gate?: { close(): void; reason: string | null };
   observer: MutationObserver;
@@ -75,7 +88,10 @@ export function pageKernel(op: string, marker: string, args: Args, approved: str
         },
         refs: new Map(),
         byNode: new WeakMap(),
+        clickIdentities: new Map(),
         epoch: 0,
+        observedUrl: location.href,
+        pageVisit: 0,
         observer: new MutationObserver((mutations) => {
           if (mutations.some((m) => m.attributeName !== docAttr && m.attributeName !== refAttr))
             state.epoch++;
@@ -115,7 +131,7 @@ export function pageKernel(op: string, marker: string, args: Args, approved: str
     const privateSelector =
       '[data-private],[data-sensitive],[data-1p-ignore],[autocomplete^="cc-"],[autocomplete="one-time-code"],input[type="password"],input[type="file"]';
     const controlsSelector =
-      'a[href],button,select,textarea,input:not([type="hidden"]),[contenteditable]:not([contenteditable="false"]),[role="button"],[role="link"],[role="checkbox"],[role="slider"],[role="combobox"],[role="textbox"],canvas';
+      'a[href],button,select,textarea,input:not([type="hidden"]),[contenteditable]:not([contenteditable="false"]),[role="button"],[role="tab"],[role="link"],[role="checkbox"],[role="slider"],[role="combobox"],[role="textbox"],canvas';
     const els = Array.from(document.querySelectorAll<HTMLElement>(controlsSelector));
     function fieldLabel(el: HTMLElement): string {
       const labels = (el as HTMLInputElement).labels;
@@ -133,7 +149,7 @@ export function pageKernel(op: string, marker: string, args: Args, approved: str
           : '') ||
         el.getAttribute('placeholder') ||
         el.getAttribute('title') ||
-        (el.matches('button,a,[role="button"],[role="link"]') ? el.innerText : '') ||
+        (el.matches('button,a,[role="button"],[role="link"],[role="tab"]') ? el.innerText : '') ||
         el.getAttribute('name') ||
         el.id ||
         el.tagName.toLowerCase()
@@ -239,6 +255,16 @@ export function pageKernel(op: string, marker: string, args: Args, approved: str
       if (el.isContentEditable) return el.innerText;
       return undefined;
     };
+    function entryFor(el: HTMLElement) {
+      const signature = sig(el);
+      let entry = state!.byNode.get(el);
+      if (!entry || entry.signature !== signature) {
+        const id = [...crypto.getRandomValues(new Uint32Array(3))].map(n => n.toString(16).padStart(8, '0')).join('');
+        entry = { ref: 'r-' + id, signature, node: el };
+        state!.byNode.set(el, entry);
+      }
+      return entry;
+    }
     function control(el: HTMLElement, ref: string): Control {
       const item: Control = {
         ref,
@@ -246,6 +272,8 @@ export function pageKernel(op: string, marker: string, args: Args, approved: str
         label: safe(trim(fieldLabel(el), 160)),
         disabled: disabled(el),
       };
+      if (el.hasAttribute('aria-selected')) item.selected = el.getAttribute('aria-selected') === 'true';
+      if (el.hasAttribute('aria-expanded')) item.expanded = el.getAttribute('aria-expanded') === 'true';
       if (!centerReceivesPointer(el)) item.blocked = true;
       const val = readValue(el);
       if (val !== undefined) item.value = safe(trim(val, 320));
@@ -266,20 +294,7 @@ export function pageKernel(op: string, marker: string, args: Args, approved: str
           truncated = true;
           break;
         }
-        let entry = state.byNode.get(el);
-        const signature = sig(el);
-        if (!entry || signature !== entry.signature) {
-          entry = {
-            ref:
-              'r-' +
-              [...crypto.getRandomValues(new Uint32Array(3))]
-                .map((n) => n.toString(16).padStart(8, '0'))
-                .join(''),
-            signature,
-            node: el,
-          };
-          state.byNode.set(el, entry);
-        }
+        const entry = entryFor(el);
         if (el.getAttribute(refAttr) !== entry.ref) el.setAttribute(refAttr, entry.ref);
         next.set(entry.ref, entry);
         controls.push(control(el, entry.ref));
@@ -364,7 +379,14 @@ export function pageKernel(op: string, marker: string, args: Args, approved: str
           url: link.href!,
         };
       });
+      // Include same-document routes without exposing URL fragments or private query parameters.
+      if (state!.observedUrl !== location.href) {
+        state!.observedUrl = location.href;
+        state!.pageVisit++;
+      }
       const data: PageObservation = {
+        pageVisit: state!.pageVisit,
+        scrollY,
         origin: location.origin,
         url: publicUrl(location.href),
         title: safe(trim(document.title, 180)),
@@ -578,11 +600,30 @@ export function pageKernel(op: string, marker: string, args: Args, approved: str
       return result;
     }
     const confirmation = preview();
-    if (op === 'prepare')
-      return {
-        ok: true,
-        data: { confirmation, ...(submissionKeyMaterial ? { submissionKeyMaterial } : {}) },
-      };
+    if (op === 'prepare') {
+      let clickTarget;
+      if (el && ['dom_click', 'pw_click', 'cdp_click'].includes(name)) {
+        const { ref, signature } = entryFor(el);
+        // Keep strict per-node refs for dispatch. Only the repetition detector may
+        // reuse an identity after replacement, and only for an unambiguous target.
+        const identity = JSON.stringify([role(el), signature]);
+        const identifiable = el.id
+          ? document.querySelectorAll('#' + CSS.escape(el.id)).length === 1
+          : el.matches(controlsSelector) && fieldLabel(el) !== el.tagName.toLowerCase()
+            && !els.some(other => other !== el && role(other) === role(el) && sig(other) === signature);
+        const stableId = identifiable ? state.clickIdentities.get(identity) ?? ref : ref;
+        if (identifiable) state.clickIdentities.set(identity, stableId);
+        // A canvas or an unlabelled surface can contain multiple distinct click targets.
+        const localized = !!args.stamp && (!el.matches(controlsSelector) || el.matches('canvas'));
+        const rect = el.getBoundingClientRect();
+        clickTarget = {
+          ref, stableId,
+          ...(el.matches('canvas,body,html,svg') && { uncertain: true }),
+          ...(localized && { point: { x: Number(args.x) - rect.left, y: Number(args.y) - rect.top } }),
+        };
+      }
+      return { ok: true, data: { confirmation, submissionKeyMaterial, clickTarget } };
+    }
     if (confirmation !== approved) fail('confirmation', '需按当前内容重新确认');
     if (op === 'check') return { ok: true, data: { confirmation } };
     if (op === 'arm_gate' && el && name === 'pw_click') {

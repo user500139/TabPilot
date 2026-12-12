@@ -1,4 +1,5 @@
 import { historyStore as db } from '../history';
+import { eventKey, RepetitionDetector, type Operation, type Progress } from './repetition';
 import type { Task, TaskStatus } from '../history/types';
 import {
   type PageObservation,
@@ -28,10 +29,11 @@ import {
 } from './protocol';
 
 export type Binding = Awaited<ReturnType<typeof bindTab>>;
-type Call = { id: string; name: string; args: Record<string, unknown>; output: WireItem[] };
+type Call = { id: string; name: string; args: Record<string, unknown>; eventKey: string; operation?: Operation; output: WireItem[] };
 type Pending = { call: Call; preview: string; submissionKey?: string };
 type Note = (event: Record<string, unknown>) => void;
 const MAX_ROUNDS = 50;
+const browserToolNames = new Set(browserTools.map((tool) => tool.name));
 
 function errorText(error: unknown) {
   return error instanceof Error ? error.message : String(error);
@@ -78,7 +80,7 @@ export class AgentRun {
   private controller = new AbortController();
   private history = '';
   private trace: string[] = [];
-  private failureCounts = new Map<string, number>();
+  private repetition = new RepetitionDetector();
   private matchedLines = new Set<string>();
   private pending?: Pending;
   private busy = false;
@@ -139,7 +141,12 @@ export class AgentRun {
             : '用户已停止任务。'),
     );
   }
+  private pageScope(observation = this.currentObservation) {
+    return JSON.stringify([this.binding?.tabId, this.binding?.documentId, observation?.pageVisit, observation?.url]);
+  }
   private rememberObservation(observation: PageObservation) {
+    for (const evidence of this.repetition.observe(this.pageScope(observation), observation))
+      this.trace.push('后续观察已核实先前操作的进展：' + evidence);
     this.currentObservation = observation;
     this.page = compact(observation, 20000);
     this.evidence = (this.evidence + '\n' + this.page).slice(-80000);
@@ -170,12 +177,17 @@ export class AgentRun {
     const ref = typeof call.args.ref === 'string' ? call.args.ref.slice(0, 100) : '';
     const control = this.currentObservation?.controls.find((item) => item.ref === ref);
     const target = [control?.label, ref].filter(Boolean).join(' ');
-    const key = JSON.stringify([call.name, ref, code, message]);
-    const count = (this.failureCounts.get(key) ?? 0) + 1;
-    this.failureCounts.set(key, count);
     const line = [call.name, target, message.slice(0, 250)].filter(Boolean).join(' · ');
+    const key = call.operation?.key ?? call.eventKey;
+    const count = this.repetition.failure(key, code, message, line);
     this.trace.push(`第 ${this.rounds} 轮失败（累计 ${count} 次） ${line}`);
-    this.feedback(call, { error: message, code, target, failureCount: count });
+    const reason = this.repetition.blocked(key);
+    if (reason) {
+      this.trace.push(reason + '。请选择其他操作；没有可行路径时使用 report_partial_result 说明阻塞。');
+    }
+    this.feedback(call, {
+      error: message, code, target, failureCount: count, retryBlocked: !!reason,
+    });
   }
   private feedback(call: Call, result: unknown, image?: string) {
     this.replay = [
@@ -202,6 +214,7 @@ export class AgentRun {
     let data: unknown;
     let summary = name;
     let attempted = false;
+    let progress: Progress | undefined;
     let opened: ReturnType<typeof watchOpenedTab> | undefined;
     try {
       this.check();
@@ -241,6 +254,7 @@ export class AgentRun {
             text: '已核实的提交回执',
             data: { receiptEvidence: line },
           });
+          this.repetition.succeeded(call.eventKey);
           this.feedback(call, { verified: line });
           this.trace.push('提交结果已核对 ' + line);
           await db.markAction(this.task.id, id, 'succeeded', { summary: '提交回执已核对，继续任务' });
@@ -314,7 +328,10 @@ export class AgentRun {
         if (this.retryEffect === 'read' || (this.retryEffect === 'write' && isWriteTool(name)))
           this.retryEffect = undefined;
         if (name === 'dom_observe') {
-          this.rememberObservation(data as PageObservation);
+          const observation = data as PageObservation;
+          this.rememberObservation(observation);
+          const { count, warning } = this.repetition.unchangedRead(this.rounds, eventKey(this.pageScope(), name, args), observation);
+          if (warning) summary += `；近 20 轮已读到相同结果 ${count} 次，请核查操作目标或换一种方式`;
         }
         if (isWriteTool(name) && !this.revoked) {
           this.writes++;
@@ -334,13 +351,14 @@ export class AgentRun {
             await releaseBrowser(parent, this.rpc).catch(() => {});
             this.note({ type: 'target' });
           };
+          const expected = this.repetition.expectations(call.operation, (args.waitForText as string[] | undefined) ?? []);
           const afterWrite = async () => {
             // Chrome can report a popup just after the click returns. Keep listening
             // throughout a text wait as the site may open its detail page asynchronously.
             await follow(250);
             return observeAfterWrite(
               this.currentObservation,
-              (args.waitForText as string[] | undefined) ?? [],
+              expected,
               async () => { await follow(); return this.readBoundPage(this.binding!); },
               async () => { await follow(); return pageRevision(this.binding!); },
               this.controller.signal,
@@ -351,6 +369,12 @@ export class AgentRun {
               code: 'unknown_result',
             });
           });
+          if (!submissionKey && call.operation && this.currentObservation) {
+            const samePage = call.operation.page === this.pageScope(observation);
+            progress = samePage
+              ? this.repetition.afterWrite(call.operation, this.currentObservation, observation, status, expected)
+              : { outcome: 'navigated' };
+          }
           this.rememberObservation(observation);
           if (status === 'matched') {
             for (const line of evidence) this.matchedLines.add(line);
@@ -374,8 +398,21 @@ export class AgentRun {
           if (followed) summary = '已切换到此操作打开的同源新标签页。' + summary;
         }
       }
-      await db.markAction(this.task.id, id, 'succeeded', { summary });
-      this.feedback(call, { summary, data }, image);
+      if (progress?.outcome === 'expectation_unmet') {
+        summary += `；同一操作未达预期累计 ${progress.count} 次`;
+        if (progress.blocked) summary += '，已停止重试，请换用其他操作或报告进展';
+        else if (progress.warning) summary += '，请核对截图中的实际目标再继续';
+      } else if (progress?.evidence) {
+        summary += '；' + progress.evidence;
+      } else if (progress?.warning) {
+        summary += '；该操作多次得到相同页面观察，请核查目标或换一种方式';
+      }
+      await db.markAction(this.task.id, id, 'succeeded', {
+        summary, ...(progress && { progress, targetRef: call.operation?.ref }),
+      });
+      this.repetition.succeeded(call.eventKey);
+      if (call.operation) this.repetition.succeeded(call.operation.key);
+      this.feedback(call, { summary, data, progress }, image);
       this.trace.push(name + '：' + summary.slice(0, 250));
     } catch (error) {
       const code = codeOf(error);
@@ -407,10 +444,16 @@ export class AgentRun {
       }
     }
   }
-  private async finishAtLimit(answer?: string) {
-    if (this.rounds < MAX_ROUNDS || this.revoked || this.pending) return;
+  private async rejectRepeat(call: Call, reason: string) {
+    await db.markAction(this.task.id, call.id, 'rejected', { summary: reason, targetRef: call.operation?.ref });
+    await this.finishWithProgress(reason);
+  }
+  private async finishAtLimit() {
+    if (this.rounds >= MAX_ROUNDS && !this.revoked && !this.pending)
+      await this.finishWithProgress(`已达到 ${MAX_ROUNDS} 轮任务上限`);
+  }
+  private async finishWithProgress(detail: string, answer?: string) {
     const actions = await db.listActions(this.task.id);
-    const detail = `已达到 ${MAX_ROUNDS} 轮任务上限`;
     const report = [detail + '。'];
     const counts = new Map<string, number>();
     const updates: string[] = [];
@@ -497,7 +540,13 @@ export class AgentRun {
             : this.binding
               ? [...available, ...historyTools, listTool]
               : historyTools;
-    if (this.rounds === MAX_ROUNDS) tools = [...tools, partialResultTool];
+    const page = this.pageScope();
+    const keyFor = (name: string, args: Record<string, unknown>) =>
+      eventKey(browserToolNames.has(name) ? page : '', name, args);
+    tools = tools.filter((tool) =>
+      Object.keys(tool.parameters.properties).length > 0 || !this.repetition.blocked(keyFor(tool.name, {})),
+    );
+    if (this.repetition.hasBlock || this.rounds === MAX_ROUNDS) tools = [...tools, partialResultTool];
     if (!tools.length) throw new Error('可用执行器均未能完成本次操作');
     this.note({ type: 'progress', detail: '正在判断下一步', round: this.rounds });
     const input = [
@@ -613,19 +662,24 @@ export class AgentRun {
     }
     const args = choice.args;
     const valid = !!args && typeof args === 'object' && !Array.isArray(args);
+    const callArgs = valid ? args as Record<string, unknown> : {};
     const call: Call = {
       id: choice.id,
       name: choice.name,
-      args: valid ? (args as Record<string, unknown>) : {},
+      args: callArgs,
+      eventKey: keyFor(choice.name, callArgs),
       output: turn.output,
     };
-    if (!valid || !tools.some((tool) => tool.name === call.name)) {
-      this.reportFailure(call, '未知工具或参数无效');
+    const blocked = this.repetition.blocked(call.eventKey);
+    if (!valid || (!blocked && !tools.some((tool) => tool.name === call.name))) {
+      this.trace.push(`第 ${this.rounds} 轮失败：${call.name} · 未知工具或参数无效`);
+      this.feedback(call, { error: '未知工具或参数无效' });
       return;
     }
     if (call.name === partialResultTool.name) {
       const answer = call.args.answer;
-      await this.finishAtLimit(typeof answer === 'string' ? answer.trim() : undefined);
+      const detail = this.rounds === MAX_ROUNDS ? `已达到 ${MAX_ROUNDS} 轮任务上限` : '操作已达到重试上限，任务暂停';
+      await this.finishWithProgress(detail, typeof answer === 'string' ? answer.trim() : undefined);
       return;
     }
     const { fresh, action } = await db.reserveAction(this.task.id, call.id, call.name, call.args);
@@ -638,8 +692,12 @@ export class AgentRun {
       this.feedback(call, { status: action.status, result: action.result });
       return;
     }
+    if (blocked) {
+      await this.rejectRepeat(call, blocked);
+      return;
+    }
     this.note({ type: 'progress', detail: '正在调用 ' + call.name, round: this.rounds });
-    if (this.binding && browserTools.some((tool) => tool.name === call.name)) {
+    if (this.binding && browserToolNames.has(call.name)) {
       let preparation;
       try {
         preparation = await prepareAction(this.binding, call.name, call.args);
@@ -656,6 +714,31 @@ export class AgentRun {
         return;
       }
       this.check();
+      if (isWriteTool(call.name) && !preparation.submissionKeyMaterial) {
+        const operation = this.repetition.operation(page, call.name, call.args, this.currentObservation, preparation.clickTarget);
+        call.operation = operation;
+        const failureBlock = this.repetition.blocked(operation.key);
+        if (failureBlock) {
+          await this.rejectRepeat(call, failureBlock);
+          return;
+        }
+        if (this.repetition.pending(operation.key)) {
+          await this.refreshPage();
+          this.check();
+          const refreshed = this.repetition.operation(this.pageScope(), call.name, call.args, this.currentObservation, preparation.clickTarget);
+          const reason = refreshed.key === operation.key && this.repetition.progressBlock(operation.key);
+          if (reason) {
+            await this.rejectRepeat(call, reason);
+            return;
+          }
+          if (!this.repetition.pending(operation.key) || refreshed.key !== operation.key) {
+            const summary = '已观察到先前操作后的变化，请先核对最新网页。此次未再次派发。';
+            await db.markAction(this.task.id, call.id, 'rejected', { summary });
+            this.feedback(call, { summary });
+            return;
+          }
+        }
+      }
       if (
         verify &&
         (preparation.confirmation ||

@@ -24,13 +24,16 @@ vi.mock('../extension/browser', async (importOriginal) => ({
 }));
 
 const binding: Binding = { tabId: 211, documentId: 'doc', origin: 'http://localhost', marker: 'proof' };
+const toolCall = (id: string, name: string, args: Record<string, unknown> = {}) => ({
+  output: [{ type: 'function_call', name, call_id: id, arguments: JSON.stringify(args) }],
+});
 const submit = (id: string) => ({
   output: [{ type: 'function_call', name: 'dom_click', call_id: id, arguments: '{"ref":"submit"}' }],
 });
 const answer = (text: string) => ({
   output: [{ type: 'message', content: [{ type: 'output_text', text }] }],
 });
-async function start(model: (params: { input: { content?: string }[] }) => Promise<unknown>, goal = '提交报名，提交前给我确认') {
+async function start(model: (params: { input: { content?: string }[]; tools: { name: string }[] }) => Promise<unknown>, goal = '提交报名，提交前给我确认') {
   const conversation = await db.createConversation('任务控制测试');
   const task = await db.createTask(conversation.id, binding.tabId, goal);
   await db.appendMessage(conversation.id, { role: 'user', taskId: task.id, text: task.goal });
@@ -108,6 +111,84 @@ describe('agent stop, interruption and submission delivery', () => {
     for (let i = 0; i < 3; i++) await run.step();
     expect(prompts[2]).toMatch(/第 1 轮失败.*dom_click.*目标按钮.*submit.*控件中心被遮挡/);
     expect(transport.execute).toHaveBeenCalledTimes(1);
+  });
+
+  it('blocks a fourth screenshot before preparation even with successful observations between failures', async () => {
+    const page = { controls: [], text: '详情', pageVisit: 0 };
+    transport.observe.mockResolvedValue(page);
+    transport.prepare.mockResolvedValue({ confirmation: null });
+    transport.execute.mockImplementation(async (_binding, name) => {
+      if (name === 'cdp_screenshot') throw Object.assign(new Error('截图时页面变化'), { code: 'needs_observation' });
+      return { summary: '已观察', data: page };
+    });
+    const offered: string[][] = [];
+    const { run, task } = await start(async ({ tools }) => {
+      offered.push(tools.map(t => t.name));
+      const round = offered.length;
+      return toolCall(String(round), round % 2 ? 'cdp_screenshot' : 'dom_observe');
+    });
+    for (let i = 0; i < 7; i++) await run.step();
+    expect(offered[4]).toContain('cdp_screenshot');
+    expect(offered[5]).not.toContain('cdp_screenshot');
+    expect(offered[5]).toContain('report_partial_result');
+    expect(transport.prepare.mock.calls.filter(([, name]) => name === 'cdp_screenshot')).toHaveLength(3);
+    expect(transport.execute.mock.calls.filter(([, name]) => name === 'cdp_screenshot')).toHaveLength(3);
+    expect((await db.listActions(task.id)).find(a => a.callId === '7')?.status).toBe('rejected');
+    expect(await db.getTask(task.id)).toMatchObject({ status: 'paused', detail: expect.stringContaining('3 次') });
+  });
+
+  it('resets on success, counts different errors separately and re-enables screenshots on a new page visit', async () => {
+    transport.prepare.mockResolvedValue({ confirmation: null });
+    const page = { controls: [], text: '详情', pageVisit: 0 };
+    transport.observe.mockResolvedValue(page);
+    const outcomes = ['变化', '变化', '成功', '变化', '其他错误', '变化', '变化'];
+    transport.execute.mockImplementation(async (_binding, name) => {
+      if (name === 'dom_observe') return { data: { ...page, pageVisit: 1 }, summary: '已进入新页面' };
+      const outcome = outcomes.shift();
+      if (outcome && outcome !== '成功') throw new Error(outcome);
+      return { summary: '截图成功' };
+    });
+    const offered: string[][] = [];
+    const { run } = await start(async ({ tools }) => {
+      offered.push(tools.map(t => t.name));
+      return toolCall(String(offered.length), offered.length === 8 ? 'dom_observe' : 'cdp_screenshot');
+    });
+    for (let i = 0; i < 9; i++) await run.step();
+    for (const choices of offered.slice(0, 7)) expect(choices).toContain('cdp_screenshot');
+    expect(offered[7]).not.toContain('cdp_screenshot');
+    expect(offered[8]).toContain('cdp_screenshot');
+    expect(transport.execute).toHaveBeenCalledTimes(9);
+    await run.stop();
+  });
+
+  it('blocks only the failing target, including preparation errors, and can report partial results early', async () => {
+    transport.prepare.mockImplementation(async (_binding, _tool, args) => {
+      if (args.ref === 'covered') throw new Error('被遮挡');
+      return { confirmation: null };
+    });
+    const calls = [
+      ...[1, 2, 3].map(n => toolCall(String(n), 'dom_click', { ref: 'covered', waitForText: [String(n)] })),
+      toolCall('4', 'dom_click', { ref: 'available' }),
+      toolCall('5', 'report_partial_result', { answer: '已展开详情，列表仍被遮挡。' }),
+    ];
+    const { run, task } = await start(async () => calls.shift());
+    for (let i = 0; i < 5; i++) await run.step();
+    expect(transport.execute).toHaveBeenCalledTimes(1);
+    expect(await db.getTask(task.id)).toMatchObject({ status: 'paused' });
+    expect((await db.listMessages(task.conversationId)).at(-1)?.text).toContain('列表仍被遮挡');
+  });
+
+  it('rejects the same parameterized target even if the observation options change', async () => {
+    transport.prepare.mockRejectedValue(new Error('控件被遮挡'));
+    let count = 0;
+    const { run, task } = await start(async () => {
+      count++;
+      return toolCall(String(count), 'dom_click', { waitForText: [String(count)], ref: 'same' });
+    });
+    for (let i = 0; i < 4; i++) await run.step();
+    expect(transport.prepare).toHaveBeenCalledTimes(3);
+    expect(transport.execute).not.toHaveBeenCalled();
+    expect(await db.getTask(task.id)).toMatchObject({ status: 'paused' });
   });
 
   it('saves a partial answer on the last round without dispatching another browser operation', async () => {
