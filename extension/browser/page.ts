@@ -48,6 +48,7 @@ export interface Box {
 }
 export interface Screen {
   stamp: string;
+  readOnlyReason?: string;
   geometry: string;
   width: number;
   height: number;
@@ -88,6 +89,10 @@ export async function pageKernel(op: string, marker: string, args: Args, approve
     function fail(code: string, message: string): never {
       throw Object.assign(new Error(message), { code });
     }
+    // The extension worker's 50 ms timer can be delayed beyond the entire
+    // capture budget. Sample in the document and revalidate it after waiting.
+    if (op === 'screen' && args.waitForSample === true)
+      await new Promise(resolve => setTimeout(resolve, 50));
     const root = document.documentElement;
     const stateHolder = globalThis as typeof globalThis & { __tabPilotBrowser?: PageState };
     const docAttr = 'data-tabpilot-document';
@@ -646,18 +651,18 @@ export async function pageKernel(op: string, marker: string, args: Args, approve
       };
       return { ok: true, data };
     }
-    function screen(): Screen {
+    function screenshotMasks(): Box[] | string {
       // Frame contents and embedded documents cannot be audited from the top document.
       if (
         Array.from(document.querySelectorAll<HTMLElement>('iframe,frame,object,embed,video')).some(inViewport)
       )
-        fail('privacy', '视口内含无法核对敏感内容的嵌入区域，已暂停截图和坐标操作');
+        return '视口内含无法核对敏感内容的嵌入区域';
       const masksFor = new Set(privateNodes.filter(inViewport));
       // A site can mirror a field or credential outside the input. Mask the text container as well.
       const walker = document.createTreeWalker(document.body || root, NodeFilter.SHOW_TEXT);
       let scanned = 0;
       while (walker.nextNode()) {
-        if (++scanned > 50000) fail('privacy', '页面过大，无法完整检查截图中的敏感内容');
+        if (++scanned > 50000) return '页面过大，无法完整检查截图中的敏感内容';
         const p = walker.currentNode.parentElement,
           text = walker.currentNode.textContent || '';
         if (p && !p.closest('script,style,noscript,template') && safe(text) !== text && inViewport(p))
@@ -667,10 +672,19 @@ export async function pageKernel(op: string, marker: string, args: Args, approve
         const value = readValue(e);
         if (value && safe(value) !== value && inViewport(e)) masksFor.add(e);
       }
-      const masks = [...masksFor].map((el) => {
+      return [...masksFor].map((el) => {
         const r = el.getBoundingClientRect();
         return { x: r.left - 6, y: r.top - 6, w: r.width + 12, h: r.height + 12 };
       });
+    }
+    function screen(): Screen {
+      // Only the adapter's read operation can allow an unauditable viewport.
+      // Coordinate preflight and masked screenshots still require a full scan.
+      const audit = screenshotMasks();
+      const readOnlyReason = typeof audit === 'string' ? audit : undefined;
+      if (readOnlyReason && !(op === 'screen' && args.allowReadOnly === true))
+        fail('privacy', readOnlyReason + '，已暂停遮罩截图和坐标操作');
+      const masks = typeof audit === 'string' ? [] : audit;
       function bounds(el: HTMLElement) {
         const r = el.getBoundingClientRect(),
           x = Math.max(0, r.x),
@@ -706,6 +720,7 @@ export async function pageKernel(op: string, marker: string, args: Args, approve
       return {
         width,
         height,
+        readOnlyReason,
         masks,
         crop,
         controls,

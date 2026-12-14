@@ -3,6 +3,7 @@ import { bindTab, connectPlaywright, pageRevision, playwrightReady, releaseBrows
 import { historyStore as db } from '../history';
 import { AgentRun, type Binding } from '../agent/run';
 import { NativeClient } from '../native';
+import { readPreferences } from '../preferences';
 
 function messageText(input: unknown) {
   if (typeof input !== 'string' || !input.trim() || input.length > 16000)
@@ -142,10 +143,7 @@ export default defineBackground(() => {
           const input = messageText(params.input);
           starting = true;
           try {
-            const [tab, preferences] = await Promise.all([
-              activeTab(),
-              chrome.storage.local.get(['reviewActions', 'reviewAnswers']),
-            ]);
+            const [tab, preferences] = await Promise.all([activeTab(), readPreferences()]);
             const cid = params.conversationId || (await db.createConversation()).id;
             const origin = pageOrigin(tab);
             // Keep only a candidate. No page script, snapshot or tab lock until a tool is used.
@@ -160,10 +158,7 @@ export default defineBackground(() => {
               },
             } : undefined;
             const record = await db.startRun(cid, input);
-            run = new AgentRun(record, target, native, send, {
-              reviewActions: preferences.reviewActions === true,
-              reviewAnswers: preferences.reviewAnswers === true,
-            });
+            run = new AgentRun(record, target, native, send, preferences);
             if (!panels.has(port)) await run.stop(true);
             else runs.add(run);
             return { runId: record.id, conversationId: cid };

@@ -104,6 +104,7 @@ try {
                   args[3],
                   undefined,
                   args[4],
+                  args[5],
                 )
               : await api[func](...args);
           return { data };
@@ -361,7 +362,8 @@ try {
     b.parentElement.dataset.id = 'B';
   });
   await rejected(invoke('prepareAction', binding, 'dom_click', { ref: item }), 'needs_observation');
-  const shot = await execute('cdp_screenshot', {});
+  const shot = await ok(invoke('execute', binding, 'cdp_screenshot', {}, null, undefined, false));
+  assert.equal(shot.data.screenshotMode, 'masked');
   assert.match(shot.image, /^data:image\/jpeg;base64,/);
   const maskPixel = await p.evaluate(async (image) => {
     const img = await createImageBitmap(await (await fetch(image)).blob()),

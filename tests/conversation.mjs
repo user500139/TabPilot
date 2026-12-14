@@ -9,12 +9,31 @@ import { chromium } from 'playwright';
 
 function installFixture() {
   const fixture = globalThis.fixture = { queue: [], requests: [], errors: [], held: null };
+  // Decode only the image actually handed to the mock model. Don't record
+  // image bytes, pixel values or a copy of the model request.
+  async function checkScreenshot(input, raw, expectReadOnly) {
+    const images = input.flatMap(i => Array.isArray(i.content) ? i.content : [])
+      .filter(part => part.type === 'input_image');
+    const url = images[0]?.image_url;
+    if (images.length !== 1 || !url?.startsWith('data:image/')) throw Error('Missing screenshot');
+    const data = JSON.parse(input.find(i => i.type === 'function_call_output').output).data;
+    if (expectReadOnly && (!data.readOnly || data.snapshot)) throw Error('Dynamic frame gave coordinates');
+    const bytes = Uint8Array.from(atob(url.split(',')[1]), c => c.charCodeAt(0));
+    const bitmap = await createImageBitmap(new Blob([bytes]));
+    try {
+      const ctx = new OffscreenCanvas(1, 1).getContext('2d');
+      ctx.drawImage(bitmap, bitmap.width >> 1, bitmap.height >> 1, 1, 1, 0, 0, 1, 1);
+      const [r, g, b] = ctx.getImageData(0, 0, 1, 1).data;
+      const matches = raw ? r > 220 && g < 30 && b > 220 : [r, g, b].every(v => Math.abs(v - 41) < 10);
+      if (!matches) throw Error('Unexpected screenshot masking');
+    } finally { bitmap.close(); }
+  }
   chrome.runtime.connectNative = () => {
     let receive;
     return {
       onMessage: { addListener(fn) { receive = fn; } },
       onDisconnect: { addListener() {} },
-      postMessage({ id, method, params }) {
+      async postMessage({ id, method, params }) {
         const respond = (result) => queueMicrotask(() => receive({ id, ok: true, result }));
         if (method === 'config.status') return respond({ model: 'mock', keySource: 'keychain' });
         if (method === 'model.cancel') {
@@ -28,8 +47,9 @@ function installFixture() {
           fixture.requests.push({ tools, input });
           const command = fixture.queue.shift();
           if (!command) throw Error('Unexpected request #' + fixture.requests.length);
-          const { tool, click, answer, hold, expectText, ...args } = command;
+          const { tool, click, answer, hold, expectText, expectRaw, expectReadOnly, ...args } = command;
           if (expectText && !input.includes(expectText)) throw Error('Missing context: ' + expectText);
+          if (expectRaw !== undefined) await checkScreenshot(params.input, expectRaw, expectReadOnly);
           const name = click ? 'dom_click' : tool;
           if (name && !tools.includes(name)) throw Error('Unavailable tool ' + name);
           if (click) {
@@ -56,6 +76,7 @@ function installFixture() {
 const site = createServer((_, res) => {
   res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
   res.end(`<!doctype html><title>测试邮箱</title><p>页面标记 XP-391</p>
+    <div data-private style="position:fixed;inset:40%;background:magenta"></div>
     <nav><button type="button" id="sent">已发送</button></nav>
     <form><label>收件人<input value="fixture@example.invalid"></label>
       <button type="submit">发送</button></form><output></output>
@@ -192,7 +213,44 @@ try {
   await panel.getByText('好的，已停下。', { exact: true }).waitFor();
   assert.equal(await panel.locator('.message.assistant').count(), 5);
   assert.deepEqual(await neighbor.evaluate(() => counts), { send: 0, lookup: 0 });
-  await panel.getByRole('button', { name: '模型设置' }).click();
+  const settings = panel.getByRole('button', { name: '模型设置' });
+  const raw = panel.getByRole('checkbox', { name: '发送原始网页截图', disabled: false });
+  assert.deepEqual(await worker.evaluate(() => chrome.storage.local.get('rawScreenshots')), {});
+  for (const [preference, mode] of [[undefined, '默认'], [false, '关闭'], [true, '开启']]) {
+    await settings.click();
+    if (preference !== undefined) {
+      await raw.setChecked(preference);
+      await panel.waitForFunction(async value =>
+        (await chrome.storage.local.get('rawScreenshots')).rawScreenshots === value, preference);
+      await panel.reload();
+      await settings.click();
+    }
+    await raw.waitFor();
+    assert.equal(await raw.isChecked(), preference !== false);
+    await panel.getByRole('button', { name: '返回对话' }).click();
+    await panel.locator('.target').getByText(preference === false ? '截图遮罩已开' : '截图不遮挡').waitFor();
+    const answer = mode + '模式已验证。';
+    await send('核对截图 ' + mode, [{ tool: 'cdp_screenshot' }, { answer, expectRaw: preference !== false }]);
+    await expectReply(answer);
+  }
+  // The body is visible to a human but outside the current DOM text walker.
+  // An unrelated update in the document head must not block the image.
+  await page.evaluate(() => {
+    const host = document.querySelector('[data-private]');
+    host.style.background = 'transparent';
+    host.attachShadow({ mode: 'open' }).innerHTML =
+      '<div style="height:100%;background:magenta">邀请正文 · 模拟时间</div>';
+    window.tick = setInterval(() => document.head.dataset.tick = String(performance.now()), 8);
+  });
+  await send('请读取动态网页中的邀请正文', [
+    observe, { tool: 'cdp_screenshot' }, { answer: '动态页面截图已收到。', expectRaw: true, expectReadOnly: true },
+  ]);
+  await expectReply('动态页面截图已收到。');
+  await page.evaluate(() => clearInterval(window.tick));
+  console.log('PASS read-only image from dynamic page with a Shadow DOM mail body');
+  assert.ok(!JSON.stringify(await records()).includes('data:image/'));
+  console.log('PASS raw screenshots by default, persistent off/on preferences, no images in history');
+  await settings.click();
   const alwaysAsk = panel.getByLabel('提交前始终确认');
   const review = panel.getByLabel('网页操作后用模型复核答复');
   await alwaysAsk.check();

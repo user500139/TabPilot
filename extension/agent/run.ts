@@ -6,6 +6,7 @@ import { Outcomes } from './outcomes';
 import { browserTools, isWriteTool, type PageObservation, type ClickTarget, type ClickReceipt, type Binding } from '../browser';
 import { BrowserSession, authorization, type Authorization, type BrowserTarget } from './browser-session';
 import { NativeClient } from '../native';
+import type { Preferences } from '../preferences';
 import {
   checkedList,
   decision,
@@ -18,7 +19,6 @@ import {
 } from './protocol';
 
 export type { Binding } from '../browser';
-type Preferences = { reviewActions?: boolean; reviewAnswers?: boolean };
 type Call = {
   id: string;
   name: string;
@@ -103,12 +103,12 @@ export class AgentRun {
     target: BrowserTarget | Binding | undefined,
     native: NativeClient,
     private note: Note,
-    private preferences: Preferences = {},
+    private preferences: Partial<Preferences> = {},
   ) {
     this.dialogue = new Dialogue(record, native, this.controller.signal);
     this.outcomes = new Outcomes(record);
     this.browser = new BrowserSession(record, target, (method, params) => native.request(method, params),
-      this.controller.signal, () => this.note({ type: 'target' }));
+      this.controller.signal, () => this.note({ type: 'target' }), preferences.rawScreenshots);
   }
   get done() {
     return this.revoked;

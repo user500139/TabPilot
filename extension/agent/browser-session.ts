@@ -51,6 +51,7 @@ export class BrowserSession {
     private rpc: HostRpc,
     private signal: AbortSignal,
     private changed: () => void,
+    private rawScreenshots = true,
   ) {
     if (target && 'bind' in target) this.candidate = target;
     else this.binding = target;
@@ -177,7 +178,9 @@ export class BrowserSession {
     };
     try {
       this.touched = true;
-      const result = await executeAction(binding, name, args, this.rpc, approval, dispatchSignal, expectedRef);
+      const result = await executeAction(
+        binding, name, args, this.rpc, approval, dispatchSignal, expectedRef, this.rawScreenshots,
+      );
       this.activation = undefined;
       if (!isWriteTool(name)) return { result };
       try {

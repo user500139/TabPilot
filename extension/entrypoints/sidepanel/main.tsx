@@ -3,7 +3,7 @@ import { createRoot } from 'react-dom/client';
 import type { Conversation, Run } from '../../history/types';
 import { PanelClient } from './client';
 import { configStatus, configUpdate, selectedSource, type ModelConfig, type ModelSource } from './model-settings';
-import { ReviewSettings } from './review-settings';
+import { ReviewSettings, ScreenshotMode } from './review-settings';
 import { transcriptRows, type Transcript } from './transcript';
 import './style.css';
 
@@ -416,6 +416,7 @@ function App() {
           <div className="target" title="仅在需要网页工具时读取目标页面">
             <span className={'dot ' + (origin ? 'bound' : '')} />
             <span>{origin || '当前没有可操作的网页'}</span>
+            {origin && <ScreenshotMode active={!!active} />}
           </div>
           <PlaywrightConnection conversationId={selected} tabId={target.tabId} origin={origin} active={!!active} onError={setError} />
           <main className="thread" aria-label="对话记录">

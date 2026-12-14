@@ -90,11 +90,11 @@ export const browserTools = [
   }),
   tool(
     'cdp_screenshot',
-    'Read a redacted viewport image for visually positioned controls. Returns a snapshot ID, image dimensions and CSS viewport dimensions.',
+    'See the rendered viewport, including text and images that DOM observation may miss. The user controls masking. A readOnly image is usable for reading but has no snapshot ID for coordinate actions.',
   ),
   tool(
     'cdp_inspect_control',
-    'Inspect a cropped image of an observed canvas, slider or other visible control before visually manipulating it. Returns a snapshot ID. For a slider inspect its handle and tick positions, then use cdp_move_slider when detectedSlider is present, or cdp_drag_relative with the observed handle coordinates.',
+    'Inspect a cropped image of an observed canvas, slider or other visible control. Only use coordinates if a snapshot ID is returned. For a slider inspect its handle and tick positions, then use cdp_move_slider when detectedSlider is present, or cdp_drag_relative with the observed handle coordinates.',
     { ref },
   ),
   tool(

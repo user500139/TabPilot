@@ -11,6 +11,15 @@ const signal = () => new AbortController().signal;
 
 afterEach(() => vi.useRealTimers());
 
+it('keeps screenshot preferences and read-only permission out of model arguments', () => {
+  for (const name of ['cdp_screenshot', 'cdp_inspect_control']) {
+    const args = name === 'cdp_screenshot' ? {} : { ref: 'r-test123456' };
+    expect(() => checkArgs(name, args)).not.toThrow();
+    for (const option of ['rawScreenshots', 'allowReadOnly', 'waitForSample'])
+      expect(() => checkArgs(name, { ...args, [option]: true })).toThrow();
+  }
+});
+
 it('observes a normal write immediately and accepts existing calls without waitForText', async () => {
   const args = { ref: 'r-test123456', value: 'topic' };
   expect(() => checkArgs('dom_fill', args)).not.toThrow();

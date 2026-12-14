@@ -292,30 +292,39 @@ function screenChange(a: Screen, b: Screen) {
   if (a.stamp !== b.stamp) return '页面内容或属性变化';
 }
 
-async function captureStableFrame(binding: Binding, cropRef: string | undefined, active: () => void) {
-  const target = cropRef ? { cropRef } : {};
+async function captureScreen(
+  binding: Binding, cropRef: string | undefined, active: () => void, rawScreenshots: boolean,
+) {
+  const target = { cropRef, allowReadOnly: rawScreenshots };
   const deadline = performance.now() + 1200;
   let previous = await page<Screen>(binding, 'screen', target);
   let reason;
-  // Attaching the debugger can resize a headed window over several frames. Wait for
-  // consistent samples and always discard an image if the post-capture check fails.
+  // A changing page can still be read. Only issue coordinates when all samples
+  // agree. Masked captures must also establish that the masks cover this frame.
   for (let checks = 0, captures = 0; checks < 8 && captures < 4; checks++) {
     if (checks && performance.now() + 50 > deadline) break;
-    await new Promise(resolve => setTimeout(resolve, 50));
     active();
-    const before = await page<Screen>(binding, 'screen', target);
-    reason = screenChange(previous, before);
-    if (reason) {
+    const before = await page<Screen>(binding, 'screen', { ...target, waitForSample: true });
+    active();
+    const priorChange = screenChange(previous, before);
+    if (priorChange && !rawScreenshots) {
+      reason = priorChange;
       previous = before;
       continue;
     }
-    active();
     captures++;
     const raw = await captureFrame(binding, before);
     active();
     const after = await page<Screen>(binding, 'screen', target);
     reason = screenChange(before, after);
-    if (!reason) return { before, raw };
+    // The capture must still depict the requested viewport or control. A
+    // navigation or document replacement fails the page() checks on both sides.
+    if (!reason || (rawScreenshots && before.width === after.width && before.height === after.height &&
+        (!cropRef || JSON.stringify(before.crop) === JSON.stringify(after.crop)))) {
+      const readOnlyReason = before.readOnlyReason || after.readOnlyReason || previous.readOnlyReason ||
+        reason || priorChange;
+      return { before, raw, readOnlyReason };
+    }
     previous = after;
   }
   throw new BrowserActionError('needs_observation', '截图时' + reason + '，请重新观察或使用 DOM 控件');
@@ -356,8 +365,11 @@ async function findClickables(binding: Binding, active: () => void): Promise<Bro
   };
 }
 
-async function makeScreenshot(binding: Binding, cropRef: string | undefined, active: () => void): Promise<BrowserResult> {
-  const { before, raw } = await captureStableFrame(binding, cropRef, active);
+async function makeScreenshot(
+  binding: Binding, cropRef: string | undefined, active: () => void, rawScreenshots: boolean,
+): Promise<BrowserResult> {
+  snapshots.delete(binding.marker);
+  const { before, raw, readOnlyReason } = await captureScreen(binding, cropRef, active, rawScreenshots);
   const bytes = Uint8Array.from(atob(raw.data), (c) => c.charCodeAt(0));
   const bitmap = await createImageBitmap(new Blob([bytes], { type: 'image/jpeg' }));
   const crop = before.crop,
@@ -380,7 +392,7 @@ async function makeScreenshot(binding: Binding, cropRef: string | undefined, act
   ctx.fillStyle = '#292929';
   const sx = canvas.width / crop.w,
     sy = canvas.height / crop.h;
-  for (const r of before.masks)
+  for (const r of rawScreenshots ? [] : before.masks)
     ctx.fillRect(
       Math.floor((r.x - crop.x) * sx),
       Math.floor((r.y - crop.y) * sy),
@@ -388,7 +400,7 @@ async function makeScreenshot(binding: Binding, cropRef: string | undefined, act
       Math.ceil(r.h * sy) + 2,
     );
   let slider: Slider | undefined;
-  if (cropRef && before.controls.some((c) => c.ref === cropRef)) {
+  if (!readOnlyReason && cropRef && before.controls.some((c) => c.ref === cropRef)) {
     const k = Math.min(1, 500 / Math.max(canvas.width, canvas.height));
     const sample = new OffscreenCanvas(
       Math.max(1, Math.round(canvas.width * k)),
@@ -409,9 +421,9 @@ async function makeScreenshot(binding: Binding, cropRef: string | undefined, act
   const parts: string[] = [];
   for (let i = 0; i < data.length; i += 16384)
     parts.push(String.fromCharCode(...data.subarray(i, i + 16384)));
-  const id = crypto.randomUUID();
+  const id = readOnlyReason ? undefined : crypto.randomUUID();
   active();
-  snapshots.set(binding.marker, {
+  if (id) snapshots.set(binding.marker, {
     ...before,
     id,
     slider,
@@ -419,7 +431,7 @@ async function makeScreenshot(binding: Binding, cropRef: string | undefined, act
     imageWidth: canvas.width,
     imageHeight: canvas.height,
   });
-  const controls = before.controls
+  const controls = readOnlyReason ? [] : before.controls
     .filter((c) => !cropRef || c.ref === cropRef)
     .map((c) => ({
       ref: c.ref,
@@ -432,12 +444,15 @@ async function makeScreenshot(binding: Binding, cropRef: string | undefined, act
       },
     }));
   return {
-    summary: cropRef
+    summary: readOnlyReason
+      ? '截图可供阅读，' + readOnlyReason + '。请勿使用旧坐标，操作时请用 DOM 控件或重新截图。'
+      : cropRef
       ? '当前控件的局部截图，可用 cdp_drag_relative 从手柄拖至目标刻度'
       : '当前视口截图，坐标单位为图像像素',
     image: 'data:image/jpeg;base64,' + btoa(parts.join('')),
     data: {
-      snapshot: id,
+      ...(id ? { snapshot: id } : { readOnly: true }),
+      screenshotMode: rawScreenshots ? 'original' : 'masked',
       imageWidth: canvas.width,
       imageHeight: canvas.height,
       cropCss: crop,
@@ -593,6 +608,7 @@ export async function executeAction(
   approval?: string | null,
   signal?: AbortSignal,
   expectedRef?: string,
+  rawScreenshots = true,
 ): Promise<BrowserResult> {
   const active = () => {
     if (signal?.aborted) throw new BrowserActionError('cancelled', '任务已停止');
@@ -667,14 +683,14 @@ export async function executeAction(
     active();
     if (name === 'cdp_find_clickables') return findClickables(binding, active);
     if (takingScreenshot)
-      return makeScreenshot(binding, name === 'cdp_inspect_control' ? String(a.ref) : undefined, active);
+      return makeScreenshot(binding, name === 'cdp_inspect_control' ? String(a.ref) : undefined, active, rawScreenshots);
     if (name === 'cdp_move_slider') {
       // Canvas pixels can change without a DOM mutation; derive the actual starting point again before dispatch.
       const previous = snapshots.get(binding.marker)!;
       await page(binding, 'check', a, confirmed);
-      await makeScreenshot(binding, previous.cropRef, active);
-      const latest = snapshots.get(binding.marker)!;
-      if (latest.stamp !== previous.stamp || latest.slider?.axis !== previous.slider?.axis)
+      await makeScreenshot(binding, previous.cropRef, active, rawScreenshots);
+      const latest = snapshots.get(binding.marker);
+      if (!latest || latest.stamp !== previous.stamp || latest.slider?.axis !== previous.slider?.axis)
         throw new BrowserActionError('needs_observation', '控件位置或轨道已变化，请重新观察');
       a = normalized(binding, name, { ...args, snapshot: latest.id });
     }
