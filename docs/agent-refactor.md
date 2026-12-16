@@ -29,6 +29,17 @@
 - [Nanobrowser 的后续观察](https://github.com/nanobrowser/nanobrowser/blob/master/src/agent/completion.ts)和[助手答复持久化](https://github.com/nanobrowser/nanobrowser/blob/master/src/agent/loop.ts)
 - [browser-use 的运行状态、自评和事后评估](https://github.com/browser-use/browser-use/blob/1.0.12/browser_use/agent/views.py)
 
+## 0.6.0 的执行上下文
+
+[ExecutionContext](../extension/agent/execution-context.ts) 由每个 AgentRun 独立持有。普通步骤按发生顺序追加模型输出、对应工具结果、截图和新增状态。重复观察相同页面只追加观察编号和操作摘要。用户追加说明放在末尾。工具可用性仍由当前网页和授权状态决定。
+
+上一请求输入达到 32,000 token，或本轮累计文本超过 128 KiB、图片超过 3 张、图片编码超过 4 MiB 时，下一次调用前重建上下文。它们是触发条件，大型单次交互和用户原文仍可能超过阈值。压缩在本机完成，保留最近至多 3 组完整调用和返回、用户消息、起始页面摘录、当前观察、历史观察索引、操作摘要、提交状态、已记录的列表摘录和最新计划。压缩会改变请求前缀。工具集合变化也可能影响缓存。
+
+- `update_plan` 的 progress 和 steps 分别表示模型记录的累计发现和剩余工作。模型笔记不能授予操作权限，也不能独立证明业务结果。
+- `read_observation` 仅回读本轮存放在内存的网页文字与有限链接，不能恢复截图、旧控件或标签页。可见区域、脱敏、长度限制仍然适用。截图可能在同一轮内被重复发送。
+- [重复检测](../extension/agent/repetition.ts) 比较连续 1 至 4 次跳转形成的路径。忽略瞬时控件引用和访问序号，比较起止网页内容、控件状态和点击对象。连续两次相同给出提示，三次暂停。不同数据行和网页内容会区分处理。动态文字可能导致漏报，外观完全相同的页面也可能误判。
+- 无法继续时模型可以调用 `report_partial_result` 暂停。普通文本答复仍表示本轮对话结束，不保证每个任务事实均已核实。
+
 ## 0.5.0 的执行模型
 
 ### 1. 会话和运行

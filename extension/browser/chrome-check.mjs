@@ -178,7 +178,7 @@ try {
     const native = {
       request: async (method, params) => {
         if (method !== 'model.turn') throw new Error('Unused in this fixture');
-        const result = params.input.find((item) => item.type === 'function_call_output');
+        const result = params.input.findLast((item) => item.type === 'function_call_output');
         if (!result) return { output: [{
           type: 'function_call', name: 'dom_click', call_id: 'async-filter',
           arguments: JSON.stringify({ ref, waitForText: ['consumer-', '暂无结果', '无权限'] }),
@@ -211,7 +211,7 @@ try {
     const feedback = [];
     const native = { request: async (_method, params) => {
       round++;
-      if (round % 3 === 0) feedback.push(JSON.parse(params.input.find(i => i.type === 'function_call_output').output));
+      if (round % 3 === 0) feedback.push(JSON.parse(params.input.findLast(i => i.type === 'function_call_output').output));
       let name = 'dom_observe', args = {};
       if (round === 10) {
         name = 'dom_click';
@@ -219,7 +219,7 @@ try {
       } else if (round % 3 === 1) {
         name = 'cdp_screenshot';
       } else if (round % 3 === 2) {
-        const output = params.input.find(item => item.type === 'function_call_output');
+        const output = params.input.findLast(item => item.type === 'function_call_output');
         const shot = JSON.parse(output.output).data;
         name = 'cdp_click';
         args = { snapshot: shot.snapshot,
@@ -312,8 +312,8 @@ try {
             type: 'function_call', name: 'dom_click', call_id: 'topic-detail',
             arguments: JSON.stringify({ ref, waitForText: ['consumer-popup'] }),
           }] };
-          sawDetail = params.input[0].content.includes('consumer-popup') &&
-            params.input[0].content.includes('/topic/detail');
+          sawDetail = params.input.some(item => typeof item.content === 'string' &&
+            item.content.includes('consumer-popup') && item.content.includes('/topic/detail'));
           return { output: [{ type: 'message', content: [{ type: 'output_text', text: '已读取消费组' }] }] };
         },
       };

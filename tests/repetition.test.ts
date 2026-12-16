@@ -95,3 +95,18 @@ describe('same operation and observable progress', () => {
     expect(detector.hasBlock).toBe(false);
   });
 });
+
+it('recognizes repeated round trips across fresh refs but distinguishes changed results, rows and new goals', () => {
+  const detector = new RepetitionDetector();
+  const visit = (name: string, n: number) => ({
+    ...page(name), pageVisit: n, controls: [{ ...page(name).controls[0]!, ref: 'new-' + n }],
+  });
+  const hop = (n: number, item = 'A') => detector.navigation(
+    visit(n % 2 ? '列表' : item, n), visit(n % 2 ? item : '列表', n + 1));
+  expect([1,2,3,4,5,6].map(n => hop(n))).toEqual([1,1,1,2,2,3]);
+  detector.resetRoutes();
+  expect(hop(7)).toBe(1);
+  expect(hop(8)).toBe(1);
+  expect(hop(9, 'B')).toBe(1);
+  expect(detector.navigation(page('列表'), page('A'), { ref: '1', rowHint: 'C' })).toBe(1);
+});

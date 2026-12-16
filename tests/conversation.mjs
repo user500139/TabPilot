@@ -16,7 +16,7 @@ function installFixture() {
       .filter(part => part.type === 'input_image');
     const url = images[0]?.image_url;
     if (images.length !== 1 || !url?.startsWith('data:image/')) throw Error('Missing screenshot');
-    const data = JSON.parse(input.find(i => i.type === 'function_call_output').output).data;
+    const data = JSON.parse(input.findLast(i => i.type === 'function_call_output').output).data;
     if (expectReadOnly && (!data.readOnly || data.snapshot)) throw Error('Dynamic frame gave coordinates');
     const bytes = Uint8Array.from(atob(url.split(',')[1]), c => c.charCodeAt(0));
     const bitmap = await createImageBitmap(new Blob([bytes]));
@@ -43,7 +43,8 @@ function installFixture() {
         try {
           if (method !== 'model.turn') throw Error('Unexpected method ' + method);
           const tools = params.tools.map(t => t.name);
-          const input = params.input[0].content;
+          const input = params.input.filter(i => i.role === 'user' && typeof i.content === 'string')
+            .map(i => i.content).join('\n');
           fixture.requests.push({ tools, input });
           const command = fixture.queue.shift();
           if (!command) throw Error('Unexpected request #' + fixture.requests.length);

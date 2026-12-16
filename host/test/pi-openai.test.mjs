@@ -199,3 +199,23 @@ test('cancelling a cloud turn aborts its in-flight fetch', { timeout: 5_000 }, a
   await assert.rejects(turn(turnParams, controller.signal));
   assert.equal(transportAborted, true);
 });
+
+test('Responses retains a stable input prefix across several page and tool exchanges', async t => {
+  const toolTurn = n => events([{
+    id: 'fc_' + n, type: 'function_call', call_id: 'call_' + n, name: 'lookup',
+    arguments: JSON.stringify({ id: String(n) }), status: 'completed',
+  }]);
+  const requests = mockResponses(t, toolTurn(1), toolTurn(2), events([answer('OK')]));
+  const messages = [...input];
+  for (const n of [1, 2]) {
+    const reply = await turn({ ...turnParams, input: messages });
+    messages.push(...reply.output,
+      { type: 'function_call_output', call_id: 'call_' + n, output: 'found ' + n },
+      { role: 'user', content: 'observation ' + n });
+  }
+  await turn({ ...turnParams, input: messages });
+  const previous = requests[1].body.input;
+  const last = requests[2].body.input;
+  assert.deepEqual(last.slice(0, previous.length), previous);
+  assert.deepEqual(last.filter(i => i.type === 'function_call_output').map(i => i.call_id), ['call_1', 'call_2']);
+});

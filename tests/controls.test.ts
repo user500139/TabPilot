@@ -112,7 +112,7 @@ describe('agent stop, interruption and submission delivery', () => {
     expect(replies[0]?.text).toContain('search_history × 50');
   });
 
-  it('remembers a failed click and its target after a later tool result replaces the replay', async () => {
+  it('remembers a failed click and its target after a later tool result is appended', async () => {
     const covered = { text: '任务', controls: [{ ref: 'submit', label: '目标按钮', blocked: true }] };
     transport.observe.mockResolvedValue(covered);
     transport.prepare.mockRejectedValueOnce(Object.assign(new Error('控件中心被遮挡'), { code: 'needs_observation' }));
@@ -125,7 +125,7 @@ describe('agent stop, interruption and submission delivery', () => {
     ];
     const prompts: string[] = [];
     const { run } = await start(async ({ input }) => {
-      prompts.push(input[0]?.content ?? '');
+      prompts.push(input.map(m => m.content).join('\n'));
       return decisions.shift();
     });
     for (let i = 0; i < 3; i++) await run.step();
@@ -371,7 +371,7 @@ describe('agent stop, interruption and submission delivery', () => {
   it('keeps optional planning local and ends a clarification without a web action or review', async () => {
     const respond = vi.fn().mockResolvedValueOnce(toolCall('plan', 'update_plan', { steps: ['核对信息', '填写'] }))
       .mockImplementationOnce(async ({ input }) => {
-        expect(input[0].content).toContain('核对信息');
+        expect(JSON.stringify(input.find(m => m.type === 'function_call_output'))).toContain('核对信息');
         return answer('先告诉我日期好吗？');
       });
     const { run, task } = await start(respond, '帮我报名', { reviewAnswers: true });
@@ -427,7 +427,7 @@ describe('agent stop, interruption and submission delivery', () => {
     await step;
     await run.step();
     expect(transport.execute).not.toHaveBeenCalled();
-    expect(respond.mock.calls[1][0].input[0].content).toContain('先不用点击');
+    expect(respond.mock.calls[1][0].input.at(-1).content).toContain('先不用点击');
     expect((await db.listActions(task.id))[0].status).toBe('rejected');
     expect((await db.listMessages(task.conversationId)).map(m => m.role)).toEqual(['user','user','assistant']);
   });
@@ -562,5 +562,73 @@ describe('agent stop, interruption and submission delivery', () => {
     } finally {
       await secondWorker.close();
     }
+  });
+});
+
+describe('multi-page work within one run', () => {
+  beforeEach(() => {
+    vi.resetAllMocks();
+    transport.prepare.mockResolvedValue({ confirmation: null });
+  });
+
+  const rows = ['杏花杯', '茉莉壶', '海棠碟'].map((label, i) => ({ label, value: '', url: 'http://localhost/' + i }));
+  function view(visit: number) {
+    const list = visit % 2 === 0;
+    return {
+      url: list ? 'http://localhost/list' : rows[0].url, pageVisit: visit, title: '目录',
+      text: list ? rows.map(r => r.label).join('\n') : '杏花杯 / 仓位 720',
+      rows: list ? rows : [],
+      controls: [{ role: 'link', ref: 'go' + visit, label: list ? '杏花杯' : '返回清单' }],
+    };
+  }
+  function fixture() {
+    let visit = 0;
+    transport.observe.mockImplementation(async () => view(visit));
+    transport.execute.mockImplementation(async (_, name) => {
+      if (name === 'dom_observe') return { summary: '已观察当前文档', data: view(visit) };
+      visit++;
+      return { summary: '已点击' };
+    });
+  }
+
+  it.each([false, true])('keeps the starting list after navigation and compaction, explicit save %s', async save => {
+    fixture();
+    const calls = [
+      toolCall('read', 'dom_observe'),
+      ...(save ? [toolCall('list', 'record_result_list', { items: rows })] : []),
+      toolCall('go', 'dom_click', { ref: 'go0' }),
+      toolCall('detail', 'dom_observe'),
+      toolCall('plan', 'update_plan', { steps: ['查剩余两项'], progress: '第一项 720' }),
+      toolCall('old', 'read_observation', { observationId: 1 }),
+      answer('需要继续核对'),
+    ];
+    const inputs: string[] = [];
+    const { run, task } = await start(async ({ input }) => {
+      inputs.push(JSON.stringify(input));
+      const command = calls.shift()!;
+      return { ...command, usage: { input_tokens: calls.length === 2 ? 36000 : 300 } };
+    }, '核对前三项');
+    while (calls.length && !run.done) await run.step();
+    expect(inputs.at(-3)).toContain('茉莉壶');
+    expect(inputs.at(-2)).toContain('已压缩');
+    expect(inputs.at(-2)).toContain('海棠碟');
+    expect(inputs.at(-2)).toContain('第一项 720');
+    expect(inputs.at(-1)).toContain('仓位 720');
+    expect((await db.listActions(task.id)).at(-1)).toMatchObject({ tool: 'read_observation', status: 'succeeded' });
+    expect(transport.execute).toHaveBeenCalledTimes(3);
+  });
+
+  it('warns then pauses identical trips despite fresh page refs and intervening observations', async () => {
+    fixture();
+    let n = 0;
+    const { run, task } = await start(async () => {
+      const id = String(n++);
+      return n % 2 ? toolCall(id, 'dom_click', { ref: 'go' + (n - 1) / 2 }) : toolCall(id, 'dom_observe');
+    }, '核对前三项');
+    for (let i = 0; i < 15 && !run.done; i++) await run.step();
+    expect((await db.getRun(task.id))?.status).toBe('paused');
+    const clicks = (await db.listActions(task.id)).filter(a => a.tool === 'dom_click');
+    expect(clicks).toHaveLength(6);
+    expect(clicks[3].result?.summary).toContain('重复跳转');
   });
 });

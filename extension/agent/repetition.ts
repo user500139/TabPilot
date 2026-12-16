@@ -45,6 +45,27 @@ export class RepetitionDetector {
   private points = new Map<string, Point[]>();
   private recentReads: { round: number; key: string; result: string }[] = [];
 
+  private routes: string[] = [];
+
+  resetRoutes() { this.routes = []; }
+
+  // Ignore transient document IDs, refs and pageVisit. Distinguish different
+  // records, tabs, form values and changing results even on the same SPA route.
+  navigation(before: PageObservation, after: PageObservation, target?: ClickTarget) {
+    const identity = (page: PageObservation) => [
+      page.url, page.title, page.text, page.scrollY,
+      page.controls.map(c => [c.label, c.rowHint, c.href, c.selected, c.expanded, c.value]),
+    ];
+    this.routes.push(JSON.stringify([identity(before), target?.label, target?.rowHint, identity(after)]));
+    this.routes = this.routes.slice(-12);
+    for (let length = 1; length <= 4; length++) {
+      const last = this.routes.slice(-length);
+      const matches = (offset: number) => last.every((key, i) => key === this.routes.at(i - length * offset));
+      if (matches(2)) return matches(3) ? 3 : 2;
+    }
+    return 1;
+  }
+
   // Repeated identical reads may be legitimate polling. In a 20-round window
   // they produce a recovery hint, while writes with a missed expectation can be blocked.
   unchangedRead(round: number, key: string, observation: PageObservation) {

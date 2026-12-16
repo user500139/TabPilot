@@ -1,6 +1,7 @@
 import { historyStore as db } from '../history';
 import { eventKey, RepetitionDetector, type Operation, type Progress } from './repetition';
 import type { Run, RunStatus } from '../history/types';
+import { ExecutionContext } from './execution-context';
 import { Dialogue } from './dialogue';
 import { Outcomes } from './outcomes';
 import { browserTools, isWriteTool, type PageObservation, type ClickTarget, type ClickReceipt, type Binding } from '../browser';
@@ -11,6 +12,7 @@ import {
   checkedList,
   decision,
   historyTools,
+  observationTool,
   planTool,
   listTool,
   partialResultTool,
@@ -71,12 +73,11 @@ function pageForPrompt(observation: PageObservation, goal: string) {
   return compact(preview, limit);
 }
 
-// Keeps only the most recent protocol exchange in memory. The durable transcript,
-// decisions, ordered results and incremental summaries reconstruct earlier context.
 export class AgentRun {
   private rounds = 0;
   private readonly deadline = Date.now() + 300_000;
-  private replay: WireItem[] = [];
+  private context = new ExecutionContext();
+  private progressNote = '';
   private evidence = '';
   private page = '';
   private rows = new Map<string, { label: string; value: string; url: string }>();
@@ -126,6 +127,7 @@ export class AgentRun {
       throw new Error('当前正在确认或结束，请稍后再发送。');
     this.browser.interruptActivation();
     await this.dialogue.steer(text);
+    this.repetition.resetRoutes();
     this.browser.rememberUrls(text);
     this.note({ type: 'refresh' });
     return true;
@@ -174,10 +176,12 @@ export class AgentRun {
     for (const evidence of this.repetition.observe(this.pageScope(observation), observation))
       this.trace.push('后续观察已核实先前操作的进展：' + evidence);
     this.currentObservation = observation;
+    const id = this.context.observe(observation);
     this.page = pageForPrompt(observation, this.dialogue.text);
     this.evidence = (this.evidence + '\n' + this.page).slice(-80000);
     for (const item of observation.rows || []) this.rows.set(item.url, item);
     for (const control of observation.controls || []) if (control.href) this.browser.remember(control.href);
+    return id;
   }
   private async refreshPage() {
     this.rememberObservation(await this.browser.read());
@@ -208,16 +212,7 @@ export class AgentRun {
     });
   }
   private feedback(call: Call, result: unknown, image?: string) {
-    this.replay = [
-      ...call.output.filter((item) => item.type === 'function_call' || item.type === 'reasoning'),
-      { type: 'function_call_output', call_id: call.id, output: compact(result, 16000) },
-    ];
-    if (image)
-      this.replay.push({
-        type: 'message',
-        role: 'user',
-        content: [{ type: 'input_image', image_url: image, detail: 'high' }],
-      });
+    this.context.exchange(call.id, call.output, compact(result, 16000), image);
   }
   private async superseded(call: Call) {
     if (!this.dialogue.changed) return false;
@@ -239,6 +234,7 @@ export class AgentRun {
     let data: unknown;
     let summary = name;
     let attempted = false;
+    let cycle = 0;
     let progress: Progress | undefined;
     let receipt: ClickReceipt | undefined;
     const click = call.clickTarget;
@@ -257,6 +253,11 @@ export class AgentRun {
         const messages = await db.readHistory(this.record.conversationId, args.message_ids, 1);
         for (const msg of messages) this.browser.rememberUrls(msg.text + ' ' + JSON.stringify(msg.data));
         data = messages;
+      } else if (name === observationTool.name) {
+        data = this.context.read(args.observationId);
+        // A recovered list can be recorded even after the rolling evidence window has moved on.
+        this.evidence = (this.evidence + '\n' + compact(data, 16000)).slice(-80000);
+        summary = '已回读历史观察 ' + args.observationId + '，当前页面未改变';
       } else if (name === assessmentTool.name) {
         data = await this.outcomes.assess(args);
         summary = '已记录模型对操作结果的判断';
@@ -264,8 +265,13 @@ export class AgentRun {
         if (!Array.isArray(args.steps) || args.steps.length > 12 ||
             !args.steps.every(item => typeof item === 'string' && item.trim() && item.length <= 300))
           throw new Error('请提供至多 12 个简短步骤');
+        if (args.progress !== undefined) {
+          if (typeof args.progress !== 'string' || args.progress.length > 3000)
+            throw new Error('进度笔记最多 3000 字符');
+          this.progressNote = args.progress;
+        }
         this.plan = args.steps;
-        data = this.plan;
+        data = { steps: this.plan, progress: this.progressNote };
         summary = '更新了本轮计划，剩余 ' + this.plan.length + ' 步';
         this.note({ type: 'progress', detail: this.plan[0] || '已完成计划', round: this.rounds });
       } else if (name === 'record_result_list') {
@@ -289,7 +295,9 @@ export class AgentRun {
         if (submissionKey) summary = '已派发一次，请根据后续观察判断实际结果。';
         if (name === 'dom_observe' || name === 'cdp_find_clickables') {
           const observation = data as PageObservation;
-          this.rememberObservation(observation);
+          const observationId = this.rememberObservation(observation);
+          // The current observation is appended once as a state update.
+          data = { observationId, note: '页面相同时沿用最近一次网页观察' };
           const { count, warning } = this.repetition.unchangedRead(this.rounds, eventKey(this.pageScope(), name, args), observation);
           if (warning) summary += `；近 20 轮已读到相同结果 ${count} 次，请核查操作目标或换一种方式`;
         }
@@ -301,6 +309,9 @@ export class AgentRun {
               ? this.repetition.afterWrite(call.operation, this.currentObservation, observation, status, expected, this.rounds)
               : { outcome: 'navigated' };
           }
+          if (progress?.outcome === 'navigated' && this.currentObservation)
+            cycle = this.repetition.navigation(this.currentObservation, observation, click);
+          else this.repetition.resetRoutes();
           const pageChanged = this.currentObservation
             ? JSON.stringify(this.currentObservation) !== JSON.stringify(observation)
             : undefined;
@@ -346,6 +357,8 @@ export class AgentRun {
       } else if (progress?.warning) {
         summary += '；该操作多次得到相同页面观察，请核查目标或换一种方式';
       }
+      if (cycle >= 2)
+        summary += '；检测到重复跳转，未见新结果。请回读原列表并切换到其他对象或入口';
       const saved = await db.markAction(this.record.id, id, 'succeeded', {
         summary, ...(click && { target: target() }), ...(progress && { progress, targetRef: call.operation?.ref }),
       });
@@ -356,6 +369,8 @@ export class AgentRun {
       if (call.operation) this.repetition.succeeded(call.operation.key);
       this.feedback(call, { summary, actionId, target: click && { ...target(), rowHint: click.rowHint }, data, progress }, image);
       this.trace.push(name + '：' + summary.slice(0, 250));
+      if (cycle >= 3 && !this.dialogue.changed)
+        return this.finishWithProgress('同一路径连续重复 3 次且网页观察相同，已暂停跳转');
     } catch (error) {
       const code = codeOf(error);
       const message = errorText(error);
@@ -454,31 +469,26 @@ export class AgentRun {
       ...historyTools,
       planTool,
       ...available,
-      ...(this.page ? [listTool] : []),
+      ...(this.page ? [listTool, observationTool] : []),
       ...(this.outcomes.canAssess ? [assessmentTool] : []),
-      ...(this.repetition.hasBlock || this.rounds === MAX_ROUNDS ? [partialResultTool] : []),
+      ...(this.browser.used || this.repetition.hasBlock || this.rounds === MAX_ROUNDS ? [partialResultTool] : []),
     ].filter(tool =>
       Object.keys(tool.parameters.properties).length > 0 || !this.repetition.blocked(keyFor(tool.name, {})));
-    const context = [
-      '本地对话记录', this.history,
-      '本轮操作摘要', ...this.trace,
-      '对外操作记录（dispatch 只表示工具执行状态，outcome 是模型判断）', compact(this.outcomes.describe()),
-      ...(this.plan.length ? ['本轮待办', compact(this.plan)] : []),
-      '最近一次网页观察', this.page || (this.target ? '尚未读取。需要网页时调用 dom_observe。' : '无可操作网页'),
-      '用户本轮消息', this.dialogue.text,
-      ...(this.rounds >= MAX_ROUNDS - 2 ? [
-        `此步之后还可调用模型 ${MAX_ROUNDS - this.rounds} 次。请及时答复或交代进展。`,
-      ] : []),
-    ].join('\n');
+    const state = {
+      history: this.history, user: this.dialogue.text, trace: this.trace, page: this.page,
+      outcomes: compact(this.outcomes.describe()), plan: this.plan, progress: this.progressNote,
+      list: this.lastList ? compact(this.lastList, 16000) : '', remaining: MAX_ROUNDS - this.rounds,
+    };
     this.note({ type: 'progress', detail: '正在判断下一步', round: this.rounds });
     if (this.dialogue.changed) return;
-    const turn = await this.dialogue.sample([{ role: 'user', content: context }, ...this.replay], tools);
+    const turn = await this.dialogue.sample(this.context.input(state), tools);
     this.check();
     if (!turn || this.dialogue.changed) return;
+    this.context.usage(turn.usage?.input_tokens);
     const choice = decision(turn.output);
     if (choice.kind === 'answer') {
       const answer = this.preferences.reviewAnswers && this.browser.used
-        ? await this.dialogue.review(choice.text, context, this.deadline) : choice.text;
+        ? await this.dialogue.review(choice.text, this.context.review(state), this.deadline) : choice.text;
       // The original answer arrived within budget. A late review must not erase it.
       if (this.revoked || this.dialogue.changed) return;
       this.accepting = false;
@@ -510,7 +520,7 @@ export class AgentRun {
     if (!valid || (!blocked && !tools.some((tool) => tool.name === call.name))) {
       this.lastFailure = `第 ${this.rounds} 轮失败：${call.name} · 未知工具或参数无效`;
       this.trace.push(this.lastFailure);
-      this.feedback(call, { error: '未知工具或参数无效' });
+      if (valid) this.feedback(call, { error: '未知工具或参数无效' });
       return;
     }
     if (call.name === partialResultTool.name) {
