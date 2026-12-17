@@ -1,5 +1,11 @@
 # Tab Pilot 验收记录
 
+## v0.6.3 · 2026 年 12 月 17 日 · 跨轮网页状态
+
+- `npm run typecheck`、`npm run build`、`npm test`（76 项）和 `npm run test:host`（27 项）通过。覆盖 Pi 请求上限、停止、确认、追加说明、防重复提交、压缩和旧记录兼容。
+- [观察测试](../tests/observations.test.ts) 连续返回文字相同、开关不同的两次观察，检查本轮回读、答复复核、Host 重启后追问及历史操作。保留状态、行、滚动位置和截断标记，过滤临时控件引用、表单值与选项内部值。另检查传给 v0.6.2 本机组件的兼容字段只包含升级提示。
+- Chromium 145.0.7632.6 的 `npm run test:browser`、`npm run test:conversation` 通过。[侧栏测试](../tests/conversation.mjs) 在清空原网页后追问，检查模型输入里的原生控件、ARIA 状态和第 46 项的选中标签，确认追问期间未执行网页工具。使用临时配置、本地页面和脚本模拟的模型回复，验证输入和工具执行链路。
+
 ## v0.6.2 · 2026 年 12 月 17 日 · 敏感字段与跨轮链接
 
 - 本地构建通过 `npm run typecheck`、`npm test`（75 项）、`npm run test:host`（27 项）和 `npm run build`。

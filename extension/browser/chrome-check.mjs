@@ -48,7 +48,7 @@ try {
   await writeFile(
     join(dir, 'entry.ts'),
     `import * as api from ${JSON.stringify(join(here, 'index.ts'))};
-     import { AgentRun } from ${JSON.stringify(join(here, '../agent/run.ts'))};
+     import { PiTurn } from ${JSON.stringify(join(here, '../agent/turn.ts'))};
      import { historyStore } from ${JSON.stringify(join(here, '../history/index.ts'))};
      const client = { async request(method,params) {
        const response = await fetch(${JSON.stringify(bridge.url)}, {method:'POST',body:JSON.stringify({method,params})}).then(r=>r.json());
@@ -56,13 +56,13 @@ try {
        return response.result;
      }};
      historyStore.connect(client);
-     class Adapter extends AgentRun {
+     class Adapter extends PiTurn {
        constructor(task,binding,native,note) {
          globalThis.sample = native.request;
          super(task,binding,client,note);
        }
      }
-     Object.assign(globalThis, { api, AgentRun: Adapter, historyStore });`,
+     Object.assign(globalThis, { api, PiTurn: Adapter, historyStore });`,
   );
   await build({
     configFile: false,
@@ -208,7 +208,7 @@ try {
         return { text: 'consumer-a' };
       },
     };
-    const run = new AgentRun(task, binding, native, () => {});
+    const run = new PiTurn(task, binding, native, () => {});
     await run.step();
     await run.step();
     return { feedback, actions: (await historyStore.listActions(task.id)).map((action) => action.tool) };
@@ -257,7 +257,7 @@ try {
         args = { externalEffect: false, confirmBeforeAction: false, waitForText: [], ...args };
       return { id: 'attempt-' + round, name, args };
     } };
-    const run = new AgentRun(task, binding, native, () => {});
+    const run = new PiTurn(task, binding, native, () => {});
     for (let i = 0; i < 11 && !run.done; i++) await run.step();
     return { task: await historyStore.getRun(task.id), actions: await historyStore.listActions(task.id), feedback };
   }, { binding, position, filter });
@@ -293,7 +293,7 @@ try {
         return { text: '延迟列表已可见' };
       return { id: 'late-' + round, name: 'dom_click', args: { externalEffect: false, confirmBeforeAction: false, ref: filter, waitForText: ['延迟列表已可见'] } };
     } };
-    const run = new AgentRun(task, binding, native, () => {});
+    const run = new PiTurn(task, binding, native, () => {});
     for (let i = 0; i < 3; i++) await run.step();
     return { task: await historyStore.getRun(task.id), actions: await historyStore.listActions(task.id) };
   }, { binding, filter });
@@ -344,7 +344,7 @@ try {
           return { text: '已读取消费组' };
         },
       };
-      const run = new AgentRun(task, binding, native, () => {});
+      const run = new PiTurn(task, binding, native, () => {});
       await run.step();
       await run.step();
       return { task: await historyStore.getRun(task.id), target: run.target, sawDetail, turns, actions: await historyStore.listActions(task.id) };

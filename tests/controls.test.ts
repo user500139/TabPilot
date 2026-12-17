@@ -1,6 +1,6 @@
 import { respondWith, reopen, native } from './pi-harness';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { AgentRun } from '../extension/agent/run';
+import { PiTurn } from '../extension/agent/turn';
 import { HistoryStore, historyStore as db } from '../extension/history';
 import { isWriteTool, type Binding } from '../extension/browser';
 import * as writes from '../extension/browser/write-observation';
@@ -40,7 +40,7 @@ async function start(model: (params: { input: { content?: string }[]; tools: { n
   const task = await db.startRun(conversation.id, goal);
   await db.updateRun(task.id, { tabId: binding.tabId });
   respondWith(model);
-  return { task, run: new AgentRun(task, binding, native, () => {}, preferences) };
+  return { task, run: new PiTurn(task, binding, native, () => {}, preferences) };
 }
 
 describe('agent stop, interruption and submission delivery', () => {
@@ -133,7 +133,7 @@ describe('agent stop, interruption and submission delivery', () => {
     expect(messages.find(m => m.role === 'tool')?.text).toContain('候选');
     const next = await db.startRun(task.conversationId, '刚才为什么停了？');
     const request = vi.fn(async () => answer('下载链接的按键操作被拦截了。'));
-    const followUp = new AgentRun(next, undefined, respondWith(request), () => {});
+    const followUp = new PiTurn(next, undefined, respondWith(request), () => {});
     await followUp.step();
     const prompt = JSON.stringify(request.mock.calls);
     for (const fact of ['cdp_key', 'Enter', '下载详情', '下载链接不可激活', '执行已暂停'])
@@ -157,14 +157,14 @@ describe('agent stop, interruption and submission delivery', () => {
     transport.observe.mockResolvedValue({ ...nextPage, url: href, text: '详情' });
     const first = await db.startRun((await db.createConversation()).id, '查商品');
     const choices = [toolCall('list', 'dom_observe'), answer('第三件已找到')];
-    const initial = new AgentRun(first, target, respondWith(async () => choices.shift()), () => {});
+    const initial = new PiTurn(first, target, respondWith(async () => choices.shift()), () => {});
     await initial.step();
     await initial.step();
     reopen();
     const next = await db.startRun(first.conversationId, '打开第三件详情');
     const follow = [toolCall('bind', 'dom_observe'), toolCall('go', 'dom_navigate', { url: href }), answer('已打开')];
     const model = vi.fn(async () => follow.shift());
-    const agent = new AgentRun(next, target, respondWith(model), () => {});
+    const agent = new PiTurn(next, target, respondWith(model), () => {});
     expect(await db.hasObservedUrl(next.id, href)).toBe(false); // no new page lease yet
     await agent.step();
     expect(await db.hasObservedUrl(next.id, catalog.url)).toBe(true);
@@ -194,7 +194,7 @@ describe('agent stop, interruption and submission delivery', () => {
       answer('已打开'),
     ];
     transport.prepare.mockResolvedValue({ confirmation: null });
-    const agent = new AgentRun(next, binding, respondWith(async () => calls.shift()), () => {});
+    const agent = new PiTurn(next, binding, respondWith(async () => calls.shift()), () => {});
     for (let i = 0; i < 4; i++) await agent.step();
     expect(await db.listActions(next.id)).toMatchObject([
       { tool: 'read_history', status: 'succeeded' },
@@ -691,6 +691,23 @@ describe('multi-page work within one run', () => {
     expect(inputs.at(-1)).toContain('仓位 720');
     expect((await db.listActions(task.id)).at(-1)).toMatchObject({ tool: 'read_observation', status: 'succeeded' });
     expect(transport.execute).toHaveBeenCalledTimes(3);
+  });
+
+  it('validates a list after navigation against the original Pi observation', async () => {
+    fixture();
+    const calls = [
+      toolCall('read', 'dom_observe'),
+      toolCall('go', 'dom_click', { ref: 'go0' }),
+      toolCall('list', 'record_result_list', { items: rows }),
+      toolCall('bad', 'record_result_list', { items: [{ label: 'go0', value: '', url: '' }] }),
+      answer('已记录'),
+    ];
+    const { run, task } = await start(async () => calls.shift());
+    await run.drive();
+    expect((await db.listActions(task.id)).slice(-2)).toMatchObject([
+      { callId: 'list', status: 'succeeded' }, { callId: 'bad', status: 'failed' },
+    ]);
+    expect(transport.execute).toHaveBeenCalledTimes(2);
   });
 
   it('warns and lets the model respond after identical trips despite fresh page refs and intervening observations', async () => {

@@ -27,7 +27,7 @@ function matchingLines(page: PageObservation, text: string) {
 
 function controlState(page: PageObservation, ref?: string) {
   const control = ref && page.controls.find(item => item.ref === ref);
-  return control ? [control.selected, control.expanded, control.value] : undefined;
+  return control ? [control.checked, control.pressed, control.selected, control.expanded, control.value] : undefined;
 }
 
 function observedProgress(op: Operation, before: PageObservation, after: PageObservation) {
@@ -58,7 +58,7 @@ export class RepetitionDetector {
   navigation(before: PageObservation, after: PageObservation, target?: ClickTarget) {
     const identity = (page: PageObservation) => [
       page.url, page.title, page.text, page.scrollY, page.scrollAreas?.map(a => [a.label, a.top, a.max]),
-      page.controls.map(c => [c.label, c.rowHint, c.href, c.selected, c.expanded, c.value]),
+      page.controls.map(c => [c.label, c.rowHint, c.href, c.checked, c.pressed, c.selected, c.expanded, c.value]),
     ];
     this.routes.push(JSON.stringify([identity(before), target?.label, target?.rowHint, identity(after)]));
     this.routes = this.routes.slice(-12);

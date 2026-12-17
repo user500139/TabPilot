@@ -1,7 +1,7 @@
 import { defineBackground } from 'wxt/utils/define-background';
 import { bindTab, connectPlaywright, pageRevision, playwrightReady, releaseBrowser, releasePlaywright } from '../browser';
 import { historyStore as db } from '../history';
-import { AgentRun, type Binding } from '../agent/run';
+import { PiTurn, type Binding } from '../agent/turn';
 import { NativeClient } from '../native';
 import { readPreferences } from '../preferences';
 
@@ -19,7 +19,7 @@ export default defineBackground(() => {
     if (!piProfile) await chrome.storage.local.set({ piProfile: native.profile });
   });
   const panels = new Set<chrome.runtime.Port>();
-  const runs = new Set<AgentRun>();
+  const runs = new Set<PiTurn>();
   // Only an explicit Playwright connection needs to keep a page binding between runs.
   const bridges = new Map<number, Binding>();
   function pageOrigin(tab?: chrome.tabs.Tab) {
@@ -76,7 +76,7 @@ export default defineBackground(() => {
       return;
     }
     panels.add(port);
-    let run: AgentRun | undefined;
+    let run: PiTurn | undefined;
     let windowId: number | undefined;
     let starting = false;
     let pendingBridge: Binding | undefined;
@@ -162,7 +162,7 @@ export default defineBackground(() => {
               },
             } : undefined;
             const record = await db.startRun(cid, input);
-            run = new AgentRun(record, target, native, send, preferences);
+            run = new PiTurn(record, target, native, send, preferences);
             if (!panels.has(port)) await run.stop(true);
             else runs.add(run);
             return { runId: record.id, conversationId: cid };
@@ -186,6 +186,7 @@ export default defineBackground(() => {
           } finally {
             if (current.done) {
               runs.delete(current);
+              if (run === current) run = undefined;
               send({ type: 'tabChanged' });
             }
           }

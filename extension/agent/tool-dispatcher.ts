@@ -1,15 +1,11 @@
-import { historyStore as db, type Run, type RunStatus } from '../history';
+import { historyStore as db, type Run, type RunStatus, type ObservedPage } from '../history';
 import { readOperations } from '../history/operations';
 import { eventKey, RepetitionDetector, type Operation, type Progress } from './repetition';
-import { Observations } from './observations';
 import { Outcomes } from './outcomes';
-import { browserTools, isWriteTool, type PageObservation, type ClickTarget, type ClickReceipt, type ScrollReceipt, type Binding } from '../browser';
-import { BrowserSession, authorization, type Authorization, type BrowserTarget } from './browser-session';
-import { NativeClient } from '../native';
-import type { Preferences } from '../preferences';
+import { browserTools, isWriteTool, type PageObservation, type ClickTarget, type ClickReceipt, type ScrollReceipt } from '../browser';
+import { BrowserSession, authorization, type Authorization } from './browser-session';
 import {
-  checkedList,
-  instructions,
+  parseList,
   historyTools,
   observationTool,
   planTool,
@@ -18,7 +14,6 @@ import {
   assessmentTool,
 } from './protocol';
 
-export type { Binding } from '../browser';
 type Call = {
   id: string;
   name: string;
@@ -29,150 +24,73 @@ type Call = {
   revision: number;
 };
 type Pending = { call: Call } & Authorization;
-type Note = (event: Record<string, unknown>) => void;
-const MAX_ROUNDS = 50;
+export type Note = (event: Record<string, unknown>) => void;
 const browserToolNames = new Set(browserTools.map((tool) => tool.name));
 
-function errorText(error: unknown) {
+export function errorText(error: unknown) {
   return error instanceof Error ? error.message : String(error);
 }
 function codeOf(error: unknown) {
   return (error as { code?: string })?.code;
 }
-function compact(value: unknown, limit = 12000) {
-  const text = JSON.stringify(value) ?? '';
-  return text.length > limit ? text.slice(0, limit) + ' …（已截短）' : text;
-}
 
-function pageForPrompt(observation: PageObservation, goal: string) {
-  const limit = 20000;
-  const full = JSON.stringify(observation);
-  if (full.length <= limit) return full;
-  // Custom controls follow native controls in the observation. Reserve room for
-  // the requested record before a long list of unrelated buttons fills the budget.
-  const { controls, rows, ...page } = observation;
-  const relevant = (control: PageObservation['controls'][number]) =>
-    [control.label, ...(control.rowHint?.split(' · ') ?? [])].some(s => s.length > 1 && goal.includes(s));
-  const ranked = [...controls].sort((a, b) => Number(relevant(b)) - Number(relevant(a)));
-  const preview: PageObservation = { ...page, truncated: true, controls: [], rows: [] };
-  let remaining = limit - JSON.stringify(preview).length;
-  for (const item of ranked) {
-    const size = JSON.stringify(item).length + 1;
-    if (size > remaining) continue;
-    preview.controls.push(item);
-    remaining -= size;
-  }
-  for (const row of rows ?? []) {
-    const size = JSON.stringify(row).length + 1;
-    if (size > remaining) break;
-    preview.rows!.push(row);
-    remaining -= size;
-  }
-  return JSON.stringify(preview);
-}
+export const schemas = [...historyTools, planTool, ...browserTools, listTool, observationTool, assessmentTool, partialResultTool];
+export type ToolRequest = Pick<Call, 'id' | 'name' | 'args' | 'revision'> & { type: 'tool'; round: number };
 
-export class AgentRun {
-  private rounds = 0;
-  private readonly deadline = Date.now() + 300_000;
-  private observations = new Observations();
-  private progressNote = '';
-  private evidence = '';
-  private page = '';
-  private rows = new Map<string, { label: string; value: string; url: string }>();
-  private browser: BrowserSession;
-  private plan: string[] = [];
-  private started = false;
-  private revision = 0;
-  private text: string;
-  private receipt?: { id: string; text: string; history: string; image?: string; error: boolean };
-  private additions: string[] = [];
-  private outcomes: Outcomes;
-  private accepting = true;
+// Only holds the active browser observation and guards needed to dispatch a Pi tool.
+// Previous pages and optional model notes live in the Pi conversation.
+export class ToolDispatcher {
   private currentObservation?: PageObservation;
-  private controller = new AbortController();
+  private observationNumber = 0;
   private trace: string[] = [];
   private repetition = new RepetitionDetector();
   private pending?: Pending;
-  private busy = false;
-  private revoked = false;
-  private inflightWrite = false;
-  private lastList?: ReturnType<typeof checkedList>;
+  private revision = 0;
+  rounds = 0;
+  inflightWrite = false;
+  receipt?: { id: string; text: string; image?: string; error: boolean };
+  readonly outcomes: Outcomes;
 
   constructor(
-    readonly record: Run,
-    target: BrowserTarget | Binding | undefined,
-    private native: NativeClient,
+    private record: Run,
+    private browser: BrowserSession,
     private note: Note,
-    private preferences: Partial<Preferences> = {},
+    private reviewActions: boolean,
+    private check: () => void,
+    private finish: (status: RunStatus, detail: string, reply?: string) => Promise<void>,
+    private signal: AbortSignal,
   ) {
-    this.text = record.input;
     this.outcomes = new Outcomes(record);
-    this.browser = new BrowserSession(record, target, (method, params) => native.request(method, params),
-      this.controller.signal, () => this.note({ type: 'target' }), preferences.rawScreenshots);
+    browser.rememberUrls(record.input);
   }
-  get done() {
-    return this.revoked;
-  }
-  get target() {
-    return this.browser.target;
-  }
-  invalidateTarget() {
-    if (this.browser.attached) void this.stop(true, '目标页已关闭或跨站，请在目标网页重新发消息。');
-    else this.browser.invalidate();
-  }
-  async steer(text: string) {
-    this.check();
-    if (!this.accepting || this.pending || this.rounds >= MAX_ROUNDS)
-      throw new Error('当前正在确认或结束，请稍后再发送。');
-    this.browser.interruptActivation();
+
+  get awaiting() { return !!this.pending; }
+
+  steer(text: string) {
     this.revision++;
-    await db.appendMessage(this.record.conversationId, { role: 'user', runId: this.record.id, text });
-    this.text += '\n' + text;
-    if (this.started) await this.native.request('pi.steer', { runId: this.record.id, text });
-    else this.additions.push(text);
+    this.browser.interruptActivation();
     this.repetition.resetRoutes();
     this.browser.rememberUrls(text);
-    this.note({ type: 'refresh' });
-    return true;
   }
-  private check() {
-    if (this.revoked) throw new Error('本轮已停止');
-    if (Date.now() >= this.deadline) throw new Error('本轮已达到 5 分钟时限');
+
+  async initialize() {
+    await this.outcomes.load();
+    if (this.browser.attached) await this.refreshPage();
   }
-  private async finish(status: RunStatus, detail: string, partialReply?: string) {
-    if (this.outcomes.pending && ['paused', 'failed', 'stopped'].includes(status)) {
-      status = 'uncertain';
-      detail = '提交已发出，结果待核对。' + detail;
-    }
-    if (this.revoked) return;
-    this.revoked = true;
-    this.controller.abort();
-    if (this.started) await this.native.request('pi.stop', { runId: this.record.id }).catch(() => {});
-    this.pending = undefined;
-    try {
-      if (partialReply && (status === 'paused' || status === 'uncertain')) {
-        await db.finishWithReply(this.record.id, partialReply, { status, detail }, this.lastList);
-      } else {
-        await db.updateRun(this.record.id, { status, detail });
-      }
-    } finally {
-      const keepBridge = !this.inflightWrite && (status === 'failed' || (status === 'paused' && !!partialReply));
-      await this.browser.release(keepBridge);
-      this.note({ type: 'refresh' });
-    }
+
+  async active() {
+    const page = this.pageScope();
+    const available = await this.browser.tools();
+    return [
+      ...historyTools, planTool, ...available,
+      ...(this.currentObservation ? [listTool] : []),
+      ...(this.observationNumber ? [observationTool] : []),
+      ...(this.outcomes.canAssess ? [assessmentTool] : []), partialResultTool,
+    ].filter(tool => Object.keys(tool.parameters.properties).length > 0 ||
+      !this.repetition.blocked(eventKey(browserToolNames.has(tool.name) ? page : '', tool.name, {})))
+      .map(tool => tool.name);
   }
-  async stop(pause = false, reason?: string) {
-    const unknown = this.inflightWrite;
-    await this.finish(
-      unknown ? 'uncertain' : pause ? 'paused' : 'stopped',
-      reason ||
-        (unknown
-          ? '操作已发出，结果待核对。'
-          : pause
-            ? '执行已暂停，继续前请核对当前页面。'
-            : '用户已停止本轮执行。'),
-    );
-  }
+
   private pageScope(observation = this.currentObservation) {
     return this.browser.scope(observation);
   }
@@ -180,12 +98,7 @@ export class AgentRun {
     for (const evidence of this.repetition.observe(this.pageScope(observation), observation))
       this.trace.push('后续观察已核实先前操作的进展：' + evidence);
     this.currentObservation = observation;
-    const id = this.observations.observe(observation);
-    this.page = pageForPrompt(observation, this.text);
-    this.evidence = (this.evidence + '\n' + this.page).slice(-80000);
-    for (const item of observation.rows || []) this.rows.set(item.url, item);
-    for (const control of observation.controls || []) if (control.href) this.browser.remember(control.href);
-    return id;
+    for (const control of observation.controls) if (control.href) this.browser.remember(control.href);
   }
   private async refreshPage() {
     this.rememberObservation(await this.browser.read());
@@ -224,12 +137,8 @@ export class AgentRun {
     const notices = this.trace.splice(0);
     const common = { ...payload, ...(notices.length && { notices }),
       ...(this.outcomes.canAssess && { outcomes: this.outcomes.describe() }) };
-    const text = JSON.stringify({ ...common, ...(observed && { page: JSON.parse(this.page) }) });
-    const history = browserToolNames.has(call.name)
-      ? JSON.stringify({ summary: payload.summary, error: payload.error, code: payload.code, progress: payload.progress,
-          notices: notices.map(line => line.replace(/\br-[a-zA-Z0-9-]{8,80}\b/g, '[历史控件]')), ...(observed && { historicalPage: this.observations.read(observed) }) })
-      : JSON.stringify(common);
-    this.receipt = { id: call.id, text, history, image, error: !!payload.error };
+    const text = JSON.stringify({ ...common, ...(observed && { page: this.currentObservation }) });
+    this.receipt = { id: call.id, text, image, error: !!payload.error };
   }
   private async superseded(call: Call) {
     if (call.revision === this.revision) return false;
@@ -237,6 +146,33 @@ export class AgentRun {
     this.feedback(call, { error: '用户追加了说明，上一次建议的操作没有派发。' });
     return true;
   }
+  // Validate only public fields. Check older receipts on demand without
+  // retaining a second transcript or treating editable values as evidence.
+  private async verifyList(raw: unknown) {
+    const items = parseList(raw);
+    const missing = new Set(items.flatMap(row => [row.label, row.value, row.url]).filter(Boolean));
+    function check(page: ObservedPage) {
+      const evidence = [
+        page.text, page.title, page.url,
+        ...(page.controls ?? []).flatMap(c => [c.label, c.rowHint, c.href]),
+        ...(page.rows ?? []).flatMap(row => [row.label, row.value, row.url]),
+      ];
+      for (const field of missing) if (evidence.some(text => text?.includes(field))) missing.delete(field);
+    }
+    if (this.currentObservation) check(this.currentObservation);
+    if (missing.size) {
+      for (const action of (await db.listActions(this.record.id)).reverse()) {
+        this.check();
+        if (action.status !== 'succeeded' || !(action.result as { observationId?: number })?.observationId) continue;
+        const page = await db.observation(this.record.id, action.callId);
+        if (page) check(page);
+        if (!missing.size) break;
+      }
+    }
+    if (missing.size) throw new Error('结果中包含尚未在页面观察中核实的字段，请重新读取页面');
+    return items;
+  }
+
   private async dispatch(call: Call, approval?: string, submissionKey?: string, repeat = false) {
     this.check();
     const { id, name, args } = call;
@@ -263,11 +199,7 @@ export class AgentRun {
       if (await this.superseded(call)) return;
       this.check();
       if (name === 'read_operations') {
-        const prior = await readOperations(db, this.record, args.messageId, args.step);
-        if ('historicalPage' in prior && typeof prior.historicalPage === 'object') {
-          this.evidence = (this.evidence + '\n' + compact(prior.historicalPage, 16000)).slice(-80000);
-        }
-        data = prior;
+        data = await readOperations(db, this.record, args.messageId, args.step);
         summary = '已回读历史操作，当前网页未改变';
       } else if (name === 'search_history') {
         if (typeof args.query !== 'string' || !args.query.trim()) throw new Error('缺少搜索词');
@@ -280,9 +212,10 @@ export class AgentRun {
         for (const msg of messages) if (msg.role === 'user') this.browser.rememberUrls(msg.text);
         data = messages;
       } else if (name === observationTool.name) {
-        data = this.observations.read(args.observationId);
-        // A recovered list can be recorded even after the rolling evidence window has moved on.
-        this.evidence = (this.evidence + '\n' + compact(data, 16000)).slice(-80000);
+        const action = (await db.listActions(this.record.id)).find(a =>
+          a.status === 'succeeded' && (a.result as { observationId?: number })?.observationId === args.observationId);
+        data = action && await db.observation(this.record.id, action.callId);
+        if (!data) throw new Error('观察编号不在本轮记录中');
         summary = '已回读历史观察 ' + args.observationId + '，当前页面未改变';
       } else if (name === assessmentTool.name) {
         data = await this.outcomes.assess(args);
@@ -291,18 +224,13 @@ export class AgentRun {
         if (!Array.isArray(args.steps) || args.steps.length > 12 ||
             !args.steps.every(item => typeof item === 'string' && item.trim() && item.length <= 300))
           throw new Error('请提供至多 12 个简短步骤');
-        if (args.progress !== undefined) {
-          if (typeof args.progress !== 'string' || args.progress.length > 3000)
-            throw new Error('进度笔记最多 3000 字符');
-          this.progressNote = args.progress;
-        }
-        this.plan = args.steps;
-        data = { steps: this.plan, progress: this.progressNote };
-        summary = '更新了本轮计划，剩余 ' + this.plan.length + ' 步';
-        this.note({ type: 'progress', detail: this.plan[0] || '已完成计划', round: this.rounds });
-      } else if (name === 'record_result_list') {
-        this.lastList = checkedList(args.items, this.evidence);
-        data = this.lastList;
+        if (typeof args.progress !== 'string' || args.progress.length > 3000)
+          throw new Error('进度笔记最多 3000 字符');
+        data = { steps: args.steps, progress: args.progress };
+        summary = '更新了本轮计划，剩余 ' + args.steps.length + ' 步';
+        this.note({ type: 'progress', detail: args.steps[0] || '已完成计划', round: this.rounds });
+      } else if (name === listTool.name) {
+        data = await this.verifyList(args.items);
         await db.appendMessage(this.record.conversationId, {
           role: 'tool',
           runId: this.record.id,
@@ -321,7 +249,8 @@ export class AgentRun {
         if (submissionKey) summary = '已派发一次，请根据后续观察判断实际结果。';
         if (name === 'dom_observe' || name === 'cdp_find_clickables') {
           const observation = data as PageObservation;
-          observationId = this.rememberObservation(observation);
+          this.rememberObservation(observation);
+          observationId = ++this.observationNumber;
           data = { observationId };
           const { count, warning } = this.repetition.unchangedRead(this.rounds, eventKey(this.pageScope(), name, args), observation);
           if (warning) summary += `；近 20 轮已读到相同结果 ${count} 次，请核查操作目标或换一种方式`;
@@ -340,7 +269,8 @@ export class AgentRun {
           const pageChanged = this.currentObservation
             ? JSON.stringify(this.currentObservation) !== JSON.stringify(observation)
             : undefined;
-          observationId = this.rememberObservation(observation);
+          this.rememberObservation(observation);
+          observationId = ++this.observationNumber;
           if (status === 'matched') {
             this.trace.push('网页出现预期文字 ' + evidence.join(' ').slice(0, 400));
           }
@@ -394,7 +324,7 @@ export class AgentRun {
         summary += '；检测到重复跳转，未见新结果。请回读原列表并切换到其他对象或入口';
       const saved = await db.markAction(this.record.id, id, 'succeeded', {
         ...(observationId && { observationId }),
-        ...(name === planTool.name && { note: { progress: this.progressNote, steps: this.plan } }),
+        ...(name === planTool.name && { note: data }),
         ...(scroll && { scroll }),
         summary, ...(click && { target: target() }), ...(progress && { progress, targetRef: call.operation?.ref }),
       });
@@ -424,14 +354,13 @@ export class AgentRun {
       });
       this.reportFailure(call, message, code);
       if (!unknown) this.trackFailure(name, code);
-      if (unknown && submissionKey && code === 'unknown_result' && !this.revoked) {
+      if (unknown && submissionKey && code === 'unknown_result' && !this.signal.aborted) {
         this.outcomes.add(failed);
-        this.page = '';
         this.currentObservation = undefined;
         this.trace.push('派发结果未知。先重新观察或查询记录，禁止重发。');
       } else if (unknown) await this.finish('uncertain', '动作已发出，结果待核对。' + message);
       else if (code === 'origin_changed' || code === 'permission') await this.finish('paused', message);
-      else if (code === 'stale_document' && !this.revoked) {
+      else if (code === 'stale_document' && !this.signal.aborted) {
         await this.refreshPage();
         this.trace.push('同源新文档已重新绑定，请用最新网页观察继续。');
       }
@@ -444,72 +373,19 @@ export class AgentRun {
     this.feedback(call, { error: reason, retryBlocked: true, dispatched: false });
     this.trace.push(reason);
   }
-  private async finishAtLimit() {
-    if (this.rounds >= MAX_ROUNDS && !this.revoked && !this.pending)
-      await this.finish('paused', `已达到 ${MAX_ROUNDS} 次模型调用上限`);
-  }
-  private async receivePiEvent() {
-    this.check();
-    if (!this.started) {
-      await this.outcomes.load();
-      if (this.browser.attached) await this.refreshPage();
-    }
-    this.browser.rememberUrls(this.text);
-    const available = await this.browser.tools();
-    this.check();
-    const page = this.pageScope();
-    const keyFor = (name: string, args: Record<string, unknown>) =>
-      eventKey(browserToolNames.has(name) ? page : '', name, args);
-    const tools = [
-      ...historyTools, planTool, ...available, ...(this.page ? [listTool, observationTool] : []),
-      ...(this.outcomes.canAssess ? [assessmentTool] : []), partialResultTool,
-    ].filter(tool => Object.keys(tool.parameters.properties).length > 0 || !this.repetition.blocked(keyFor(tool.name, {})));
-    const active = tools.map(t => t.name);
-    const options = this.started ? undefined : {
-      instructions, tools: [...historyTools, planTool, ...browserTools, listTool, observationTool, assessmentTool, partialResultTool],
-      active, review: !!this.preferences.reviewAnswers,
-    };
-    this.started = true;
-    this.note({ type: 'progress', detail: '正在判断下一步', round: this.rounds + 1 });
-    type Next = { type: 'tool'; round: number; id: string; name: string; args: Record<string, unknown>; revision: number }
-      | { type: 'answer'; text: string; round: number } | { type: 'paused'; detail: string };
-    const runId = this.record.id;
-    const next = this.native.request<Next>('pi.next', { runId, options, active, receipt: this.receipt });
-    this.receipt = undefined;
-    const [choice] = await Promise.all([
-      next,
-      ...this.additions.splice(0).map(text => this.native.request('pi.steer', { runId, text })),
-    ]);
-    if (this.revoked) return;
-    if (choice.type === 'tool') this.check();
-    if (choice.type === 'paused') return this.finish('paused', choice.detail);
+
+  async handle(choice: ToolRequest, active: string[]) {
     this.rounds = choice.round;
-    if (choice.type === 'answer') {
-      const answer = choice.text;
-      this.accepting = false;
-      const cited = [...this.rows.values()]
-        .filter((row) => answer.includes(row.url))
-        .sort((a, b) => answer.indexOf(a.url) - answer.indexOf(b.url));
-      // A user-visible answer and a tool's delivery verdict are independent.
-      await db.finishWithReply(this.record.id, answer,
-        this.outcomes.unseen
-          ? { status: 'uncertain', detail: '操作后未取得网页观察，结果待核对。' }
-          : { status: 'completed' },
-        this.lastList || (cited.length ? cited : undefined));
-      this.revoked = true;
-      await this.browser.release(true);
-      this.note({ type: 'refresh' });
-      return;
-    }
+    const page = this.pageScope();
     const { args, id, name, revision } = choice;
     const valid = !!args && typeof args === 'object' && !Array.isArray(args);
-    const call: Call = { id, name, args, revision, eventKey: keyFor(name, args) };
+    const call: Call = { id, name, args, revision, eventKey: eventKey(browserToolNames.has(name) ? page : '', name, args) };
     if (revision !== this.revision) {
       this.feedback(call, { error: '用户已追加说明，旧操作未执行。' });
       return;
     }
     const blocked = this.repetition.blocked(call.eventKey);
-    if (!valid || (!blocked && !tools.some((tool) => tool.name === call.name))) {
+    if (!valid || (!blocked && !active.includes(call.name))) {
       this.trace.push(`第 ${this.rounds} 轮失败：${call.name} · 未知工具或参数无效`);
       this.feedback(call, { error: '未知工具或参数无效' });
       return;
@@ -544,7 +420,7 @@ export class AgentRun {
       try {
         preparation = await this.browser.prepare(call.name, call.args);
         call.clickTarget = preparation.clickTarget;
-        permission = await authorization(this.record.id, call.args, preparation, !!this.preferences.reviewActions);
+        permission = await authorization(this.record.id, call.args, preparation, this.reviewActions);
       } catch (error) {
         await db.markAction(this.record.id, call.id, 'failed', this.failureResult(call, error));
         this.reportFailure(call, errorText(error), codeOf(error));
@@ -605,52 +481,19 @@ export class AgentRun {
     }
     await this.dispatch(call);
   }
-  // Chrome only relays Pi's tool requests. The panel waits for confirmation
-  // or the terminal event and does not schedule model requests.
-  async drive() {
-    if (this.busy) throw new Error('本轮仍在运行');
-    while (!this.revoked && !this.pending) await this.step();
-    return this.state();
-  }
-  async step() {
-    if (this.busy || this.pending || this.revoked) return this.state();
-    this.busy = true;
-    try {
-      await this.receivePiEvent();
-      await this.finishAtLimit();
-    } catch (error) {
-      await this.finish('failed', errorText(error));
-    } finally {
-      this.busy = false;
-    }
-    return this.state();
-  }
+
   async confirm(callId: string, approved: boolean) {
     const pending = this.pending;
-    if (!pending || pending.call.id !== callId || this.revoked || this.busy)
-      throw new Error('确认已失效');
+    if (!pending || pending.call.id !== callId) throw new Error('确认已失效');
     this.pending = undefined;
-    this.accepting = false;
-    this.busy = true;
-    try {
-      this.check();
-      if (!approved) {
-        await db.markAction(this.record.id, callId, 'rejected');
-        await this.finish('stopped', '用户拒绝了操作。');
-      } else {
-        await db.updateRun(this.record.id, { status: 'running', detail: '' }, 'awaiting_confirmation');
-        await this.dispatch(pending.call, pending.preview, pending.submissionKey, pending.repeat);
-        this.accepting = true;
-        await this.finishAtLimit();
-      }
-    } catch (error) {
-      await this.finish('failed', errorText(error));
-    } finally {
-      this.busy = false;
+    this.check();
+    if (!approved) {
+      await db.markAction(this.record.id, callId, 'rejected');
+      await this.finish('stopped', '用户拒绝了操作。');
+    } else {
+      await db.updateRun(this.record.id, { status: 'running', detail: '' }, 'awaiting_confirmation');
+      await this.dispatch(pending.call, pending.preview, pending.submissionKey, pending.repeat);
     }
-    return this.state();
   }
-  state() {
-    return { done: this.revoked, awaiting: !!this.pending };
-  }
+  matches(callId: string) { return this.pending?.call.id === callId; }
 }

@@ -130,7 +130,7 @@ test('Pi keeps the request prefix and paired receipts across tool calls', async 
   let event = await result;
   for (const n of [1,2]) {
     assert.equal(event.name,'dom_observe');
-    event = await service.request('pi.next',{runId,active,receipt:{id:event.id,text:'observed '+n,history:'observed '+n}});
+    event = await service.request('pi.next',{runId,active,receipt:{id:event.id,text:JSON.stringify({summary:'observed '+n})}});
   }
   assert.equal(event.text,'OK');
   const previous = requests[1].body.input;
@@ -185,7 +185,11 @@ test('only Pi compaction uses Sol, including both summaries of a split turn', as
   assert.equal(call.name, tool.name);
   // Cross the alias's 24k threshold mid-turn, leaving the tool pair in the retained tail.
   const result = await service.request('pi.next', {
-    runId, active: options.active, receipt: { id: call.id, text: 'x'.repeat(100000), history: '页面摘录' },
+    runId, active: options.active, receipt: {
+      id: call.id,
+      text: JSON.stringify({ page: { text: 'x'.repeat(100000),
+        controls: [{ ref: 'temp-control', value: 'temp-draft', checked: false }] } }),
+    },
   });
   assert.equal(result.text, '复核完成');
   assert.deepEqual(requests.map(r => r.body.model), [
@@ -195,8 +199,10 @@ test('only Pi compaction uses Sol, including both summaries of a split turn', as
     assert.equal(headers.get('authorization'), 'Bearer sk-platform-fixture');
     assert.equal(body.store, false);
     assert.deepEqual(body.tools ?? [], []);
+    assert.doesNotMatch(JSON.stringify(body.input), /temp-control|temp-draft/);
   }
   assert.match(JSON.stringify(requests[4].body.input), /历史摘要.*本轮摘要/);
+  assert.doesNotMatch(JSON.stringify(requests[5].body.input), /temp-control|temp-draft/);
 });
 
 test('Pi AgentSession forwards real Responses tool results and supports subsequent turns', async t => {
@@ -213,7 +219,7 @@ test('Pi AgentSession forwards real Responses tool results and supports subseque
   const event = await service.request('pi.next',{runId,options});
   assert.equal(event.name,'dom_observe');
   const result = await service.request('pi.next',{runId,active:options.active,receipt:{
-    id:event.id,text:'SSO 配置 live',history:'SSO 配置'
+    id:event.id,text:JSON.stringify({page:{text:'SSO 配置',controls:[{ref:'live-control',checked:true}]}})
   }});
   assert.equal(result.text,'看到了');
   db.finishWithReply(runId,result.text,{status:'completed'});
@@ -229,5 +235,6 @@ test('Pi AgentSession forwards real Responses tool results and supports subseque
     assert.equal(body.parallel_tool_calls,false);
     assert.equal(body.store,false);
   }
-  assert.doesNotMatch(JSON.stringify(requests[2].body.input),/SSO 配置 live/);
+  assert.match(JSON.stringify(requests[1].body.input),/live-control/);
+  assert.doesNotMatch(JSON.stringify(requests[2].body.input),/live-control/);
 });

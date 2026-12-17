@@ -7,13 +7,15 @@ export interface Control {
   rowHint?: string;
   disabled: boolean;
   blocked?: boolean;
+  checked?: boolean | 'mixed';
+  pressed?: boolean | 'mixed';
   selected?: boolean;
   expanded?: boolean;
   value?: string;
   richText?: boolean;
   protectedTail?: boolean;
   href?: string;
-  options?: { value: string; label: string }[];
+  options?: { value: string; label: string; selected?: boolean }[];
 }
 export interface ScrollArea {
   target: string;
@@ -656,6 +658,8 @@ export async function pageKernel(op: string, marker: string, args: Args, approve
       }
       return entry;
     }
+    // Bound option lists at capture, so a dense form cannot crowd out the page.
+    let optionBudget = 12000;
     function control(el: HTMLElement, ref: string): Control {
       const item: Control = {
         ref,
@@ -665,6 +669,13 @@ export async function pageKernel(op: string, marker: string, args: Args, approve
       };
       const hint = rowContext(el)?.hint;
       if (hint) item.rowHint = hint;
+      for (const state of ['checked', 'pressed'] as const) {
+        const value = el.getAttribute('aria-' + state);
+        if (value === 'true' || value === 'false' || value === 'mixed')
+          item[state] = value === 'mixed' ? value : value === 'true';
+      }
+      if (el instanceof HTMLInputElement && (el.type === 'checkbox' || el.type === 'radio'))
+        item.checked = el.type === 'checkbox' && el.indeterminate ? 'mixed' : el.checked;
       if (el.hasAttribute('aria-selected')) item.selected = el.getAttribute('aria-selected') === 'true';
       if (el.hasAttribute('aria-expanded')) item.expanded = el.getAttribute('aria-expanded') === 'true';
       if (!centerReceivesPointer(el)) item.blocked = true;
@@ -675,10 +686,18 @@ export async function pageKernel(op: string, marker: string, args: Args, approve
         item.value = safe(val ?? '').slice(0, 320);
       } else if (val !== undefined) item.value = trim(safe(val), 320);
       if (el instanceof HTMLAnchorElement && el.hasAttribute('href')) item.href = publicUrl(el.href);
-      if (el instanceof HTMLSelectElement)
-        item.options = Array.from(el.options)
-          .slice(0, 40)
-          .map((o) => ({ value: trim(safe(o.value), 120), label: trim(safe(o.text), 120) }));
+      if (el instanceof HTMLSelectElement) {
+        // A selection outside the first 40 options is still visible in the collapsed control.
+        item.options = [];
+        const selected = Array.from(el.selectedOptions).slice(0, 40);
+        const options = new Set([...Array.from(el.options).slice(0, 40), ...selected]);
+        for (const o of options) {
+          if (!o.selected && optionBudget <= 0) continue;
+          const value = trim(safe(o.value), 120), label = trim(safe(o.text), 120);
+          optionBudget -= value.length + label.length + 30;
+          item.options.push({ value, label, ...(o.selected && { selected: true }) });
+        }
+      }
       return item;
     }
     if (op === 'observe') {
@@ -724,7 +743,9 @@ export async function pageKernel(op: string, marker: string, args: Args, approve
         const entry = entryFor(el);
         if (el.getAttribute(refAttr) !== entry.ref) el.setAttribute(refAttr, entry.ref);
         next.set(entry.ref, entry);
-        controls.push(control(el, entry.ref));
+        const item = control(el, entry.ref);
+        if (el instanceof HTMLSelectElement && el.options.length > (item.options?.length ?? 0)) truncated = true;
+        controls.push(item);
       }
       // Keep the pre-edit snapshot in the isolated world only, after assigning child refs.
       for (const entry of next.values())

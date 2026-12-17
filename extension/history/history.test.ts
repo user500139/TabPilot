@@ -195,8 +195,8 @@ describe('Pi JSONL history', () => {
       const historicalPage = { url: origin + '/list', text: note, links: urls.map(url => ['详情', url]) };
       history.manager(source.id).appendMessage({
         role: 'toolResult', toolName: tool, toolCallId: id, timestamp: Date.now(), isError: failed,
-        content: [{ type: 'text', text: 'live' }],
-        details: { runId: source.id, history: JSON.stringify({historicalPage}) },
+        content: [{ type: 'text', text: JSON.stringify({historicalPage}) }],
+        details: { runId: source.id },
       });
     };
     await receipt('ok', 'dom_observe', [target, ...denied]);

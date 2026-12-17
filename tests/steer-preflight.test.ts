@@ -1,6 +1,6 @@
 import { native, respondWith } from './pi-harness';
 import { afterEach, expect, it, vi } from 'vitest';
-import { AgentRun } from '../extension/agent/run';
+import { PiTurn } from '../extension/agent/turn';
 import { connectPlaywright, releaseBrowser, type Binding } from '../extension/browser';
 import { historyStore as db } from '../extension/history';
 import type { NativeClient } from '../extension/native';
@@ -44,7 +44,7 @@ it.each(['read', 'click'] as const)('handles steering while pw.action(%s) is pen
   const conversation = await db.createConversation();
   const record = await db.startRun(conversation.id, '请发送');
   const run = await db.updateRun(record.id, { tabId: binding.tabId });
-  const agent = new AgentRun(run, binding, { request } as NativeClient, () => {});
+  const agent = new PiTurn(run, binding, { request } as NativeClient, () => {});
   await connectPlaywright(binding, request);
   const step = agent.step();
   try {

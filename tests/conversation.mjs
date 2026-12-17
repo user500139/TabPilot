@@ -296,6 +296,47 @@ try {
       assert.ok(!(await readFile(path.join(bridge.sessionDir, file), 'utf8')).includes(fixtureSecret));
   }
   console.log('PASS masked DOM, model, review and journal, direct verified link across turns');
+  await panel.getByRole('button', { name: '新对话' }).click();
+  const draft = 'draft-' + crypto.randomUUID();
+  await page.evaluate(draft => {
+    document.body.innerHTML = `
+      <label>甲<input type="checkbox" checked></label>
+      <label>乙<input type="radio"></label>
+      <button role="switch" aria-checked="false">丙</button>
+      <button aria-pressed="mixed">丁</button>
+      <select aria-label="范围">${'<option>其他</option>'.repeat(45)}<option value="internal-value" selected>当前站点</option></select>
+      <input aria-label="备注">`;
+    document.querySelector('[aria-label="备注"]').value = draft;
+  }, draft);
+  await send('先看一下这几个开关', [
+    observe, { answer: '已读取。', expectText: '"checked":true' }, { answer: '看过了。', expectText: '"checked":false' },
+  ]);
+  await expectReply('看过了。');
+  await page.evaluate(() => { document.body.textContent = '已离开原页面'; });
+  await send('刚才甲乙丙都是开着的吗？', [{ answer: '只有甲开启。' }]);
+  await expectReply('只有甲开启。');
+  const [live, reviewInput, followUp] = await worker.evaluate(() => fixture.requests.slice(-3).map(r => r.input));
+  assert.ok(live.includes(draft));
+  for (const input of [reviewInput, followUp]) {
+    const result = input.split('\n').find(line => line.startsWith('{') && line.includes('"page":'));
+    const { controls } = JSON.parse(result).page;
+    assert.deepEqual(controls.slice(0, 3).map(c => [c.role, c.checked]),
+      [['checkbox', true], ['radio', false], ['switch', false]]);
+    assert.equal(controls[3].pressed, 'mixed');
+    assert.deepEqual(controls[4].options.filter(o => o.selected), [{ label: '当前站点', selected: true }]);
+    assert.equal(JSON.parse(result).page.truncated, true);
+    assert.ok(!input.includes(draft));
+    assert.doesNotMatch(input, /internal-value|[rs]-[0-9a-f]{24}/);
+  }
+  const stateAudit = await records();
+  const followRun = stateAudit.runs.find(r => r.input === '刚才甲乙丙都是开着的吗？');
+  assert.ok(followRun);
+  assert.ok(!stateAudit.actions.some(a => a.runId === followRun.id));
+  for (const file of await readdir(bridge.sessionDir)) {
+    if (file.endsWith('.jsonl'))
+      assert.ok(!(await readFile(path.join(bridge.sessionDir, file), 'utf8')).includes(draft));
+  }
+  console.log('PASS native and ARIA states reach review and follow-up without a new page read or private fields');
   console.log('Chrome ' + context.browser().version() + ' · Tab Pilot ' + manifest.version);
 } catch (error) {
   console.error(await worker?.evaluate(() => ({ errors: fixture.errors, queue: fixture.queue })).catch(() => null));

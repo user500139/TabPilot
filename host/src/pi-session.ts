@@ -10,7 +10,7 @@ import {
 } from '@earendil-works/pi-coding-agent';
 import { contentText, type ImageContent, type Model, type Provider } from '@earendil-works/pi-ai';
 import path from 'node:path';
-import { PiHistory, durable } from './history.js';
+import { PiHistory, promptManager } from './history.js';
 import { cleanToolText } from './redaction.js';
 import { localProvider } from './local-llm.js';
 import { resolveModel } from './pi.js';
@@ -25,7 +25,7 @@ export type Route = {
 };
 type Resolve = () => Promise<Route>;
 type Schema = Pick<ToolDefinition, 'name' | 'parameters' | 'description'>;
-type ToolReply = { id: string; text: string; history: string; image?: string; error?: boolean };
+type ToolReply = { id: string; text: string; image?: string; error?: boolean };
 type Event =
   | { type: 'tool'; round: number; id: string; name: string; args: unknown; revision: number }
   | { type: 'answer'; text: string; round: number }
@@ -111,7 +111,7 @@ class Prompt {
           const match = /^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/=]+)$/.exec(result.image);
           if (match) content.push({ type: 'image', mimeType: match[1], data: match[2] });
         }
-        return { content, details: { history: cleanToolText(result.history), runId: this.id }, isError: result.error };
+        return { content, details: { runId: this.id }, isError: result.error };
       },
     };
   }
@@ -159,7 +159,7 @@ class Prompt {
       agentDir: cwd,
       modelRuntime: runtime,
       model: { ...route.model, contextWindow: window },
-      sessionManager: manager,
+      sessionManager: promptManager(manager, () => !!this.session?.isCompacting),
       resourceLoader: resources(string(options.instructions, 64000, 'instructions')),
       noTools: 'builtin',
       customTools: options.tools.map((s) => this.definition(s)),
@@ -197,7 +197,7 @@ class Prompt {
       if (!answer) throw incomplete();
       if (options.review && this.browserUsed) {
         // Optional review has no tools, no executable page handles and no effect on dispatch.
-        const messages = convertToLlm(manager.buildSessionProjection().messages.map(durable)).filter(
+        const messages = convertToLlm(manager.buildSessionProjection().messages).filter(
           (m) => m.role !== 'system',
         );
         const remaining = Math.max(0, this.deadline - Date.now());

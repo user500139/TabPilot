@@ -193,7 +193,7 @@ test('Pi AgentSession uses the LocalLLM adapter for browser actions and subseque
   const active = [tool.name];
   const event = await service.request('pi.next',{runId,options:{tools:[tool],instructions:'请核对',active}});
   assert.equal(event.name,'dom_observe');
-  const final = await service.request('pi.next',{runId,active,receipt:{id:event.id,text:'SSO',history:'SSO'}});
+  const final = await service.request('pi.next',{runId,active,receipt:{id:event.id,text:JSON.stringify({summary:'SSO'})}});
   assert.equal(final.text,'已完成');
   assert.equal(requests.length,2);
   assert.match(JSON.stringify(requests[1].messages),/SSO/);

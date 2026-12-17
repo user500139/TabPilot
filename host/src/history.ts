@@ -27,7 +27,8 @@ function check(condition: unknown, message: string): asserts condition {
 
 // The live Pi agent sees the actual result, including images. Only the safe
 // projection enters the file, so reopening a session cannot restore live handles.
-export function durable(message: Message): Message {
+type AppendedMessage = Parameters<SessionManager['appendMessage']>[0];
+function durable(message: AppendedMessage): AppendedMessage {
   if (message.role === 'assistant') {
     return {
       ...message,
@@ -54,18 +55,63 @@ export function durable(message: Message): Message {
     };
   }
   if (message.role === 'toolResult') {
-    const details = message.details as { history?: string; runId?: string } | undefined;
-    // A second projection for review must keep an already archived observation.
-    if (details?.runId && details.history === undefined && message.content.length === 1 &&
-        message.content[0].type === 'text') return message;
-    const text = details?.history ?? (message.isError ? '工具请求失败，参数或执行状态无效' : '工具已返回');
-    return {
-      ...message,
-      content: [{ type: 'text', text }],
-      details: details?.runId ? { runId: details.runId } : undefined,
-    };
+    const runId = (message.details as { runId?: string } | undefined)?.runId;
+    const part = message.content[0];
+    // Errors produced by Pi's schema validation can echo the invalid arguments.
+    const text = runId && part?.type === 'text'
+      ? storedToolText(message.toolName, part.text)
+      : '工具请求失败，参数或执行状态无效';
+    return { ...message, content: [{ type: 'text', text }], details: runId ? { runId } : undefined };
   }
   return message;
+}
+
+// Chrome supplies one result. Keep the page structure intact, removing only
+// transient capabilities, geometry and editable contents before appending it.
+function storedToolText(name: string, text: string) {
+  if (!/^(dom|cdp|pw)_/.test(name)) return text;
+  try {
+    const result = JSON.parse(text);
+    // A row value is extracted from visible text. Form and option values are private.
+    const rows = new Set(Array.isArray(result.page?.rows) ? result.page.rows : []);
+    return JSON.stringify(result, function (key, value) {
+      if (/^(ref|targetRef|snapshot|rect|imageBounds|cropCss|detectedSlider|pageVisit)$/.test(key) ||
+          (key === 'target' && typeof value === 'string' && this !== result) ||
+          (key === 'value' && !rows.has(this))) return undefined;
+      if (typeof value !== 'string') return value;
+      if (value.startsWith('data:image/')) return undefined;
+      return value.replace(/\b[rs]-[a-f0-9]{24}\b/gi, '[历史引用]');
+    });
+  } catch {
+    return '工具返回格式无效';
+  }
+}
+
+// Only this prompt can resolve the live counterparts of saved messages. Pi
+// selects entries and applies edits first. Never revive omitted or edited data.
+// The journal, history tools and answer review always use the underlying manager.
+export function promptManager(manager: SessionManager, compacting: () => boolean): SessionManager {
+  const liveMessages = new WeakMap<Message, Message>();
+  return new Proxy(manager, {
+    get(target, key) {
+      if (key === 'appendMessage') return (message: AppendedMessage) => {
+        const saved = durable(message);
+        const id = target.appendMessage(saved);
+        if (saved !== message) liveMessages.set(saved, message);
+        return id;
+      };
+      if (key === 'buildSessionProjection') return () => {
+        const projection = target.buildSessionProjection();
+        if (compacting()) return projection;
+        const restore = (m: Message) => liveMessages.get(m) ?? m;
+        for (const entry of projection.entries) entry.messages = entry.messages.map(restore);
+        projection.messages = projection.messages.map(restore);
+        return projection;
+      };
+      const value = Reflect.get(target, key);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
 }
 
 type Event =
@@ -124,26 +170,9 @@ class Journal {
   readonly actions = new Map<string, Action>();
   readonly messages: HistoryMessage[] = [];
   constructor(readonly manager: SessionManager) {
-    // Pi rebuilds its live context from the manager before every request.
-    // Filter only at the write boundary, then release ephemeral data on close.
-    // Files are initialized with the Pi header before this hook is installed.
-    const persist = manager._persist.bind(manager);
-    manager._persist = (entry) => {
-      if (entry.type !== 'message') return persist(entry);
-      const message = durable(entry.message);
-      persist({ ...entry, message });
-      if (message !== entry.message)
-        this.release.push(() => {
-          entry.message = message;
-        });
-    };
     for (const entry of manager.getEntries()) {
       if (entry.type === 'custom' && entry.customType === eventType) this.apply(entry.data as Event);
     }
-  }
-  private release: (() => void)[] = [];
-  clearLive() {
-    for (const clear of this.release.splice(0)) clear();
   }
   private apply(event: Event) {
     if (event.kind === 'run') this.runs.set(event.run.id, event.run);
@@ -308,7 +337,6 @@ export class PiHistory {
     }
     const j = this.owner(id);
     const next = j.run({ ...run, ...patch, updatedAt: Date.now() });
-    if (!live(next)) j.clearLive();
     if (!live(next) && next.detail) j.manager.appendCustomMessageEntry('status', next.detail, false);
     return next;
   }
@@ -493,7 +521,8 @@ export class PiHistory {
       ) continue;
       const page = recordedPage(message);
       if (!page || URL.parse(page.url)?.origin !== url.origin) continue;
-      if (page.url === raw || page.links.some((link) => Array.isArray(link) && link[1] === raw))
+      if (page.url === raw || page.controls?.some(control => control?.href === raw) ||
+          page.links?.some(link => Array.isArray(link) && link[1] === raw))
         return true;
     }
     return false;
@@ -518,9 +547,12 @@ function recordedPage(message: Message) {
   const part = message.content[0];
   if (part?.type !== 'text') return;
   try {
-    const page = JSON.parse(part.text)?.historicalPage;
-    if (typeof page?.url === 'string' && Array.isArray(page.links))
-      return page as { url: string; links: string[][]; text: string };
+    const result = JSON.parse(part.text);
+    const page = result.page ?? result.historicalPage; // v0.6.2 and earlier
+    if (typeof page?.url !== 'string') return;
+    if (page.controls !== undefined && !Array.isArray(page.controls)) return;
+    if (page.links !== undefined && !Array.isArray(page.links)) return;
+    return page as { url: string; links?: string[][]; controls?: { href?: string }[]; text: string };
   } catch {
     // Missing and malformed tool receipts cannot establish a link's source.
   }

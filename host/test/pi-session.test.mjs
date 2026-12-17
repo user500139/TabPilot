@@ -51,8 +51,7 @@ test('real Pi SDK tool loop, isolated capabilities, durable history and restart 
     active: ['dom_observe', 'dom_click'],
     receipt: {
       id: next.id,
-      text: 'SSO 配置 live-ref',
-      history: 'SSO 配置',
+      text: JSON.stringify({ page: { text: 'SSO 配置', controls: [{ ref: 'live-ref', checked: false }] } }),
       image: 'data:image/png;base64,aGVsbG8=',
     },
   });
@@ -159,8 +158,7 @@ test('resuming the same live manager drops images and form arguments while keepi
     active: flags.active,
     receipt: {
       id: next.id,
-      text: 'secret-draft',
-      history: '完成填写',
+      text: JSON.stringify({ summary: '完成填写', data: { observation: { field: { value: 'secret-draft' } } } }),
       image: 'data:image/png;base64,aGVsbG8=',
     },
   });
@@ -193,7 +191,7 @@ test('stopping a pending Pi tool never replays it after reopening the session', 
   await service.request('pi.stop', { runId });
   db.updateRun(runId, { status: 'stopped', detail: '用户已停止本轮执行。' });
   await assert.rejects(
-    service.request('pi.next', { runId, receipt: { id: event.id, text: 'late', history: 'late' } }),
+    service.request('pi.next', { runId, receipt: { id: event.id, text: 'late' } }),
   );
   const next = create();
   const answer = await next.request('pi.next', {
@@ -228,7 +226,6 @@ test('mask decoded browser receipts before live requests, review, storage and re
     runId, active: options.active, receipt: {
       id: call.id,
       text: JSON.stringify({ page, data: { clientSecret: secret } }),
-      history: JSON.stringify({ historicalPage: page }),
     },
   });
   assert.equal(requests.length, 3);
@@ -245,7 +242,7 @@ test('mask decoded browser receipts before live requests, review, storage and re
     assert.ok(!req.includes(secret));
     const messages = JSON.parse(req);
     const receipt = JSON.parse(messages.find(m => m.role === 'toolResult').content[0].text);
-    const observed = receipt.page ?? receipt.historicalPage;
+    const observed = receipt.page;
     assert.deepEqual(observed, {
       ...page, text: page.text.replace(secret, '[已隐藏]'),
       labels: ['密钥：[已隐藏]', '重复显示 [已隐藏]'],
@@ -263,8 +260,8 @@ test('opening legacy evidence masks only affected data and preserves IDs, links 
   const manager = db.manager(runId);
   manager.appendMessage({
     role: 'toolResult', toolName: 'dom_observe', toolCallId: 'previous-call', isError: false,
-    content: [{ type: 'text', text: 'live' }], timestamp: Date.now(),
-    details: { history: JSON.stringify({ historicalPage }), runId },
+    content: [{ type: 'text', text: JSON.stringify({ historicalPage }) }], timestamp: Date.now(),
+    details: { runId },
   });
   db.appendMessage(id, { role: 'tool', runId, text: '候选列表', data: { label: '密码：[已隐藏]' } });
   db.finishWithReply(runId, '已核对', { status: 'completed' });

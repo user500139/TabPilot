@@ -1,5 +1,4 @@
-// The extension sends two JSON strings: the live result and a smaller archive.
-// Decode each one before matching fields so a JSON-escaped newline is a separator.
+// Decode tool output before matching fields so a JSON-escaped newline is a separator.
 const hidden = '[已隐藏]';
 const field = /(?:(?:sso|client|app|api|access|refresh|id|auth|session)[ _-]?)?(?:secret(?:[ _-]?key)?|password|passcode|(?:api|private)[ _-]?key|token|authorization|cookie)|密钥|秘钥|私钥|密码|口令|令牌|验证码/i;
 const key = new RegExp('^(?:' + field.source + ')$', 'i');

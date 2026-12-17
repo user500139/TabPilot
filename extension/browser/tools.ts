@@ -82,7 +82,7 @@ export const browserTools = [
   }),
   tool(
     'dom_navigate',
-    'Navigate the authorized tab to an exact same-origin HTTP(S) URL supplied by the user or observed in this conversation. Previous historicalPage.url and link destinations are checked automatically. Do not guess a URL.',
+    'Navigate the authorized tab to an exact same-origin HTTP(S) URL supplied by the user or observed in this conversation. Previously observed page URLs and link destinations are checked automatically. Do not guess a URL.',
     { url: { type: 'string', description: 'Exact known absolute URL' } },
   ),
   tool('dom_scroll', 'Scroll exactly one visible area vertically and observe again. Use the latest scrollAreas, choose a target containing the desired content and check moved, atTop and atBottom.', {
