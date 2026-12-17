@@ -1,133 +1,47 @@
-import 'fake-indexeddb/auto';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { HistoryStore } from './index';
-
+import { beforeEach, describe, expect, it } from 'vitest';
+import { createHash } from 'node:crypto';
+import { native, reopen } from '../../tests/pi-harness';
+import { HistoryStore, historyStore as db } from './index';
 const key = 'a'.repeat(64);
 const otherKey = 'b'.repeat(64);
 
-// Legacy schemas with a sent action, an old unbound task and numbered messages.
-function seedHistory(name: string, version: number) {
-  return new Promise<void>((resolve, reject) => {
-    const open = indexedDB.open(name, version);
-    open.onerror = () => reject(open.error);
-    open.onsuccess = () => { open.result.close(); resolve(); };
-    open.onupgradeneeded = () => {
-      const db = open.result;
-      const time = { createdAt: 123, updatedAt: 456 };
-      const conversationId = 'old';
-      db.createObjectStore('conversations', { keyPath: 'id' })
-        .add({ ...time, id: conversationId, title: '旧对话', lastSeq: 1 });
-      const messages = db.createObjectStore('messages', { keyPath: 'id' });
-      messages.createIndex('conversationSeq', ['conversationId', 'seq'], { unique: true });
-      messages.createIndex('resultSeq', ['conversationId', 'hasData', 'seq']);
-      messages.add({ id: 'm', conversationId, taskId: 'send', role: 'user', text: '老消息', seq: 1, hasData: 0, createdAt: 123 });
-      const tasks = db.createObjectStore('tasks', { keyPath: 'id' });
-      for (const k of ['conversationId', 'tabId']) tasks.createIndex(k, k);
-      tasks.add({ ...time, id: 'send', conversationId, goal: '老消息', tabId: 9, status: 'uncertain', detail: '回执待查' });
-      tasks.add({ ...time, id: 'chat', conversationId, goal: '旧聊天', tabId: -8, status: 'running' });
-      const actions = db.createObjectStore('actions', { keyPath: ['taskId', 'callId'] });
-      actions.createIndex('taskId', 'taskId');
-      if (version >= 2) {
-        tasks.createIndex('status', 'status');
-        tasks.createIndex('tabStatus', ['tabId', 'status']);
-        actions.createIndex('status', 'status');
-        actions.createIndex('submission', ['taskId', 'submissionKey']);
-      }
-      actions.add({ ...time, taskId: 'send', callId: 'a', tool: 'dom_click', status: 'succeeded',
-        args: {}, submissionKey: key, result: { summary: '已派发' } });
-      db.createObjectStore('summaries', { keyPath: ['conversationId', 'start'] });
-      db.createObjectStore('modelCalls', { keyPath: 'id' }).createIndex('taskId', 'taskId');
-    };
-  });
-}
-
-describe('persistent extension history', () => {
-  let db: HistoryStore, name: string, conv: string;
+describe('Pi JSONL history', () => {
+  let conv: string;
   beforeEach(async () => {
-    name = 'test-' + crypto.randomUUID();
-    db = new HistoryStore(name);
     conv = (await db.createConversation()).id;
   });
-  afterEach(async () => {
-    await db.close();
-  });
 
-  it.each([1, 2])('upgrades v%i without fabricating replies, losing markers or replaying submissions', async version => {
-    await db.close();
-    await seedHistory(name + '-legacy', version);
-    db = new HistoryStore(name + '-legacy');
-    expect(await db.getRun('send')).toMatchObject({ input: '老消息', tabId: 9, detail: '回执待查' });
-    expect((await db.getRun('chat'))?.tabId).toBeUndefined();
-    expect(await db.recoverInterruptedRuns()).toMatchObject([{ input: '旧聊天', status: 'paused' }]);
-    expect(await db.recentSubmissions('old')).toMatchObject([{ taskId: 'send', result: { summary: '已派发' } }]);
-    const next = await db.startRun('old', '核对');
-    expect(await db.hasPriorSubmission(next.id, key)).toBe(true);
-    await db.reserveAction(next.id, 'retry', 'dom_click', {});
-    expect(await db.beginDispatched(next.id, 'retry', key)).toBe(false);
-    expect(await db.listMessages('old')).toMatchObject([{ id: 'm', seq: 1 }, { role: 'user', seq: 2, text: '核对' }]);
-    expect((await db.buildContext('old')).text).toContain('老消息');
-  });
-
-  it('retains ordered records and source IDs across a fresh connection', async () => {
-    const initial = await db.appendMessage(conv, { role: 'user', text: '筛选 JX-28' });
-    const saved = await db.appendMessage(conv, {
-      role: 'assistant',
-      text: '列出三个',
-      data: {
-        items: [
-          { sku: 'A', price: 120 },
-          { sku: 'JX-28', price: 299 },
-          { sku: 'C', price: 309 },
-        ],
-        screenshot: 'secret-image',
-        apiKey: 'secret-key',
-      },
-    });
-    await db.close();
-    db = new HistoryStore(name);
-    expect((await db.listConversations())[0].title).toBe('筛选 JX-28');
-    const recovered = await db.readHistory(conv, [saved.id], 1);
-    expect(recovered.map((m) => m.id)).toEqual([initial.id, saved.id]);
-    expect(recovered[1].data).toEqual({
-      items: [
-        { price: 120, sku: 'A' },
-        { price: 299, sku: 'JX-28' },
-        { price: 309, sku: 'C' },
-      ],
-    });
-    expect((await db.buildContext(conv)).text).toContain('JX-28');
-  });
-
-  it('scopes Chinese and identifier lookup and neighboring messages to one conversation', async () => {
-    const m = await db.appendMessage(conv, { role: 'user', text: '排除商品 A，因为到货时间超过周五。' });
-    await db.appendMessage(conv, { role: 'assistant', text: '好的', data: { sku: 'ZX-601' } });
+  it('scopes Chinese and identifier lookup and neighboring messages across restart', async () => {
+    const run = await db.startRun(conv, '排除商品 A，因为到货时间超过周五。');
+    const [m] = await db.listMessages(conv);
+    await db.finishWithReply(run.id, '好的', {status:'completed'}, { sku: 'ZX-601' });
     const other = (await db.createConversation()).id;
-    const privateMsg = await db.appendMessage(other, { role: 'user', text: '到货 周五，隔壁会话' });
+    await db.startRun(other,'到货 周五，隔壁会话');
+    const [privateMsg] = await db.listMessages(other);
+    reopen();
     expect((await db.searchHistory(conv, '周五 到货'))[0].id).toBe(m.id);
     expect((await db.searchHistory(conv, 'zx-601'))[0].snippet).toContain('ZX-601');
     expect(await db.readHistory(conv, [privateMsg.id], 1)).toEqual([]);
+    expect((await db.readHistory(conv,[m.id],1)).map(x=>x.text)).toEqual([run.input,'好的']);
   });
 
   it('starts one live run and its user message atomically across panels without claiming a tab', async () => {
-    const other = new HistoryStore(name);
-    try {
-      const starts = await Promise.allSettled([db.startRun(conv, '查询'), other.startRun(conv, '冲突')]);
-      expect(starts.filter(s => s.status === 'fulfilled')).toHaveLength(1);
-      const runs = await db.listRuns(conv);
-      expect(runs).toHaveLength(1);
-      expect(runs[0].tabId).toBeUndefined();
-      expect(await db.listMessages(conv)).toMatchObject([{ taskId: runs[0].id, text: runs[0].input, role: 'user' }]);
-      await db.updateRun(runs[0].id, { status: 'awaiting_confirmation' }, 'running');
-      await expect(other.startRun(conv, '新一轮')).rejects.toThrow('对话');
-      await expect(db.startRun('missing', '无主消息')).rejects.toThrow('会话不存在');
-      expect(await db.listRuns('missing')).toEqual([]);
-      await db.updateRun(runs[0].id, { status: 'paused' });
-      await other.startRun(conv, '新一轮');
-      await expect(db.updateRun(runs[0].id, { status: 'running' })).rejects.toThrow('对话');
-      expect((await db.listMessages(conv)).map(m => m.seq)).toEqual([1, 2]);
-    } finally {
-      await other.close();
-    }
+    const other = new HistoryStore();
+    other.connect(native);
+    const starts = await Promise.allSettled([db.startRun(conv, '查询'), other.startRun(conv, '冲突')]);
+    expect(starts.filter(s => s.status === 'fulfilled')).toHaveLength(1);
+    const runs = await db.listRuns(conv);
+    expect(runs).toHaveLength(1);
+    expect(runs[0].tabId).toBeUndefined();
+    expect(await db.listMessages(conv)).toMatchObject([{ runId: runs[0].id, text: runs[0].input, role: 'user' }]);
+    await db.updateRun(runs[0].id, { status: 'awaiting_confirmation' }, 'running');
+    await expect(other.startRun(conv, '新一轮')).rejects.toThrow('对话');
+    await expect(db.startRun('missing', '无主消息')).rejects.toThrow('无效的对话编号');
+    await expect(db.listRuns('missing')).rejects.toThrow();
+    await db.updateRun(runs[0].id, { status: 'paused' });
+    await other.startRun(conv, '新一轮');
+    await expect(db.updateRun(runs[0].id, { status: 'running' })).rejects.toThrow('状态');
+    expect((await db.listMessages(conv)).map(m => m.seq)).toEqual([1, 2]);
   });
 
   it('lets unbound runs in different conversations proceed and locks a tab only when claimed', async () => {
@@ -242,7 +156,7 @@ describe('persistent extension history', () => {
     expect(JSON.stringify(recent)).not.toMatch(/原始参数|隐藏字段/);
     expect(await db.getRun(prior.id)).toMatchObject({ status: 'uncertain' });
     expect(await db.hasPriorSubmission(run.id, key)).toBe(true);
-    await db.completeWithAnswer(run.id, '已核实');
+    await db.finishWithReply(run.id, '已核实', {status: 'completed'});
     await expect(record()).rejects.toThrow('当前运行');
   });
 
@@ -264,31 +178,63 @@ describe('persistent extension history', () => {
     expect((await db.recentSubmissions(conv))[0].assessment).toBeUndefined();
   });
 
+  it('only verifies exact same-origin links from successful browser receipts in this conversation', async () => {
+    const history = reopen();
+    const origin = 'https://catalog.invalid';
+    const siteKey = createHash('sha256').update(origin).digest('hex');
+    const source = await db.startRun(conv, '查商品');
+    await db.updateRun(source.id, { tabId: 7, siteKey });
+    const target = origin + '/detail?item=1';
+    const outside = 'https://other.invalid/related';
+    const note = origin + '/note';
+    const denied = [outside, origin + '/?token=fixture', origin + '/#fragment', 'javascript:void(0)'];
+    const receipt = async (id: string, tool: string, urls: string[], failed = false) => {
+      await db.reserveAction(source.id, id, tool, {});
+      await db.beginDispatched(source.id, id);
+      await db.markAction(source.id, id, failed ? 'failed' : 'succeeded', { observationId: 1 });
+      const historicalPage = { url: origin + '/list', text: note, links: urls.map(url => ['详情', url]) };
+      history.manager(source.id).appendMessage({
+        role: 'toolResult', toolName: tool, toolCallId: id, timestamp: Date.now(), isError: failed,
+        content: [{ type: 'text', text: 'live' }],
+        details: { runId: source.id, history: JSON.stringify({historicalPage}) },
+      });
+    };
+    await receipt('ok', 'dom_observe', [target, ...denied]);
+    await receipt('bad', 'dom_click', [origin + '/failed'], true);
+    await receipt('generated', 'update_plan', [origin + '/generated']);
+    await db.finishWithReply(source.id, note, {status:'completed'});
+    const next = await db.startRun(conv, '继续');
+    await db.updateRun(next.id, { tabId: 8, siteKey });
+    expect(await db.hasObservedUrl(next.id, target)).toBe(true);
+    for (const url of [...denied, target + '2', note, origin + '/failed', origin + '/generated'])
+      expect(await db.hasObservedUrl(next.id, url)).toBe(false);
+    const foreign = await db.startRun((await db.createConversation()).id, '其他对话');
+    await db.updateRun(foreign.id, { tabId: 9, siteKey });
+    expect(await db.hasObservedUrl(foreign.id, target)).toBe(false);
+    await db.finishWithReply(next.id, '好的', {status:'completed'});
+    const differentSite = await db.startRun(conv, '同一对话，另一个网站');
+    const otherSite = createHash('sha256').update(new URL(outside).origin).digest('hex');
+    await db.updateRun(differentSite.id, { tabId: 8, siteKey: otherSite });
+    expect(await db.hasObservedUrl(differentSite.id, target)).toBe(false);
+    expect(await db.hasObservedUrl(differentSite.id, outside)).toBe(false);
+  });
+
   it('recovers a known outcome without undoing the anti-replay guard', async () => {
     const run = await db.startRun(conv, '提交');
     await db.reserveAction(run.id, 'post', 'dom_click', {});
     await db.beginDispatched(run.id, 'post', key);
     await db.markAction(run.id, 'post', 'succeeded');
     await db.recordAssessment(conv, run.id, 'post', { runId: run.id, observedBy: 'post', outcome: 'failed' });
-    expect(await db.recoverInterruptedRuns()).toMatchObject([{ status: 'paused' }]);
+    reopen();
+    expect(await db.listRuns(conv)).toMatchObject([{ status: 'paused' }]);
     const next = await db.startRun(conv, '继续');
     expect(await db.hasPriorSubmission(next.id, key)).toBe(true);
-  });
-
-  it('does not summarize an active run when the user adds steering mid-turn', async () => {
-    const run = await db.startRun(conv, '初始输入'.repeat(300));
-    await db.appendMessage(conv, { role: 'user', text: '只是补充', taskId: run.id });
-    const context = await db.buildContext(conv, {
-      budgetTokens: 150, summarize: async ({ messages }) => [{ text: '误摘要', sourceIds: [messages[0].id] }],
-    });
-    expect(context.text).toContain('只是补充');
-    expect(await db.listSegments(conv)).toEqual([]);
   });
 
   it('never appends delayed steering to a different conversation or a closed run', async () => {
     const run = await db.startRun(conv, '打开草稿');
     const other = await db.createConversation();
-    const message = { role: 'user', text: '只查看', taskId: run.id } as const;
+    const message = { role: 'user', text: '只查看', runId: run.id } as const;
     await expect(db.appendMessage(other.id, message)).rejects.toThrow('重新发送');
     await db.updateRun(run.id, { status: 'stopped' });
     await expect(db.appendMessage(conv, message)).rejects.toThrow('重新发送');
@@ -296,43 +242,18 @@ describe('persistent extension history', () => {
     expect(await db.listMessages(conv)).toHaveLength(1);
   });
 
-  it('retries an offline summary from original messages once the model becomes available', async () => {
-    const old = await db.appendMessage(conv, {
-      role: 'user',
-      text: '原始约束' + '商品背景。'.repeat(150),
-    });
-    await db.appendMessage(conv, { role: 'assistant', text: '收到' });
-    await db.appendMessage(conv, { role: 'user', text: '继续' });
-    await db.buildContext(conv, {
-      budgetTokens: 500,
-      summarize: async () => {
-        throw new Error('offline');
-      },
-    });
-    expect(await db.listSegments(conv)).toEqual([]);
-    await db.buildContext(conv, {
-      budgetTokens: 500,
-      summarize: async () => [{ text: '原始约束', sourceIds: [old.id] }],
-    });
-    expect(await db.listSegments(conv)).toHaveLength(1);
-  });
-
   it('atomically writes exactly one final answer and does not finalize a cancelled task', async () => {
     const task = await db.startRun(conv, '回答');
     const answers = await Promise.allSettled([
-      db.completeWithAnswer(task.id, 'B'),
-      db.completeWithAnswer(task.id, 'B'),
+      db.finishWithReply(task.id, 'B', {status: 'completed'}),
+      db.finishWithReply(task.id, 'B', {status: 'completed'}),
     ]);
     expect(answers.filter((a) => a.status === 'fulfilled')).toHaveLength(1);
     expect(await db.getRun(task.id)).toMatchObject({ status: 'completed' });
     expect((await db.listMessages(conv)).map((m) => m.text)).toEqual(['回答', 'B']);
     const other = await db.startRun(conv, '第二次');
     await db.updateRun(other.id, { status: 'stopped' });
-    await expect(db.completeWithAnswer(other.id, '迟到')).rejects.toThrow();
-    await db.recordModelCall(other.id, { elapsedMs: 30, inputTokens: 42, responseId: 'rsp' });
-    expect(await db.listModelCalls(other.id)).toMatchObject([
-      { elapsedMs: 30, inputTokens: 42, responseId: 'rsp' },
-    ]);
+    await expect(db.finishWithReply(other.id, '迟到', {status: 'completed'})).rejects.toThrow();
     expect((await db.listMessages(conv)).map(m => m.text)).toEqual(['回答', 'B', '第二次']);
   });
 
@@ -342,9 +263,8 @@ describe('persistent extension history', () => {
     await db.reserveAction(task.id, 'b', 'read', {});
     await db.beginDispatched(task.id, 'a');
     const second = await db.startRun((await db.createConversation()).id, '未提交');
-    await db.close();
-    db = new HistoryStore(name);
-    const recovered = await db.recoverInterruptedRuns();
+    reopen();
+    const recovered = [...await db.listRuns(conv), ...await db.listRuns(second.conversationId)];
     expect(recovered.find((t) => t.id === task.id)).toMatchObject({
       status: 'uncertain',
       detail: expect.stringContaining('submit (a)'),
@@ -352,56 +272,8 @@ describe('persistent extension history', () => {
     expect(recovered.find((t) => t.id === second.id)?.status).toBe('paused');
     expect((await db.listActions(task.id)).map((a) => a.status).sort()).toEqual(['rejected', 'unknown']);
     expect(await db.beginDispatched(task.id, 'a')).toBe(false);
-    expect(await db.recoverInterruptedRuns()).toEqual([]);
+    reopen();
+    expect(await db.listRuns(conv)).toEqual(recovered.slice(0,1));
   });
 
-  it('compresses closed turns incrementally, preserves newer constraints and keeps exact result references', async () => {
-    const first = await db.appendMessage(conv, {
-      role: 'user',
-      text: '预算 500 元。' + '旧背景'.repeat(180),
-    });
-    const exact = await db.appendMessage(conv, {
-      role: 'assistant',
-      text: '三件商品',
-      data: {
-        items: [
-          { sku: 'B', price: 199 },
-          { sku: 'A', price: 229 },
-        ],
-      },
-    });
-    const recent = await db.appendMessage(conv, { role: 'user', text: '改成 300 元以内，打开第二件。' });
-    let calls = 0;
-    const options = {
-      budgetTokens: 750,
-      summarize: async () => {
-        calls++;
-        return [
-          { text: '旧预算为 500 元', sourceIds: [first.id] },
-          { text: 'invented', sourceIds: ['unknown source'] },
-        ];
-      },
-    };
-    const answer = await db.buildContext(conv, options);
-    expect(answer.estimatedTokens).toBeLessThanOrEqual(options.budgetTokens);
-    expect(answer.text).toContain(recent.text);
-    expect(answer.text).toContain(exact.id);
-    expect(answer.text.indexOf('"sku":"B"')).toBeLessThan(answer.text.indexOf('"sku":"A"'));
-    expect(answer.text).toContain(first.id);
-    expect(answer.text).not.toContain('invented');
-    expect((await db.readHistory(conv, [first.id]))[0].text).toBe(first.text);
-    await db.buildContext(conv, options);
-    expect(calls).toBe(1);
-  });
-
-  it('keeps tool request and reply together even when a pair would exceed the context budget', async () => {
-    await db.appendMessage(conv, { role: 'user', text: '检查状态' });
-    const q = await db.appendMessage(conv, { role: 'assistant', callId: 'pair', text: 'call' });
-    const r = await db.appendMessage(conv, { role: 'tool', callId: 'pair', text: 'reply'.repeat(100) });
-    const small = await db.buildContext(conv, { budgetTokens: 200 });
-    expect(small.text.includes(q.id)).toBe(small.text.includes(r.id));
-    const large = await db.buildContext(conv, { budgetTokens: 1500 });
-    expect(large.text).toContain(q.id);
-    expect(large.text).toContain(r.id);
-  });
 });

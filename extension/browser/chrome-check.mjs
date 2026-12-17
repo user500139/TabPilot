@@ -1,5 +1,7 @@
 // Run with: node extension/browser/chrome-check.mjs
 // This fixture extension uses host access only for the disposable loopback test site.
+import { piBridge } from '../../tests/pi-bridge.mjs';
+import { asFixtureInput } from '../../tests/pi-provider.mjs';
 import assert from 'node:assert/strict';
 import { mkdtemp, writeFile, rm, mkdir } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -9,6 +11,8 @@ import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 import { build } from 'vite';
 import { startSite } from '../../tests/site.mjs';
+import { checkScrollAreas } from '../../tests/scroll-areas.mjs';
+import { checkDisplayPrivacy } from '../../tests/display-privacy.mjs';
 import { checkCustomControls } from '../../tests/custom-controls.mjs';
 import { checkActionRisk } from '../../tests/action-risk.mjs';
 import { checkTableActions } from '../../tests/table-actions.mjs';
@@ -36,7 +40,9 @@ const site = createServer((req, res) => {
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
   res.end(req.url === '/topic/detail' ? '<p>消费组 consumer-popup</p>' : pageHtml);
 });
-let context, catalog;
+let context, catalog, worker;
+const bridge = await piBridge(dir, request => worker.evaluate(
+  params => globalThis.sample('fixture.sample', params), asFixtureInput(request)));
 try {
   await mkdir(ext);
   await writeFile(
@@ -44,7 +50,19 @@ try {
     `import * as api from ${JSON.stringify(join(here, 'index.ts'))};
      import { AgentRun } from ${JSON.stringify(join(here, '../agent/run.ts'))};
      import { historyStore } from ${JSON.stringify(join(here, '../history/index.ts'))};
-     Object.assign(globalThis, { api, AgentRun, historyStore });`,
+     const client = { async request(method,params) {
+       const response = await fetch(${JSON.stringify(bridge.url)}, {method:'POST',body:JSON.stringify({method,params})}).then(r=>r.json());
+       if(response.error) throw Error(response.error);
+       return response.result;
+     }};
+     historyStore.connect(client);
+     class Adapter extends AgentRun {
+       constructor(task,binding,native,note) {
+         globalThis.sample = native.request;
+         super(task,binding,client,note);
+       }
+     }
+     Object.assign(globalThis, { api, AgentRun: Adapter, historyStore });`,
   );
   await build({
     configFile: false,
@@ -78,7 +96,7 @@ try {
     viewport: null,
     args: [`--disable-extensions-except=${ext}`, `--load-extension=${ext}`],
   });
-  const worker =
+  worker =
     context.serviceWorkers()[0] || (await context.waitForEvent('serviceworker', { timeout: 10000 }));
   const p = context.pages()[0],
     other = await context.newPage();
@@ -92,6 +110,10 @@ try {
     worker.evaluate(
       async ({ func, args }) => {
         try {
+          if (['execute', 'prepareAction'].includes(func) && api.isWriteTool(args[1])) {
+            const click = ['dom_click', 'cdp_click', 'cdp_key', 'pw_click'].includes(args[1]);
+            args[2] = { waitForText: [], ...(click && { externalEffect: false, confirmBeforeAction: false }), ...args[2] };
+          }
           const data =
             func === 'execute'
               ? await api.executeAction(
@@ -123,6 +145,8 @@ try {
   const prepare = (name, args) => ok(invoke('prepareAction', binding, name, args));
   const execute = (name, args, approval = null) => ok(invoke('execute', binding, name, args, approval));
   const rejected = async (promise, code) => assert.equal((await promise).error, code);
+  await checkDisplayPrivacy({ p, binding, invoke, ok });
+  await checkScrollAreas({ p, binding, invoke, ok, rejected });
   await checkRichText({ p, worker, binding, invoke, ok });
   await checkCustomControls({ p, binding, invoke, ok, rejected });
   await checkActionRisk({ p, worker, binding, invoke, ok, rejected });
@@ -143,7 +167,7 @@ try {
     submit = controls.find((e) => e.label === '报名').ref;
   assert.ok(!JSON.stringify(await obs()).includes('tabpilot-test-secret'));
   assert.ok(!controls.some((e) => e.label === '密码'));
-  await execute('dom_fill', { ref: draft, value: '本次草稿' });
+  await execute('dom_fill', { ref: draft, value: '本次草稿', mode: 'replace' });
   assert.equal(await other.locator('input[name=draft]').inputValue(), '');
   const filter = controls.find((e) => e.label === '筛选').ref;
   await p.evaluate(() => {
@@ -177,14 +201,11 @@ try {
     const feedback = [];
     const native = {
       request: async (method, params) => {
-        if (method !== 'model.turn') throw new Error('Unused in this fixture');
-        const result = params.input.findLast((item) => item.type === 'function_call_output');
-        if (!result) return { output: [{
-          type: 'function_call', name: 'dom_click', call_id: 'async-filter',
-          arguments: JSON.stringify({ ref, waitForText: ['consumer-', '暂无结果', '无权限'] }),
-        }] };
-        feedback.push(JSON.parse(result.output));
-        return { output: [{ type: 'message', content: [{ type: 'output_text', text: 'consumer-a' }] }] };
+        if (method !== 'fixture.sample') throw new Error('Unused in this fixture');
+        const result = params.input.findLast((item) => item.role === 'toolResult');
+        if (!result) return { name: 'dom_click', id: 'async-filter', args: { externalEffect: false, confirmBeforeAction: false, ref, waitForText: ['consumer-', '暂无结果', '无权限'] } };
+        feedback.push(JSON.parse(result.content));
+        return { text: 'consumer-a' };
       },
     };
     const run = new AgentRun(task, binding, native, () => {});
@@ -211,7 +232,12 @@ try {
     const feedback = [];
     const native = { request: async (_method, params) => {
       round++;
-      if (round % 3 === 0) feedback.push(JSON.parse(params.input.findLast(i => i.type === 'function_call_output').output));
+      if (round === 11) {
+        const rejected = JSON.parse(params.input.findLast(i => i.role === 'toolResult').content);
+        if (!rejected.retryBlocked || rejected.dispatched) throw Error('Missing rejection');
+        return { text: '已核对重复操作' };
+      }
+      if (round % 3 === 0) feedback.push(JSON.parse(params.input.findLast(i => i.role === 'toolResult').content));
       let name = 'dom_observe', args = {};
       if (round === 10) {
         name = 'dom_click';
@@ -219,25 +245,30 @@ try {
       } else if (round % 3 === 1) {
         name = 'cdp_screenshot';
       } else if (round % 3 === 2) {
-        const output = params.input.findLast(item => item.type === 'function_call_output');
-        const shot = JSON.parse(output.output).data;
+        const output = params.input.findLast(item => item.role === 'toolResult');
+        const shot = JSON.parse(output.content).data;
         name = 'cdp_click';
         args = { snapshot: shot.snapshot,
           x: Math.round(position.x * shot.imageWidth / shot.viewport.width) + (round === 8 ? 2 : 0),
           y: Math.round(position.y * shot.imageHeight / shot.viewport.height),
           waitForText: ['未出现的消费组列表' + round] };
       }
-      return { output: [{ type: 'function_call', call_id: 'attempt-' + round, name, arguments: JSON.stringify(args) }] };
+      if (name === 'dom_click' || name === 'cdp_click')
+        args = { externalEffect: false, confirmBeforeAction: false, waitForText: [], ...args };
+      return { id: 'attempt-' + round, name, args };
     } };
     const run = new AgentRun(task, binding, native, () => {});
-    for (let i = 0; i < 10 && !run.done; i++) await run.step();
+    for (let i = 0; i < 11 && !run.done; i++) await run.step();
     return { task: await historyStore.getRun(task.id), actions: await historyStore.listActions(task.id), feedback };
   }, { binding, position, filter });
-  assert.equal(repeated.task.status, 'paused', JSON.stringify(repeated));
+  assert.equal(repeated.task.status, 'completed', JSON.stringify(repeated));
   assert.equal(await p.evaluate(() => window.fixtureClicks), 3);
   assert.deepEqual(repeated.actions.filter(a => a.tool === 'cdp_click').map(a => a.result.progress.count), [1, 2, 3]);
-  for (const item of [...repeated.actions.filter(a => a.tool === 'cdp_click').map(a => a.result), ...repeated.feedback]) {
-    assert.deepEqual(item.target, { ref: filter, role: 'button', label: '筛选', delivery: 'matched' });
+  const storedClicks = repeated.actions.filter(a => a.tool === 'cdp_click').map(a => a.result);
+  const delivery = { role: 'button', label: '筛选', delivery: 'matched' };
+  for (const item of storedClicks) assert.deepEqual(item.target, delivery);
+  for (const item of repeated.feedback) assert.deepEqual(item.target, { ref: filter, ...delivery });
+  for (const item of [...storedClicks, ...repeated.feedback]) {
     assert.match(item.summary, /命中.*筛选/);
     assert.match(item.summary, /未达预期/);
   }
@@ -259,9 +290,8 @@ try {
         },
       });
       if (round === 3)
-        return { output: [{ type: 'message', content: [{ type: 'output_text', text: '延迟列表已可见' }] }] };
-      return { output: [{ type: 'function_call', call_id: 'late-' + round, name: 'dom_click',
-        arguments: JSON.stringify({ ref: filter, waitForText: ['延迟列表已可见'] }) }] };
+        return { text: '延迟列表已可见' };
+      return { id: 'late-' + round, name: 'dom_click', args: { externalEffect: false, confirmBeforeAction: false, ref: filter, waitForText: ['延迟列表已可见'] } };
     } };
     const run = new AgentRun(task, binding, native, () => {});
     for (let i = 0; i < 3; i++) await run.step();
@@ -307,14 +337,11 @@ try {
       let turns = 0, sawDetail = false;
       const native = {
         request: async (method, params) => {
-          if (method !== 'model.turn') throw Error(method);
-          if (++turns === 1) return { output: [{
-            type: 'function_call', name: 'dom_click', call_id: 'topic-detail',
-            arguments: JSON.stringify({ ref, waitForText: ['consumer-popup'] }),
-          }] };
+          if (method !== 'fixture.sample') throw Error(method);
+          if (++turns === 1) return { name: 'dom_click', id: 'topic-detail', args: { externalEffect: false, confirmBeforeAction: false, ref, waitForText: ['consumer-popup'] } };
           sawDetail = params.input.some(item => typeof item.content === 'string' &&
             item.content.includes('consumer-popup') && item.content.includes('/topic/detail'));
-          return { output: [{ type: 'message', content: [{ type: 'output_text', text: '已读取消费组' }] }] };
+          return { text: '已读取消费组' };
         },
       };
       const run = new AgentRun(task, binding, native, () => {});
@@ -473,12 +500,12 @@ try {
   );
   await exerciseDrag(await execute('cdp_screenshot', {}));
   const oldScroll = await execute('cdp_screenshot', {});
-  await execute('dom_scroll', { delta: 150 });
+  await execute('dom_scroll', { target: 'document', delta: 150 });
   await rejected(
     invoke('prepareAction', binding, 'cdp_click', { snapshot: oldScroll.data.snapshot, x: 20, y: 20 }),
     'needs_observation',
   );
-  await execute('dom_scroll', { delta: 1550 });
+  await execute('dom_scroll', { target: 'document', delta: 1550 });
   assert.match((await obs()).text, /下方结果行/);
   await rejected(
     invoke('prepareAction', binding, 'dom_navigate', { url: 'https://example.org/' }),
@@ -519,6 +546,7 @@ try {
   );
 } finally {
   await context?.close();
+  bridge.close();
   await catalog?.close();
   if (site.listening) await new Promise((resolve) => site.close(resolve));
   await rm(dir, { recursive: true, force: true });

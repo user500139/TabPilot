@@ -1,9 +1,8 @@
-import 'fake-indexeddb/auto';
+import { respondWith, reopen, native } from './pi-harness';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { AgentRun } from '../extension/agent/run';
 import { HistoryStore, historyStore as db } from '../extension/history';
-import type { NativeClient } from '../extension/native';
-import type { Binding } from '../extension/browser';
+import { isWriteTool, type Binding } from '../extension/browser';
 import * as writes from '../extension/browser/write-observation';
 
 const transport = vi.hoisted(() => ({
@@ -26,24 +25,21 @@ vi.mock('../extension/browser', async (importOriginal) => ({
 
 const binding: Binding = { tabId: 211, documentId: 'doc', origin: 'http://localhost', marker: 'proof' };
 const toolCall = (id: string, name: string, args: Record<string, unknown> = {}) => ({
-  output: [{ type: 'function_call', name, call_id: id, arguments: JSON.stringify(args) }],
+  id, name,
+  args: {
+    ...(isWriteTool(name) && { waitForText: [] }),
+    ...(['dom_click', 'cdp_click', 'cdp_key', 'pw_click'].includes(name) &&
+      { externalEffect: false, confirmBeforeAction: false }),
+    ...args,
+  },
 });
-const submit = (id: string) => ({
-  output: [{ type: 'function_call', name: 'dom_click', call_id: id, arguments: '{"ref":"submit"}' }],
-});
-const answer = (text: string) => ({
-  output: [{ type: 'message', content: [{ type: 'output_text', text }] }],
-});
+const submit = (id: string) => toolCall(id, 'dom_click', { ref: 'submit' });
+const answer = (text: string) => ({ text });
 async function start(model: (params: { input: { content?: string }[]; tools: { name: string }[] }) => Promise<unknown>, goal = '提交报名，提交前给我确认', preferences = {}) {
   const conversation = await db.createConversation('任务控制测试');
   const task = await db.startRun(conversation.id, goal);
   await db.updateRun(task.id, { tabId: binding.tabId });
-  const native = {
-    request: async (method: string, params: { input: { content?: string }[] }) => {
-      if (method !== 'model.turn') throw new Error('意外的方法 ' + method);
-      return model(params);
-    },
-  } as NativeClient;
+  respondWith(model);
   return { task, run: new AgentRun(task, binding, native, () => {}, preferences) };
 }
 
@@ -76,12 +72,8 @@ describe('agent stop, interruption and submission delivery', () => {
 
   it('rejects invalid model calls and replays a duplicate without another page operation', async () => {
     transport.prepare.mockResolvedValue({ confirmation: null });
-    const invalid = {
-      output: [{ type: 'function_call', name: 'dom_fill', call_id: 'invalid', arguments: '!' }],
-    };
-    const unknown = {
-      output: [{ type: 'function_call', name: 'undeclared', call_id: 'unknown', arguments: '{}' }],
-    };
+    const invalid = toolCall('invalid', 'dom_fill', { bad: true });
+    const unknown = toolCall('unknown', 'undeclared');
     const calls = [invalid, unknown, submit('shared'), submit('shared'), answer('已完成')];
     const { run, task } = await start(async () => calls.shift());
     for (let i = 0; i < 5; i++) await run.step();
@@ -91,16 +83,7 @@ describe('agent stop, interruption and submission delivery', () => {
 
   it('stops a model that keeps requesting tools once the inference budget is exhausted', async () => {
     let count = 0;
-    const { task, run } = await start(async () => ({
-      output: [
-        {
-          type: 'function_call',
-          name: 'search_history',
-          call_id: 'search-' + ++count,
-          arguments: '{"query":"成本"}',
-        },
-      ],
-    }));
+    const { task, run } = await start(async () => toolCall('search-' + ++count, 'search_history', { query: '成本' }));
     for (let i = 0; i < 51; i++) await run.step();
     expect(count).toBe(50);
     expect(await db.getRun(task.id)).toMatchObject({
@@ -108,8 +91,8 @@ describe('agent stop, interruption and submission delivery', () => {
       detail: expect.stringContaining('50'),
     });
     const replies = (await db.listMessages(task.conversationId)).filter((m) => m.role === 'assistant');
-    expect(replies).toHaveLength(1);
-    expect(replies[0]?.text).toContain('search_history × 50');
+    expect(replies).toHaveLength(0); // The budget is a runtime notice, never an invented assistant reply.
+    expect(await db.listActions(task.id)).toHaveLength(50);
   });
 
   it('remembers a failed click and its target after a later tool result is appended', async () => {
@@ -120,7 +103,7 @@ describe('agent stop, interruption and submission delivery', () => {
     transport.execute.mockResolvedValue({ data: covered, summary: '已观察' });
     const decisions = [
       submit('click'),
-      { output: [{ type: 'function_call', name: 'dom_observe', call_id: 'observe', arguments: '{}' }] },
+      toolCall('observe', 'dom_observe'),
       answer('控件被遮挡'),
     ];
     const prompts: string[] = [];
@@ -131,6 +114,95 @@ describe('agent stop, interruption and submission delivery', () => {
     for (let i = 0; i < 3; i++) await run.step();
     expect(prompts[2]).toMatch(/第 1 轮失败.*dom_click.*目标按钮.*submit.*控件中心被遮挡/);
     expect(transport.execute).toHaveBeenCalledTimes(1);
+  });
+
+  it('returns a rejected link to the model and explains the previous turn without opening the page', async () => {
+    transport.observe.mockResolvedValue({ text: '商品乙', controls: [{ ref: 'link', label: '下载详情', role: 'link' }] });
+    transport.prepare.mockRejectedValueOnce(Object.assign(new Error('下载链接不可激活'), { code: 'unsupported_link' }));
+    const partial = '列表里有商品乙，未查到详情。';
+    const choices = [
+      toolCall('list', 'record_result_list', { items: [{ label: '商品乙', value: '', url: '' }] }),
+      toolCall('key', 'cdp_key', { ref: 'link', key: 'Enter' }),
+      toolCall('reply', 'report_partial_result', { answer: partial }),
+    ];
+    const { task, run } = await start(async () => choices.shift(), '查看商品乙详情');
+    for (let i = 0; i < 3; i++) await run.step();
+    expect((await db.getRun(task.id))?.status).toBe('paused');
+    const messages = await db.listMessages(task.conversationId);
+    expect(messages.find(m => m.role === 'assistant')?.text).toBe(partial);
+    expect(messages.find(m => m.role === 'tool')?.text).toContain('候选');
+    const next = await db.startRun(task.conversationId, '刚才为什么停了？');
+    const request = vi.fn(async () => answer('下载链接的按键操作被拦截了。'));
+    const followUp = new AgentRun(next, undefined, respondWith(request), () => {});
+    await followUp.step();
+    const prompt = JSON.stringify(request.mock.calls);
+    for (const fact of ['cdp_key', 'Enter', '下载详情', '下载链接不可激活', '执行已暂停'])
+      expect(prompt).toContain(fact);
+    expect(transport.execute).not.toHaveBeenCalled();
+    expect(transport.observe).toHaveBeenCalledTimes(1);
+  });
+
+  it('navigates directly to a prior observed link after restart without replaying a lookup or old handles', async () => {
+    const target = { ...binding, bind: async () => binding };
+    const href = binding.origin + '/detail?id=3';
+    const catalog = {
+      url: binding.origin + '/list', text: '第三件',
+      controls: [{ label: '第三件', href, ref: 'r-old-handle', value: 'old-field-value' }],
+    };
+    const nextPage = { url: binding.origin + '/other', text: '其他页面', controls: [] };
+    transport.prepare.mockResolvedValue({ confirmation: null });
+    transport.execute.mockResolvedValueOnce({ data: catalog, summary: '已观察' })
+      .mockResolvedValueOnce({ data: nextPage, summary: '已观察' })
+      .mockResolvedValueOnce({ summary: '已跳转' });
+    transport.observe.mockResolvedValue({ ...nextPage, url: href, text: '详情' });
+    const first = await db.startRun((await db.createConversation()).id, '查商品');
+    const choices = [toolCall('list', 'dom_observe'), answer('第三件已找到')];
+    const initial = new AgentRun(first, target, respondWith(async () => choices.shift()), () => {});
+    await initial.step();
+    await initial.step();
+    reopen();
+    const next = await db.startRun(first.conversationId, '打开第三件详情');
+    const follow = [toolCall('bind', 'dom_observe'), toolCall('go', 'dom_navigate', { url: href }), answer('已打开')];
+    const model = vi.fn(async () => follow.shift());
+    const agent = new AgentRun(next, target, respondWith(model), () => {});
+    expect(await db.hasObservedUrl(next.id, href)).toBe(false); // no new page lease yet
+    await agent.step();
+    expect(await db.hasObservedUrl(next.id, catalog.url)).toBe(true);
+    expect(await db.hasObservedUrl(next.id, href + '0')).toBe(false);
+    await agent.step();
+    await agent.step();
+    expect(await db.listActions(next.id)).toMatchObject([
+      { tool: 'dom_observe', status: 'succeeded' }, { tool: 'dom_navigate', status: 'succeeded' },
+    ]);
+    expect(model).toHaveBeenCalledTimes(3);
+    expect(JSON.stringify(model.mock.calls[0])).toContain(href);
+    expect(JSON.stringify(model.mock.calls)).not.toMatch(/r-old-handle|old-field-value/);
+    expect(transport.execute.mock.calls.map(([,name]) => name)).toEqual(['dom_observe','dom_observe','dom_navigate']);
+    expect(await db.hasObservedUrl(next.id, href)).toBe(false); // closed run
+  });
+
+  it('does not authorize model-generated URLs by rereading adjacent messages or result data', async () => {
+    const generated = binding.origin + '/guessed';
+    const supplied = binding.origin + '/provided';
+    const first = await db.startRun((await db.createConversation()).id, '之前的地址 ' + supplied);
+    const reply = await db.finishWithReply(first.id, generated, {status:'completed'}, { url: generated });
+    const next = await db.startRun(first.conversationId, '打开之前的地址');
+    const calls = [
+      toolCall('history', 'read_history', { message_ids: [reply.id] }),
+      toolCall('guess', 'dom_navigate', { url: generated }),
+      toolCall('user', 'dom_navigate', { url: supplied }),
+      answer('已打开'),
+    ];
+    transport.prepare.mockResolvedValue({ confirmation: null });
+    const agent = new AgentRun(next, binding, respondWith(async () => calls.shift()), () => {});
+    for (let i = 0; i < 4; i++) await agent.step();
+    expect(await db.listActions(next.id)).toMatchObject([
+      { tool: 'read_history', status: 'succeeded' },
+      { callId: 'guess', status: 'failed', result: { summary: expect.stringContaining('核对目标链接') } },
+      { callId: 'user', status: 'succeeded' },
+    ]);
+    expect(transport.execute).toHaveBeenCalledTimes(1);
+    expect(transport.execute.mock.calls[0][2].url).toBe(supplied);
   });
 
   it('keeps the named entry and its row action in a large page observation', async () => {
@@ -145,9 +217,13 @@ describe('agent stop, interruption and submission delivery', () => {
     transport.observe.mockResolvedValue({ text: name, controls });
     let prompt = '';
     const { run } = await start(async ({ input }) => {
-      prompt = input[0]?.content ?? '';
+      if (input.length === 1) return toolCall('read', 'dom_observe');
+      prompt = input.at(-1)?.content ?? '';
       return answer('已找到主题');
     }, '查看 ' + name + ' 的消费组');
+    transport.prepare.mockResolvedValue({ confirmation: null });
+    transport.execute.mockResolvedValue({ data: { text: name, controls }, summary: '已读取' });
+    await run.step();
     await run.step();
     expect(prompt).toContain('topic-name');
     expect(prompt).toContain('topic-detail');
@@ -173,8 +249,12 @@ describe('agent stop, interruption and submission delivery', () => {
     expect(offered[5]).toContain('report_partial_result');
     expect(transport.prepare.mock.calls.filter(([, name]) => name === 'cdp_screenshot')).toHaveLength(3);
     expect(transport.execute.mock.calls.filter(([, name]) => name === 'cdp_screenshot')).toHaveLength(3);
-    expect((await db.listActions(task.id)).find(a => a.callId === '7')?.status).toBe('rejected');
-    expect(await db.getRun(task.id)).toMatchObject({ status: 'paused', detail: expect.stringContaining('3 次') });
+    // Pi rejects a removed tool before it can reach the adapter.
+    expect((await db.listActions(task.id)).some(a => a.callId === '7')).toBe(false);
+    expect(offered[6]).not.toContain('cdp_screenshot');
+    expect(offered.length).toBe(8);
+    expect(run.done).toBe(false);
+    await run.stop();
   });
 
   it('resets on success, counts different errors separately and re-enables screenshots on a new page visit', async () => {
@@ -215,12 +295,10 @@ describe('agent stop, interruption and submission delivery', () => {
     for (let i = 0; i < 5; i++) await run.step();
     expect(transport.execute).toHaveBeenCalledTimes(1);
     expect(await db.getRun(task.id)).toMatchObject({
-      status: 'paused', detail: expect.stringMatching(/第 3 轮.*dom_click.*covered.*被遮挡.*失败 3 次/),
+      status: 'paused', detail: '执行已暂停',
     });
     const reply = (await db.listMessages(task.conversationId)).at(-1)?.text;
-    expect(reply).toContain('列表仍被遮挡');
-    expect(reply).toContain('失败 3 次');
-    expect(reply).not.toContain('最近一次失败');
+    expect(reply).toBe('已展开详情，列表仍被遮挡。');
   });
 
   it('reports the blocked click separately from a later screenshot failure', async ({ onTestFinished }) => {
@@ -241,8 +319,9 @@ describe('agent stop, interruption and submission delivery', () => {
       if (name === 'cdp_screenshot') throw new Error('截图时页面变化');
       return { summary: '已执行', data: page };
     });
-    let round = 0;
-    const { run, task } = await start(async () => {
+    let round = 0, context = '';
+    const { run, task } = await start(async ({input}) => {
+      context = JSON.stringify(input);
       const id = String(++round);
       if ([5, 10, 15].includes(round)) return toolCall(id, 'cdp_click', {
         snapshot: 'private-snapshot-' + id, x: 100, y: 120, waitForText: ['private-expected-text'],
@@ -253,13 +332,10 @@ describe('agent stop, interruption and submission delivery', () => {
     }, '检查详情');
     for (let i = 0; i < 22; i++) await run.step();
     expect(wait).toHaveBeenCalledTimes(3);
-    const detail = (await db.getRun(task.id))?.detail;
-    expect(detail).toMatch(/第 15 轮.*cdp_click.*详情.*3 次.*未观察到预期结果/);
-    expect(detail).not.toContain('截图');
+    expect(context).toMatch(/未达预期累计 3 次/);
+    expect(context).toMatch(/第 21 轮失败.*cdp_screenshot.*截图时页面变化/);
     const reply = (await db.listMessages(task.conversationId)).at(-1)?.text;
-    expect(reply).toContain(detail);
-    expect(reply).toContain('已打开列表，未能进入详情。');
-    expect(reply).toMatch(/最近一次失败\n第 21 轮失败（累计 1 次）.*cdp_screenshot.*截图时页面变化/);
+    expect(reply).toBe('已打开列表，未能进入详情。');
     expect(reply).not.toContain('private-');
   });
 
@@ -283,11 +359,17 @@ describe('agent stop, interruption and submission delivery', () => {
       toolCall('4', 'dom_observe'),
       ...[5, 6, 7, 8].map(n => toolCall(String(n), 'cdp_screenshot')),
     ];
-    const { run, task } = await start(async () => calls.shift(), '检查详情');
+    let finalInput = '';
+    const { run, task } = await start(async ({input}) => {
+      finalInput = JSON.stringify(input);
+      return calls.shift() ?? answer('详情已加载，截图不可用');
+    }, '检查详情');
     for (let i = 0; i < 8; i++) await run.step();
-    const reply = (await db.listMessages(task.conversationId)).at(-1)?.text;
-    expect(reply).toMatch(/第 7 轮.*cdp_screenshot.*失败 3 次/);
-    expect(reply).not.toMatch(/第 3 轮|未达预期累计 3 次|3 次未观察到预期结果/);
+    expect((await db.listActions(task.id)).some(a => a.callId === '8')).toBe(false);
+    expect(finalInput).toMatch(/第 7 轮.*cdp_screenshot.*失败 3 次/);
+    expect(finalInput).toContain('详情已加载');
+    expect(run.done).toBe(true);
+    await run.stop();
   });
 
   it('rejects the same parameterized target even if the observation options change', async () => {
@@ -300,18 +382,18 @@ describe('agent stop, interruption and submission delivery', () => {
     for (let i = 0; i < 4; i++) await run.step();
     expect(transport.prepare).toHaveBeenCalledTimes(3);
     expect(transport.execute).not.toHaveBeenCalled();
-    expect(await db.getRun(task.id)).toMatchObject({ status: 'paused' });
+    expect((await db.listActions(task.id)).find(a => a.callId === '4')?.status).toBe('rejected');
+    expect(run.done).toBe(false);
+    await run.stop();
   });
 
   it('saves a partial answer on the last round without dispatching another browser operation', async () => {
     let calls = 0;
     const { run, task } = await start(async () => {
       const last = ++calls === 50;
-      return { output: [{
-        type: 'function_call', call_id: 'round-' + calls,
-        name: last ? 'report_partial_result' : 'search_history',
-        arguments: last ? '{"answer":"权限已核实，consumer 列表仍待核实。"}' : '{"query":"权限"}',
-      }] };
+      return last
+        ? toolCall('round-' + calls, 'report_partial_result', { answer: '权限已核实，consumer 列表仍待核实。' })
+        : toolCall('round-' + calls, 'search_history', { query: '权限' });
     });
     for (let i = 0; i < 51; i++) await run.step();
     expect(calls).toBe(50);
@@ -325,8 +407,7 @@ describe('agent stop, interruption and submission delivery', () => {
     let calls = 0;
     const { run, task } = await start(async () => {
       if (++calls === 50) return submit('last-submit');
-      return { output: [{ type: 'function_call', name: 'search_history',
-        call_id: 'round-' + calls, arguments: '{"query":"报名"}' }] };
+      return toolCall('round-' + calls, 'search_history', { query: '报名' });
     });
     for (let i = 0; i < 50; i++) await run.step();
     expect((await db.getRun(task.id))?.status).toBe('awaiting_confirmation');
@@ -336,7 +417,7 @@ describe('agent stop, interruption and submission delivery', () => {
     expect(calls).toBe(50);
     expect(transport.execute).toHaveBeenCalledTimes(1);
     expect((await db.getRun(task.id))?.status).toBe('uncertain');
-    expect((await db.listMessages(task.conversationId)).at(-1)?.text).toContain('回执仍待核实');
+    expect((await db.getRun(task.id))?.detail).toContain('提交已发出，结果待核对');
   });
 
   it('uses one conversation grant for ordinary controls and verifies automatic submission', async () => {
@@ -369,9 +450,9 @@ describe('agent stop, interruption and submission delivery', () => {
   });
 
   it('keeps optional planning local and ends a clarification without a web action or review', async () => {
-    const respond = vi.fn().mockResolvedValueOnce(toolCall('plan', 'update_plan', { steps: ['核对信息', '填写'] }))
+    const respond = vi.fn().mockResolvedValueOnce(toolCall('plan', 'update_plan', { steps: ['核对信息', '填写'], progress: '' }))
       .mockImplementationOnce(async ({ input }) => {
-        expect(JSON.stringify(input.find(m => m.type === 'function_call_output'))).toContain('核对信息');
+        expect(JSON.stringify(input.find(m => m.role === 'toolResult'))).toContain('核对信息');
         return answer('先告诉我日期好吗？');
       });
     const { run, task } = await start(respond, '帮我报名', { reviewAnswers: true });
@@ -406,7 +487,7 @@ describe('agent stop, interruption and submission delivery', () => {
     const messages = await db.listMessages(task.conversationId);
     expect(messages.map(m => m.role)).toEqual(['user', 'assistant']);
     expect(messages.at(-1)?.text).toBe(mode === 'correct' ? '已核实的答案' : '候选答案');
-    expect((await db.listModelCalls(task.id))).toHaveLength(3);
+
   });
 
   it('discards a stale model proposal when a clarification arrives during preparation', async () => {
@@ -531,15 +612,12 @@ describe('agent stop, interruption and submission delivery', () => {
     const c = await db.createConversation();
     const t = await db.startRun(c.id, '查找');
     const nextWorker = new HistoryStore();
-    try {
-      await db.reserveAction(t.id, 'call', 'read', {});
-      await nextWorker.updateRun(t.id, { status: 'stopped' }, 'running');
-      expect(await db.beginDispatched(t.id, 'call')).toBe(false);
-      await expect(db.completeWithAnswer(t.id, '迟到的回复')).rejects.toThrow();
-      expect((await nextWorker.listMessages(c.id)).map(m => m.role)).toEqual(['user']);
-    } finally {
-      await nextWorker.close();
-    }
+    nextWorker.connect(native);
+    await db.reserveAction(t.id, 'call', 'read', {});
+    await nextWorker.updateRun(t.id, { status: 'stopped' }, 'running');
+    expect(await db.beginDispatched(t.id, 'call')).toBe(false);
+    await expect(db.finishWithReply(t.id, '迟到的回复', {status: 'completed'})).rejects.toThrow();
+    expect((await nextWorker.listMessages(c.id)).map(m => m.role)).toEqual(['user']);
   });
 
   it('blocks the same submission under a new call ID and requires verification after a worker restart', async () => {
@@ -552,16 +630,14 @@ describe('agent stop, interruption and submission delivery', () => {
     await db.reserveAction(t.id, 'b', 'pw_click', { fingerprint: 'two' });
     expect(await db.beginDispatched(t.id, 'b', key)).toBe(false);
     const secondWorker = new HistoryStore();
-    try {
-      await secondWorker.recoverInterruptedRuns();
-      expect(await secondWorker.getRun(t.id)).toMatchObject({ status: 'uncertain' });
-      expect((await secondWorker.listActions(t.id)).map((a) => a.status).sort()).toEqual([
-        'rejected',
-        'succeeded',
-      ]);
-    } finally {
-      await secondWorker.close();
-    }
+    secondWorker.connect(native);
+    reopen();
+    await secondWorker.listRuns(c.id);
+    expect(await secondWorker.getRun(t.id)).toMatchObject({ status: 'uncertain' });
+    expect((await secondWorker.listActions(t.id)).map((a) => a.status).sort()).toEqual([
+      'rejected',
+      'succeeded',
+    ]);
   });
 });
 
@@ -591,7 +667,7 @@ describe('multi-page work within one run', () => {
     });
   }
 
-  it.each([false, true])('keeps the starting list after navigation and compaction, explicit save %s', async save => {
+  it.each([false, true])('keeps the starting list after navigation and plan updates, explicit save %s', async save => {
     fixture();
     const calls = [
       toolCall('read', 'dom_observe'),
@@ -610,7 +686,6 @@ describe('multi-page work within one run', () => {
     }, '核对前三项');
     while (calls.length && !run.done) await run.step();
     expect(inputs.at(-3)).toContain('茉莉壶');
-    expect(inputs.at(-2)).toContain('已压缩');
     expect(inputs.at(-2)).toContain('海棠碟');
     expect(inputs.at(-2)).toContain('第一项 720');
     expect(inputs.at(-1)).toContain('仓位 720');
@@ -618,15 +693,17 @@ describe('multi-page work within one run', () => {
     expect(transport.execute).toHaveBeenCalledTimes(3);
   });
 
-  it('warns then pauses identical trips despite fresh page refs and intervening observations', async () => {
+  it('warns and lets the model respond after identical trips despite fresh page refs and intervening observations', async () => {
     fixture();
     let n = 0;
     const { run, task } = await start(async () => {
       const id = String(n++);
+      if (n === 12) return answer('需要换一个入口。');
       return n % 2 ? toolCall(id, 'dom_click', { ref: 'go' + (n - 1) / 2 }) : toolCall(id, 'dom_observe');
     }, '核对前三项');
     for (let i = 0; i < 15 && !run.done; i++) await run.step();
-    expect((await db.getRun(task.id))?.status).toBe('paused');
+    expect((await db.getRun(task.id))?.status).toBe('completed');
+    expect((await db.listMessages(task.conversationId)).at(-1)?.text).toBe('需要换一个入口。');
     const clicks = (await db.listActions(task.id)).filter(a => a.tool === 'dom_click');
     expect(clicks).toHaveLength(6);
     expect(clicks[3].result?.summary).toContain('重复跳转');

@@ -12,8 +12,12 @@ function messageText(input: unknown) {
 }
 
 export default defineBackground(() => {
-  const ready = db.recoverInterruptedRuns();
   const native = new NativeClient();
+  db.connect(native);
+  const ready = chrome.storage.local.get('piProfile').then(async ({ piProfile }) => {
+    native.profile = typeof piProfile === 'string' ? piProfile : crypto.randomUUID();
+    if (!piProfile) await chrome.storage.local.set({ piProfile: native.profile });
+  });
   const panels = new Set<chrome.runtime.Port>();
   const runs = new Set<AgentRun>();
   // Only an explicit Playwright connection needs to keep a page binding between runs.
@@ -167,14 +171,14 @@ export default defineBackground(() => {
           }
         }
         case 'steer':
-        case 'step':
+        case 'drive':
         case 'confirm':
         case 'stop': {
           if (!run || params.runId !== run.record.id) throw new Error('当前侧栏未绑定此轮对话');
           const current = run;
           try {
             if (method === 'steer') return await current.steer(messageText(params.input));
-            if (method === 'step') return await current.step();
+            if (method === 'drive') return await current.drive();
             if (method === 'confirm')
               return await current.confirm(params.callId, params.approved === true);
             await current.stop();

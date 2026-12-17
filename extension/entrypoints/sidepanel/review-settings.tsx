@@ -1,8 +1,7 @@
-import React, { useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { readPreferences, type Preferences } from '../../preferences';
 
-// Keep the mode visible next to the target, including for users upgrading
-// from builds that always masked captures. A running turn keeps its mode.
+// A running turn keeps its screenshot mode until the next user message.
 export function ScreenshotMode({ active }: { active: boolean }) {
   const [raw, setRaw] = useState<boolean>();
   useEffect(() => {

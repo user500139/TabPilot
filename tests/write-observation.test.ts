@@ -20,9 +20,12 @@ it('keeps screenshot preferences and read-only permission out of model arguments
   }
 });
 
-it('observes a normal write immediately and accepts existing calls without waitForText', async () => {
-  const args = { ref: 'r-test123456', value: 'topic' };
-  expect(() => checkArgs('dom_fill', args)).not.toThrow();
+it('observes a write immediately when the required waitForText is empty', async () => {
+  const input = { ref: 'r-test123456', value: 'topic' };
+  const args = { ...input, mode: 'replace', waitForText: [] };
+  expect(() => checkArgs('dom_fill', { ...input, mode: 'replace' })).toThrow(/waitForText/);
+  expect(() => checkArgs('dom_fill', { ...input, waitForText: [] })).toThrow(/mode/);
+  expect(() => checkArgs('dom_click', { ref: input.ref, waitForText: [] })).toThrow(/externalEffect/);
   for (const mode of ['replace', 'append', 'insert'])
     expect(() => checkArgs('dom_fill', { ...args, mode })).not.toThrow();
   expect(() => checkArgs('dom_fill', { ...args, mode: 'html' })).toThrow();

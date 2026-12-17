@@ -28,7 +28,7 @@ export class Outcomes {
   add(action: Action) {
     const actionId = 'A' + (this.entries.size + 1);
     this.entries.set(actionId, {
-      runId: action.taskId, callId: action.callId, tool: action.tool,
+      runId: action.runId, callId: action.callId, tool: action.tool,
       siteKey: action.siteKey, status: action.status, outcome: action.assessment?.outcome,
       summary: (action.result as {summary?: string} | undefined)?.summary?.slice(0, 240),
     });

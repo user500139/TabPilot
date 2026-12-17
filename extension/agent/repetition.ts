@@ -1,6 +1,6 @@
 import type { WriteObservationStatus } from '../browser/write-observation';
 import type { ClickTarget, PageObservation } from '../browser/page';
-import { canonicalJson } from '../history/storage';
+import { canonicalJson } from '../history/action-descriptor';
 
 const LIMIT = 3;
 type Args = Record<string, unknown>;
@@ -31,7 +31,11 @@ function controlState(page: PageObservation, ref?: string) {
 }
 
 function observedProgress(op: Operation, before: PageObservation, after: PageObservation) {
-  if (op.name === 'dom_scroll' && before.scrollY !== after.scrollY) return '页面滚动位置已变化';
+  if (op.name === 'dom_scroll') {
+    if (before.scrollY !== after.scrollY) return '页面滚动位置已变化';
+    if (before.scrollAreas?.some(a => after.scrollAreas?.some(b => a.target === b.target && a.top !== b.top)))
+      return '区域滚动位置已变化';
+  }
   const a = controlState(before, op.ref);
   const b = controlState(after, op.ref);
   if (a && b && canonicalJson(a) !== canonicalJson(b)) return '目标控件状态已变化';
@@ -53,7 +57,7 @@ export class RepetitionDetector {
   // records, tabs, form values and changing results even on the same SPA route.
   navigation(before: PageObservation, after: PageObservation, target?: ClickTarget) {
     const identity = (page: PageObservation) => [
-      page.url, page.title, page.text, page.scrollY,
+      page.url, page.title, page.text, page.scrollY, page.scrollAreas?.map(a => [a.label, a.top, a.max]),
       page.controls.map(c => [c.label, c.rowHint, c.href, c.selected, c.expanded, c.value]),
     ];
     this.routes.push(JSON.stringify([identity(before), target?.label, target?.rowHint, identity(after)]));

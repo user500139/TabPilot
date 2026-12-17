@@ -15,7 +15,28 @@ export interface Control {
   href?: string;
   options?: { value: string; label: string }[];
 }
+export interface ScrollArea {
+  target: string;
+  label: string;
+  top: number;
+  max: number;
+  height: number;
+  rect: Box;
+  preview?: string;
+}
+export interface ScrollReceipt {
+  target: string;
+  label: string;
+  kind: 'document' | 'element';
+  before: number;
+  after: number;
+  moved: number;
+  max: number;
+  atTop: boolean;
+  atBottom: boolean;
+}
 export interface PageObservation {
+  scrollAreas?: ScrollArea[];
   pageVisit?: number;
   scrollY?: number;
   origin: string;
@@ -65,6 +86,8 @@ export type EditPlan = { text: string; skip: boolean };
 type PageState = {
   marker: string;
   refs: Map<string, RefEntry>;
+  areas: Map<string, HTMLElement>;
+  areaIds: WeakMap<HTMLElement, string>;
   byNode: WeakMap<HTMLElement, RefEntry>;
   listenerNodes: WeakSet<Element>;
   clickIdentities: Map<string, string>;
@@ -120,6 +143,8 @@ export async function pageKernel(op: string, marker: string, args: Args, approve
           window.removeEventListener('scroll', shifted, true);
         },
         refs: new Map(),
+        areas: new Map(),
+        areaIds: new WeakMap(),
         byNode: new WeakMap(),
         listenerNodes: new WeakSet(),
         clickIdentities: new Map(),
@@ -214,7 +239,7 @@ export async function pageKernel(op: string, marker: string, args: Args, approve
     }
     const trim = (v: string, n: number) => v.replace(/\s+/g, ' ').trim().slice(0, n);
     const obviousSecrets =
-      /密码|验证码|证件号|银行卡|身份证|安全码|api[\s_-]?key|access[\s_-]?token|authorization|secret|pass(word|code)?\b|one[\s-]?time|credit[\s_-]?card|card[\s_-]?(number|no)|cc[\s_-]?(num|csc)|cvv|otp|cvc/i;
+      /密码|验证码|密钥|秘钥|私钥|令牌|口令|证件号|银行卡|身份证|安全码|(?:api|private)[\s_-]?key|(?:access|refresh|auth)[\s_-]?token|authorization|secret|pass(word|code)?\b|one[\s-]?time|credit[\s_-]?card|card[\s_-]?(number|no)|cc[\s_-]?(num|csc)|cvv|otp|cvc/i;
     const genericSecret =
       /(?:\bBearer\s+[A-Za-z0-9._~+\/-]{8,}|\bsk-[A-Za-z0-9_-]{10,}|\bgh[pousr]_[a-zA-Z0-9]{16,}|\beyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)/g;
     const privateSelector =
@@ -279,29 +304,91 @@ export async function pageKernel(op: string, marker: string, args: Args, approve
     const privateNodes = [
       ...new Set([...document.querySelectorAll<HTMLElement>(privateSelector), ...els.filter(isPrivate)]),
     ];
-    const values = privateNodes.flatMap((el) => {
+    const values = new Set(privateNodes.flatMap((el) => {
       const value = (el as HTMLInputElement).value;
       return [typeof value === 'string' ? value : '', el.textContent || ''].filter(Boolean);
-    });
-    function safe(text: string) {
-      let value = text.replace(genericSecret, '[已隐藏]');
-      for (const secret of values) if (secret) value = value.split(secret).join('[已隐藏]');
+    }));
+    // Read-only settings often render a label and a plain text value in separate
+    // cells. Find values before viewport clipping so off-screen labels still
+    // protect visible values and their mirrors in control labels and row hints.
+    const field = /(?:(?:(?:client|app|sso|api|access|auth|refresh|session)[ _-]?)?(?:secret(?:[ _-]?key)?|token|password|passcode|authorization|cookie|(?:api|private)[ _-]?key)|密钥|秘钥|私钥|令牌|密码|口令|验证码)/i;
+    const labelOnly = new RegExp('(?:^|[^a-z0-9-])' + field.source + String.raw`["']?\s*[:：=]?\s*$`, 'i');
+    const inlineField = new RegExp('(' + field.source +
+      String.raw`["']?[ \t]*(?:[:：=]\s*|\r?\n\s*)(?:(?:Basic|Bearer)\s+)?)(?:"([^"]+)"|'([^']+)'|([^\s"'&,，;；<>]+))`, 'gi');
+    const placeholder = /^(?:[-—*•●]+|未(?:设置|配置|启用|开启)|已?(?:禁用|启用|开启|关闭|配置)|无|enabled|disabled|true|false|null|none|\[已隐藏\])$/i;
+    function rememberValue(raw: string) {
+      const value = raw.trim().replace(/^[:：=]\s*/, '');
+      if (value && !placeholder.test(value)) values.add(value);
+    }
+    function rememberCell(cell: Node) {
+      if (cell instanceof Element) {
+        const walker = document.createTreeWalker(cell, NodeFilter.SHOW_TEXT);
+        while (walker.nextNode()) rememberValue(walker.currentNode.textContent || '');
+      } else rememberValue(cell.textContent || '');
+    }
+    function rememberAfter(label: Node) {
+      const header = label.parentElement?.closest('th');
+      const row = header?.closest('tr');
+      if (header && row && !row.querySelector('td')) {
+        for (const entry of header.closest('table')?.rows ?? []) {
+          const cell = entry.cells[header.cellIndex];
+          if (cell?.tagName === 'TD') rememberCell(cell);
+        }
+        return;
+      }
+      // Walk past wrappers and separators, but never cross a row boundary.
+      const boundary = label.parentElement?.closest('tr,[role=row],li,section,form,body');
+      for (let node: Node | null = label; node && node !== boundary; node = node.parentElement) {
+        for (let next = node.nextSibling; next; next = next.nextSibling) {
+          if (next.nodeType === Node.COMMENT_NODE) continue;
+          if (next instanceof Element && next.matches('section,form,main,article,nav,table,script,style')) return;
+          // A detached form label with no field must not hide the next paragraph.
+          if (node instanceof HTMLLabelElement && next instanceof HTMLParagraphElement &&
+              !/[:：=]\s*$/.test(node.textContent || '')) return;
+          if (next instanceof HTMLInputElement || next instanceof HTMLTextAreaElement ||
+              next instanceof HTMLSelectElement) {
+            rememberValue(next.value);
+            return;
+          }
+          if (!next.textContent?.replace(/[:：=\s]/g, '')) continue;
+          rememberCell(next);
+          return;
+        }
+      }
+    }
+    const credentials = document.createTreeWalker(document.body || root, NodeFilter.SHOW_TEXT);
+    while (credentials.nextNode()) {
+      const node = credentials.currentNode;
+      const raw = node.textContent || '';
+      if (!field.test(raw) || node.parentElement?.closest('script,style,noscript,template')) continue;
+      if (labelOnly.test(raw)) rememberAfter(node);
+      for (const match of raw.matchAll(inlineField)) rememberValue(match[2] || match[3] || match[4]!);
+    }
+    // Keep original DOM offsets until after clipping the visible part of a line.
+    const hide = (value: string) => '\0'.repeat(value.length);
+    const privateParam = (key: string) => obviousSecrets.test(key) || field.test(key) ||
+      /^(code|sig|signature|token|auth|key|ticket|session(id)?)$/i.test(key);
+    function masked(text: string) {
+      let value = text.replace(inlineField, (full, prefix, quoted, single, bare) =>
+        placeholder.test(quoted || single || bare) ? full : prefix + hide(full.slice(prefix.length)));
+      value = value.replace(/[?&#]([^?&#=\s]+)=([^&#\s]+)/g, (full, key, raw) =>
+        privateParam(key) ? full.slice(0, -raw.length) + hide(raw) : full);
+      value = value.replace(genericSecret, hide);
+      for (const secret of values) if (value.includes(secret)) value = value.split(secret).join(hide(secret));
       return value;
     }
+    const display = (text: string) => text.replace(/\0+/g, '[已隐藏]');
+    const safe = (text: string) => display(masked(text));
     function publicUrl(raw: string) {
       try {
         const url = new URL(raw, location.href);
         if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return '';
         url.hash = '';
-        for (const key of [...url.searchParams.keys()]) {
-          if (
-            obviousSecrets.test(key) ||
-            /^(code|sig|signature|token|auth|key|ticket|session(id)?)$/i.test(key) ||
-            safe(url.searchParams.get(key) || '') !== url.searchParams.get(key)
-          )
-            url.searchParams.delete(key);
-        }
-        return safe(url.href);
+        // Do not turn a credential-bearing link into a different navigable URL.
+        for (const [key, value] of url.searchParams)
+          if (privateParam(key) || safe(value) !== value) return '';
+        const path = decodeURIComponent(url.pathname);
+        return safe(path) === path && safe(url.href) === url.href ? url.href : '';
       } catch {
         return '';
       }
@@ -320,16 +407,85 @@ export async function pageKernel(op: string, marker: string, args: Args, approve
         !el.closest('[hidden],[inert],[aria-hidden="true"]')
       );
     }
+    // A row can be on screen in window coordinates yet be clipped by a
+    // scroller. Reuse each ancestor clip during this synchronous observation.
+    type Clip = Pick<DOMRect, 'left' | 'right' | 'top' | 'bottom'>;
+    const viewportClip = { left: 0, top: 0, right: width, bottom: height };
+    const clips = new WeakMap<Element, Clip>();
+    function clipFor(parent: Element | null): Clip {
+      if (!parent || parent === root) return viewportClip;
+      const existing = clips.get(parent);
+      if (existing) return existing;
+      const outer = clipFor(parent.parentElement);
+      const style = getComputedStyle(parent);
+      const x = style.overflowX !== 'visible', y = style.overflowY !== 'visible';
+      let result = outer;
+      if ((x || y) && parent !== document.scrollingElement && style.display !== 'contents') {
+        const rect = parent.getBoundingClientRect();
+        const left = rect.left + parent.clientLeft, top = rect.top + parent.clientTop;
+        result = {
+          left: x ? Math.max(outer.left, left) : outer.left,
+          right: x ? Math.min(outer.right, left + parent.clientWidth) : outer.right,
+          top: y ? Math.max(outer.top, top) : outer.top,
+          bottom: y ? Math.min(outer.bottom, top + parent.clientHeight) : outer.bottom,
+        };
+      }
+      clips.set(parent, result);
+      return result;
+    }
+    function intersection(r: Clip, clip: Clip) {
+      const x = Math.max(r.left, clip.left), y = Math.max(r.top, clip.top);
+      const w = Math.min(r.right, clip.right) - x, h = Math.min(r.bottom, clip.bottom) - y;
+      if (w > 0 && h > 0) return { x, y, w, h };
+    }
+    function visibleBox(el: HTMLElement) {
+      return intersection(el.getBoundingClientRect(), clipFor(el.parentElement));
+    }
+    // A single wrapped text node (for example a log or <pre>) can span many
+    // scroll positions. Locate the first and last visible line by DOM offsets.
+    function visibleText(node: Text, clip: Clip) {
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      const rects = Array.from(range.getClientRects());
+      if (!rects.some(r => intersection(r, clip))) return '';
+      const raw = node.data;
+      if (rects.length === 1 || rects.every(r => r.bottom > clip.top && r.top < clip.bottom))
+        return safe(raw);
+      function boundary(start: boolean) {
+        let lo = 0, hi = raw.length;
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1;
+          range.selectNodeContents(node);
+          if (start) range.setEnd(node, mid + 1);
+          else range.setStart(node, mid);
+          const box = range.getBoundingClientRect();
+          if (start ? box.bottom <= clip.top : box.top < clip.bottom) lo = mid + 1;
+          else hi = mid;
+        }
+        return lo;
+      }
+      return display(masked(raw).slice(boundary(true), boundary(false)));
+    }
     function inViewport(el: HTMLElement) {
-      const r = el.getBoundingClientRect();
-      return visible(el) && r.right > 0 && r.bottom > 0 && r.left < width && r.top < height;
+      return visible(el) && !!visibleBox(el);
     }
     function centerReceivesPointer(el: HTMLElement) {
-      const r = el.getBoundingClientRect();
-      const x = (Math.max(r.left, 0) + Math.min(r.right, width)) / 2;
-      const y = (Math.max(r.top, 0) + Math.min(r.bottom, height)) / 2;
-      return el.contains(document.elementFromPoint(x, y));
+      const box = visibleBox(el);
+      return !!box && el.contains(document.elementFromPoint(box.x + box.w / 2, box.y + box.h / 2));
     }
+    const doc = document.scrollingElement ?? root;
+    function scrollLabel(el: HTMLElement) {
+      return trim(safe(el.getAttribute('aria-label') || el.getAttribute('role') || el.localName), 80);
+    }
+    function scrollBox(el: HTMLElement) {
+      if (el === doc || el.clientHeight <= 0 || el.scrollHeight <= el.clientHeight ||
+          !/^(auto|scroll|overlay)$/.test(getComputedStyle(el).overflowY) ||
+          el.closest('iframe,object,embed,[contenteditable],textarea,select') || isPrivate(el) || !visible(el)) return;
+      const box = visibleBox(el);
+      if (box && [0.5, 0.15, 0.85].some(f =>
+          el.contains(document.elementFromPoint(box.x + box.w / 2, box.y + box.h * f)))) return box;
+    }
+    function maxScroll(el: Element) { return Math.max(0, el.scrollHeight - el.clientHeight); }
     const tableSelector = 'table,[role="grid"],[role="table"]';
     const rowSelector = 'tr,[role="row"]';
     const cellSelector = 'td,th,[role="cell"],[role="gridcell"],[role="rowheader"]';
@@ -503,7 +659,7 @@ export async function pageKernel(op: string, marker: string, args: Args, approve
     function control(el: HTMLElement, ref: string): Control {
       const item: Control = {
         ref,
-        role: role(el),
+        role: safe(role(el)),
         label: trim(safe(fieldLabel(el)), 160),
         disabled: disabled(el),
       };
@@ -517,25 +673,46 @@ export async function pageKernel(op: string, marker: string, args: Args, approve
         item.richText = true;
         if (protectedTail(el)) item.protectedTail = true;
         item.value = safe(val ?? '').slice(0, 320);
-      } else if (val !== undefined) item.value = safe(trim(val, 320));
+      } else if (val !== undefined) item.value = trim(safe(val), 320);
       if (el instanceof HTMLAnchorElement && el.hasAttribute('href')) item.href = publicUrl(el.href);
       if (el instanceof HTMLSelectElement)
         item.options = Array.from(el.options)
           .slice(0, 40)
-          .map((o) => ({ value: safe(trim(o.value, 120)), label: safe(trim(o.text, 120)) }));
+          .map((o) => ({ value: trim(safe(o.value), 120), label: trim(safe(o.text), 120) }));
       return item;
     }
     if (op === 'observe') {
       const controls: Control[] = [],
         next = new Map<string, RefEntry>();
       let truncated = false;
+      const areas = new Map<string, HTMLElement>();
+      const areaByNode = new Map<HTMLElement, ScrollArea>();
+      const scrollAreas: ScrollArea[] = [{
+        target: 'document', label: '整页', top: scrollY, max: maxScroll(doc), height: doc.clientHeight,
+        rect: { x: 0, y: 0, w: width, h: height },
+      }];
       // Native controls have priority. Bound the extra work on dense, virtualized pages.
       const candidates = [...els];
       const nodes = (document.body || root).getElementsByTagName('*');
       for (let i = 0; i < Math.min(nodes.length, 6000); i++) {
         const el = nodes[i];
-        if (el instanceof HTMLElement && customControl(el) && inViewport(el) && centerReceivesPointer(el))
-          candidates.push(el);
+        if (!(el instanceof HTMLElement)) continue;
+        if (customControl(el) && inViewport(el) && centerReceivesPointer(el)) candidates.push(el);
+        const box = scrollBox(el);
+        if (!box) continue;
+        if (areas.size >= 20) { truncated = true; continue; }
+        let target = state.areaIds.get(el);
+        if (!target) {
+          target = 's-' + [...crypto.getRandomValues(new Uint32Array(3))].map(n => n.toString(16).padStart(8, '0')).join('');
+          state.areaIds.set(el, target);
+        }
+        const area: ScrollArea = {
+          target, label: scrollLabel(el),
+          top: el.scrollTop, max: maxScroll(el), height: el.clientHeight, rect: box,
+        };
+        areas.set(target, el);
+        areaByNode.set(el, area);
+        scrollAreas.push(area);
       }
       if (nodes.length > 6000) truncated = true;
       for (const el of candidates) {
@@ -553,6 +730,7 @@ export async function pageKernel(op: string, marker: string, args: Args, approve
       for (const entry of next.values())
         if (isEditor(entry.node)) entry.editorHtml = entry.node.innerHTML;
       state.refs = next;
+      state.areas = areas;
       const lines: string[] = [];
       const rowSelector = 'li,tr,article,[role="row"],[role="listitem"]';
       const rowTexts = new Map<Element, string[]>();
@@ -603,16 +781,17 @@ export async function pageKernel(op: string, marker: string, args: Args, approve
           !inViewport(p)
         )
           continue;
-        const range = document.createRange();
-        range.selectNodeContents(node);
-        if (
-          !Array.from(range.getClientRects()).some(
-            (r) => r.bottom > 0 && r.top < height && r.right > 0 && r.left < width,
-          )
-        )
-          continue;
-        const text = safe(trim(node.textContent, Math.min(500, 6000 - units)));
+        const text = trim(visibleText(node as Text, clipFor(p)), Math.min(500, 6000 - units));
         if (text) {
+          if (areaByNode.size) {
+            for (let el: HTMLElement | null = p; el; el = el.parentElement) {
+              const area = areaByNode.get(el);
+              if (!area) continue;
+              if ((area.preview?.length ?? 0) < 100)
+                area.preview = trim((area.preview || '') + ' ' + text, 100);
+              break;
+            }
+          }
           lines.push(text);
           units += text.length + 1;
           const row = p.closest(rowSelector);
@@ -639,10 +818,10 @@ export async function pageKernel(op: string, marker: string, args: Args, approve
       }
       const data: PageObservation = {
         pageVisit: state!.pageVisit,
-        scrollY,
+        scrollY, scrollAreas,
         origin: location.origin,
         url: publicUrl(location.href),
-        title: safe(trim(document.title, 180)),
+        title: trim(safe(document.title), 180),
         text: lines.join('\n'),
         controls,
         rows,
@@ -652,12 +831,15 @@ export async function pageKernel(op: string, marker: string, args: Args, approve
       return { ok: true, data };
     }
     function screenshotMasks(): Box[] | string {
+      // Fixed or transformed descendants can paint outside ancestor clips.
+      // Never narrow the privacy audit to the clipped text/interaction region.
+      const onScreen = (el: HTMLElement) => visible(el) && !!intersection(el.getBoundingClientRect(), viewportClip);
       // Frame contents and embedded documents cannot be audited from the top document.
       if (
-        Array.from(document.querySelectorAll<HTMLElement>('iframe,frame,object,embed,video')).some(inViewport)
+        Array.from(document.querySelectorAll<HTMLElement>('iframe,frame,object,embed,video')).some(onScreen)
       )
         return '视口内含无法核对敏感内容的嵌入区域';
-      const masksFor = new Set(privateNodes.filter(inViewport));
+      const masksFor = new Set(privateNodes.filter(onScreen));
       // A site can mirror a field or credential outside the input. Mask the text container as well.
       const walker = document.createTreeWalker(document.body || root, NodeFilter.SHOW_TEXT);
       let scanned = 0;
@@ -665,12 +847,12 @@ export async function pageKernel(op: string, marker: string, args: Args, approve
         if (++scanned > 50000) return '页面过大，无法完整检查截图中的敏感内容';
         const p = walker.currentNode.parentElement,
           text = walker.currentNode.textContent || '';
-        if (p && !p.closest('script,style,noscript,template') && safe(text) !== text && inViewport(p))
+        if (p && !p.closest('script,style,noscript,template') && safe(text) !== text && onScreen(p))
           masksFor.add(p);
       }
       for (const e of els) {
         const value = readValue(e);
-        if (value && safe(value) !== value && inViewport(e)) masksFor.add(e);
+        if (value && safe(value) !== value && onScreen(e)) masksFor.add(e);
       }
       return [...masksFor].map((el) => {
         const r = el.getBoundingClientRect();
@@ -730,6 +912,29 @@ export async function pageKernel(op: string, marker: string, args: Args, approve
     }
     if (op === 'screen') return { ok: true, data: screen() };
     const name = String(args.action);
+    if (name === 'dom_scroll') {
+      const target = String(args.target);
+      const area = target === 'document' ? undefined : state.areas.get(target);
+      if (target !== 'document' && (!area?.isConnected || !scrollBox(area)))
+        return fail('needs_observation', '滚动区域已变化、被遮挡或不可用，请重新观察 scrollAreas');
+      if (op !== 'execute') return { ok: true, data: { confirmation: null } };
+      const position = () => area ? area.scrollTop : window.scrollY;
+      const label = area ? scrollLabel(area) : '整页';
+      const before = position();
+      (area ?? window).scrollBy({ top: Number(args.delta), behavior: 'instant' });
+      // Virtual lists commonly render in the scroll listener or the next frame.
+      // A background tab can suspend animation frames entirely.
+      await new Promise<void>(resolve => {
+        const timeout = setTimeout(resolve, 120);
+        requestAnimationFrame(() => requestAnimationFrame(() => { clearTimeout(timeout); resolve(); }));
+      });
+      if (stateHolder.__tabPilotBrowser !== state || (area && !area.isConnected))
+        return fail('needs_observation', '滚动后区域已替换，请重新观察');
+      const after = position(), max = maxScroll(area ?? doc);
+      const data: ScrollReceipt = { target, label, kind: area ? 'element' : 'document', before, after, moved: after - before, max,
+        atTop: after <= 0, atBottom: after >= max - 0.5 };
+      return { ok: true, data };
+    }
     if (name === 'dom_navigate') {
       let target: URL;
       try {
@@ -778,12 +983,15 @@ export async function pageKernel(op: string, marker: string, args: Args, approve
       }
       if (
         el instanceof HTMLAnchorElement && el.hasAttribute('href') &&
+        (name !== 'cdp_key' || args.key === 'Enter' || args.key === 'Space') &&
         (el.hasAttribute('download') ||
           (el.target && el.target.toLowerCase() !== '_self' &&
             !(el.target.toLowerCase() === '_blank' && el.origin === location.origin)) ||
           !publicUrl(el.href))
       )
-        fail('permission', '需要在已授权标签页内打开 HTTP/HTTPS 链接');
+        fail('unsupported_link', el.hasAttribute('download') ? '目标是下载链接，未激活'
+          : !publicUrl(el.href) ? '目标链接不是可打开的普通 HTTP/HTTPS 地址，未激活'
+          : '目标链接要求在其他窗口或未授权标签页中打开，未激活');
     }
     const activation = ['pw_click', 'dom_click', 'cdp_click', 'cdp_drag', 'cdp_key'].includes(name);
     let submissionKeyMaterial: string | undefined;
@@ -818,7 +1026,7 @@ export async function pageKernel(op: string, marker: string, args: Args, approve
             submits(e) && (e as HTMLInputElement).form === form) ?? el
         : el;
       const nativeSubmit = !!form && activate && (implicit || submits(submitter));
-      const label = trim(fieldLabel(submitter), 160);
+      const label = trim(safe(fieldLabel(submitter)), 160);
       const signals = [label, submitter.title, submitter.getAttribute('data-action') || ''];
       if (submitter.matches('button,a,[role=button],[role=menuitem],[role=tab]') && !submitter.querySelector(privateSelector))
         signals.push(submitter.innerText);
@@ -879,8 +1087,7 @@ export async function pageKernel(op: string, marker: string, args: Args, approve
           return !disabled(f) && !f.matches('input[type=search],[role=searchbox]') &&
             !f.closest('nav,search,[role=navigation],[role=search]') && intent(fieldLabel(f)) !== 'lookup';
         });
-        // Keep legacy form fingerprints stable across tools, binding changes
-        // and repeated approvals. Never use transient DOM refs or coordinates.
+        // Exclude transient DOM refs and coordinates from submission identity.
         submissionKeyMaterial = JSON.stringify({
           origin: location.origin,
           target,
@@ -968,7 +1175,7 @@ export async function pageKernel(op: string, marker: string, args: Args, approve
         fail('edit_blocked', '无法确认独立且可编辑的正文区域，已停止填写');
       current.edit?.close();
       const selection = window.getSelection();
-      const mode = args.mode ?? 'replace';
+      const mode = args.mode;
       const atCaret = mode === 'insert';
       if (!selection || (atCaret && (document.activeElement !== host || !selection.isCollapsed ||
           !selection.rangeCount || !host.contains(selection.anchorNode))))
@@ -1227,10 +1434,6 @@ export async function pageKernel(op: string, marker: string, args: Args, approve
       return { ok: true, data: true };
     }
     if (op === 'execute') {
-      if (name === 'dom_scroll') {
-        window.scrollBy({ top: Number(args.delta), behavior: 'instant' });
-        return { ok: true, data: { scrollY } };
-      }
       if (!el) fail('needs_observation', '没有目标控件');
       if (name === 'dom_fill') {
         let text = String(args.value);

@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import type { Conversation, Run } from '../../history/types';
+import type { Conversation, Run } from '../../history';
 import { PanelClient } from './client';
 import { configStatus, configUpdate, selectedSource, type ModelConfig, type ModelSource } from './model-settings';
 import { ReviewSettings, ScreenshotMode } from './review-settings';
@@ -232,15 +232,10 @@ function App() {
   }
   async function drive(id: string) {
     try {
-      while (runRef.current === id) {
-        const state = await client.call('step', { runId: id });
-        if (runRef.current !== id) return;
-        if (state.done) {
-          clearRun(id);
-          refreshTranscript();
-          return;
-        }
-        if (state.awaiting) return;
+      const state = await client.call('drive', { runId: id });
+      if (runRef.current === id && state.done) {
+        clearRun(id);
+        refreshTranscript();
       }
     } catch (e) {
       if (runRef.current !== id) return;
@@ -434,7 +429,6 @@ function App() {
             ) : (
               <div className="notice" key={row.run.id}>
                 <strong>{statusLabels[row.run.status]}</strong>
-                {row.input && <p>{row.input}</p>}
                 {row.detail && <p>{row.detail}</p>}
               </div>
             ))}

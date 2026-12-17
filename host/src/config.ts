@@ -6,7 +6,7 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import { HostError, string } from './validation.js';
 
-const directory =
+export const directory =
   process.env.TAB_PILOT_CONFIG_DIR || path.join(homedir(), 'Library', 'Application Support', 'Tab Pilot');
 const configPath = path.join(directory, 'settings.json');
 const defaultModel = 'gpt-5.4-mini';
@@ -25,7 +25,7 @@ export async function localToken(): Promise<string | null> {
   }
 }
 
-export async function modelSettings(override?: unknown): Promise<Settings> {
+export async function modelSettings(): Promise<Settings> {
   let settings: Settings;
   try {
     const data = JSON.parse(await readFile(configPath, 'utf8'));
@@ -37,7 +37,6 @@ export async function modelSettings(override?: unknown): Promise<Settings> {
       throw new HostError('CONFIG_READ', '无法读取本机模型配置。');
     settings = { model: process.env.TAB_PILOT_MODEL?.trim() || defaultModel };
   }
-  if (override !== undefined) settings.model = string(override, 150, 'model').trim();
   if (settings.keySource === platformSource && settings.model === localModel)
     throw new HostError('INVALID_PARAMS', 'Platform API Key 需要使用 OpenAI API 模型。');
   return settings;

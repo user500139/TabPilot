@@ -1,8 +1,8 @@
 import { Bridge, connectMcp } from './bridge.js';
-import { saveConfig, status } from './config.js';
-import { FrameReader, frame } from './framing.js';
-import { publicError, summarize, turn } from './model.js';
-import { HostError, record, string } from './validation.js';
+import type { PiService } from './pi-session.js';
+import { directory, saveConfig, status } from './config.js';
+import { FrameReader, frame, replyFrames } from './framing.js';
+import { HostError, publicError, record, string } from './validation.js';
 
 const bridge: Bridge = new Bridge((target) =>
   connectMcp((url) => {
@@ -11,8 +11,10 @@ const bridge: Bridge = new Bridge((target) =>
     }
   }),
 );
-const pending = new Map<string, AbortController>();
+const pending = new Set<string>();
 let closed = false;
+let sessions: Promise<PiService> | undefined;
+let profile: string | undefined;
 
 async function handle(message: unknown) {
   let id: string | null = null;
@@ -23,22 +25,26 @@ async function handle(message: unknown) {
     const params = record(request.params ?? {});
     if (pending.has(id)) throw new HostError('DUPLICATE_ID', '请求编号正在使用。');
     if (pending.size >= 24) throw new HostError('HOST_BUSY', '本机组件请求过多。');
-    const abort = new AbortController();
-    pending.set(id, abort);
+    pending.add(id);
     admitted = true;
     let result;
     switch (request.method) {
+      case 'pi.history':
+      case 'pi.next':
+      case 'pi.steer':
+      case 'pi.stop': {
+        const key = string(params.profile, 36, 'profile');
+        if (profile && profile !== key) throw new HostError('INVALID_PROFILE', '浏览器配置已变化');
+        profile = key;
+        sessions ??= import('./pi-session.js').then(({ PiService }) => new PiService(directory, key));
+        result = await (await sessions).request(request.method, params);
+        break;
+      }
       case 'config.status':
         result = await status();
         break;
       case 'config.save':
         result = await saveConfig(params);
-        break;
-      case 'model.turn':
-        result = await turn(params, abort.signal);
-        break;
-      case 'model.summarize':
-        result = await summarize(params, abort.signal);
         break;
       case 'pw.status':
         result = await bridge.status(params);
@@ -52,14 +58,10 @@ async function handle(message: unknown) {
       case 'pw.release':
         result = await bridge.release(params.marker);
         break;
-      case 'model.cancel':
-        pending.get(string(params.requestId, 128, 'requestId'))?.abort();
-        result = { cancelled: true };
-        break;
       default:
         throw new HostError('UNKNOWN_METHOD', '不支持的本机消息方法。');
     }
-    if (!closed) process.stdout.write(frame({ id, ok: true, result }));
+    if (!closed) for (const packet of replyFrames(id, result)) process.stdout.write(packet);
   } catch (error) {
     if (!closed) process.stdout.write(frame({ id, ok: false, error: publicError(error) }));
   } finally {
@@ -71,7 +73,7 @@ function shutdown() {
   if (closed) return;
   closed = true;
   process.stdin.destroy();
-  for (const pendingRequest of pending.values()) pendingRequest.abort();
+  void sessions?.then(service => service.shutdown(), () => {});
   // Chrome owns this process. A disconnected port must not continue waiting or issuing actions.
   void bridge.release().catch(() => {});
 }

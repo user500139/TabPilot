@@ -164,6 +164,7 @@ export async function checkActionRisk({ p, worker, binding, invoke, ok, rejected
         const rpc = async () => ({ ready: true });
         if (name === 'pw_click') await api.connectPlaywright(binding, rpc);
         const abort = new AbortController();
+        params = { externalEffect: false, confirmBeforeAction: false, waitForText: [], ...params };
         const { confirmation, clickTarget } = await api.prepareAction(binding, name, params);
         const original = chrome.scripting.executeScript;
         chrome.scripting.executeScript = async details => {

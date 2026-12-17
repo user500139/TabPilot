@@ -1,3 +1,4 @@
+import { piRecords } from '../tests/pi-records.mjs';
 // Requires a built extension/host, a configured model key and Playwright Chromium.
 import { chromium } from 'playwright';
 import { createServer } from 'node:http';
@@ -93,40 +94,23 @@ try {
         .allTextContents()
         .then((a) => a.join(' ')),
     );
-    const state = await panel.evaluate(async (goal) => {
-      const db = await new Promise((resolve) => {
-        const r = indexedDB.open('tab-pilot-history');
-        r.onsuccess = () => resolve(r.result);
-      });
-      const all = (store) =>
-        new Promise((resolve) => {
-          const r = db.transaction(store).objectStore(store).getAll();
-          r.onsuccess = () => resolve(r.result);
-        });
-      try {
-        const [tasks, actions, messages, modelCalls, segments] = await Promise.all(
-          ['tasks', 'actions', 'messages', 'modelCalls', 'summaries'].map(all),
-        );
-        const task = tasks.find((t) => t.goal === goal);
-        const taskActions = actions
-          .filter((a) => a.taskId === task.id)
-          .sort((a, b) => a.createdAt - b.createdAt);
-        return {
-          id: task.id,
-          conversationId: task.conversationId,
-          status: task.status,
-          detail: task.detail,
-          tools: taskActions.map((a) => a.tool),
-          actions: taskActions.map((a) => ({ tool: a.tool, status: a.status, result: a.result })),
-          answer: messages.find((m) => m.role === 'assistant' && m.taskId === task.id),
-          source: messages.find((m) => m.role === 'user' && m.taskId === task.id)?.id,
-          calls: modelCalls.filter((c) => c.taskId === task.id).length,
-          segments: segments.filter((s) => s.conversationId === task.conversationId),
-        };
-      } finally {
-        db.close();
-      }
-    }, goal);
+    const { runs, actions, messages, calls, compactions } = await piRecords(panel);
+    const run = runs.find((t) => t.input === goal);
+    const runActions = actions
+      .filter((a) => a.runId === run.id)
+      .sort((a, b) => a.createdAt - b.createdAt);
+    const state = {
+      id: run.id,
+      conversationId: run.conversationId,
+      status: run.status,
+      detail: run.detail,
+      tools: runActions.map((a) => a.tool),
+      actions: runActions.map((a) => ({ tool: a.tool, status: a.status, result: a.result })),
+      answer: messages.find((m) => m.role === 'assistant' && m.runId === run.id),
+      source: messages.find((m) => m.role === 'user' && m.runId === run.id)?.id,
+      calls: calls.filter((c) => c.runId === run.id).length,
+      compactions: compactions.filter((s) => s.conversationId === run.conversationId),
+    };
     proofs.push(state);
     await writeFile(report, JSON.stringify({ steps: proofs }, null, 2));
     console.log(
@@ -134,7 +118,7 @@ try {
         status: state.status,
         calls: state.calls,
         tools: state.tools,
-        segments: state.segments.length,
+        compactions: state.compactions.length,
         detail: state.detail,
       }),
     );
@@ -161,51 +145,11 @@ try {
     '记住我的采购决定：排除供应商 A，因为' + reason + '；' + note + '。回复收到即可。',
   );
 
-  // Seed only disposable background conversation volume. The real source message,
-  // ordered list and subsequent questions all came through the panel and real model.
-  await panel.evaluate(async (id) => {
-    const db = await new Promise((resolve) => {
-      const r = indexedDB.open('tab-pilot-history');
-      r.onsuccess = () => resolve(r.result);
-    });
-    try {
-      const tx = db.transaction(['messages', 'conversations'], 'readwrite'),
-        chats = tx.objectStore('conversations');
-      const r = chats.get(id);
-      r.onsuccess = () => {
-        const chat = r.result;
-        for (let i = 0; i < 18; i++) {
-          const role = i % 2 === 0 ? 'user' : 'assistant';
-          tx.objectStore('messages').add({
-            id: crypto.randomUUID(),
-            conversationId: id,
-            seq: ++chat.lastSeq,
-            role,
-            text: '库存日常复核第 ' + i + ' 条记录。' + '已核对仓库货架编号和上架日期。'.repeat(12),
-            hasData: 0,
-            createdAt: Date.now() + i,
-          });
-        }
-        chats.put(chat);
-      };
-      await new Promise((resolve, reject) => {
-        tx.oncomplete = resolve;
-        tx.onabort = () => reject(tx.error);
-      });
-    } finally {
-      db.close();
-    }
-  }, first.conversationId);
+  // Real Pi auto-compaction is tested separately with a small model window.
   const found = await ask(
     '按关键词“供应商 A”检索对话历史。列出命中的用户消息，给出每条原消息的完整 UUID 和文字摘录，供我打开原文。',
   );
   assert.equal(found.conversationId, first.conversationId);
-  assert.ok(
-    found.segments.some((s) =>
-      s.facts.some((f) => f.sourceIds.includes(decision.source) && !f.text.startsWith('user 原话节选 ')),
-    ),
-    '模型摘要未包含原消息引用',
-  );
   assert.ok(
     found.tools.includes('search_history') && found.answer.text.includes(decision.source),
     '未检索到目标原文编号',
@@ -227,7 +171,7 @@ try {
       restarted: true,
       openedSecond: true,
       retainedOrder: true,
-      summaryWithCitations: true,
+      searchedByMessageId: true,
       recalledVerbatim: true,
       chrome: browser.browser().version(),
     }),

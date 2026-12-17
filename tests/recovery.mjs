@@ -1,3 +1,4 @@
+import { piRecords } from '../tests/pi-records.mjs';
 import { testBridge } from './bridge-fixture.mjs';
 // Exercise the production panel/worker against a private site. Fault injection exists only
 // in the temporary copy of the unpacked extension. Every selection comes from the real model.
@@ -63,8 +64,7 @@ function installFaults() {
       disconnect: () => port.disconnect(),
       postMessage: (message) => {
         // Pause after the lazy first observation so the test exercises a bound target.
-        if (t.mode === 'hold' && message.method === 'model.turn' &&
-            message.params.input.some(item => item.type === 'function_call_output'))
+        if (t.mode === 'hold' && message.method === 'pi.next' && message.params.receipt)
           t.held.push(() => port.postMessage(message));
         else port.postMessage(message);
       },
@@ -140,45 +140,26 @@ try {
     worker.evaluate((m) => {
       Object.assign(globalThis.tabPilotTest, { mode: m, family: null, denied: [] });
     }, mode);
-  const readState = () =>
-    panel.evaluate(async () => {
-      const db = await new Promise((ok, no) => {
-        const q = indexedDB.open('tab-pilot-history');
-        q.onsuccess = () => ok(q.result);
-        q.onerror = () => no(q.error);
-      });
-      try {
-        const all = await Promise.all(
-          ['tasks', 'actions', 'messages', 'modelCalls'].map(
-            (s) =>
-              new Promise((ok, no) => {
-                const q = db.transaction(s).objectStore(s).getAll();
-                q.onsuccess = () => ok(q.result);
-                q.onerror = () => no(q.error);
-              }),
-          ),
-        );
-        const task = all[0].sort((a, b) => b.createdAt - a.createdAt)[0];
-        if (!task) return;
-        const actions = all[1]
-          .filter((a) => a.taskId === task.id)
-          .sort((a, b) => a.createdAt - b.createdAt)
-          .map(({ tool, status, result }) => ({ tool, status, summary: result?.summary }));
-        const messages = all[2].filter((m) => m.taskId === task.id && m.role === 'assistant');
-        const calls = all[3].filter((m) => m.taskId === task.id);
-        return {
-          id: task.id,
-          status: task.status,
-          detail: task.detail,
-          actions,
-          answer: messages.at(-1)?.text,
-          calls: calls.length,
-          models: [...new Set(calls.map((c) => c.model).filter(Boolean))],
-        };
-      } finally {
-        db.close();
-      }
-    });
+  const readState = async () => {
+    const all = await piRecords(panel);
+    const run = all.runs.sort((a, b) => b.createdAt - a.createdAt)[0];
+    if (!run) return;
+    const actions = all.actions
+      .filter((a) => a.runId === run.id)
+      .sort((a, b) => a.createdAt - b.createdAt)
+      .map(({ tool, status, result }) => ({ tool, status, summary: result?.summary }));
+    const messages = all.messages.filter((m) => m.runId === run.id && m.role === 'assistant');
+    const calls = all.calls.filter((m) => m.runId === run.id);
+    return {
+      id: run.id,
+      status: run.status,
+      detail: run.detail,
+      actions,
+      answer: messages.at(-1)?.text,
+      calls: calls.length,
+      models: [...new Set(calls.map((c) => c.model).filter(Boolean))],
+    };
+  };
   async function launch(run, mode) {
     const url = site.url + '/products?run=' + run + '&seed=1&variant=plain';
     await target.goto(url);
@@ -209,13 +190,13 @@ try {
   }
 
   const run = 'recovery-' + Date.now();
-  const taskId = await launch(run, 'fail-family');
+  const runId = await launch(run, 'fail-family');
   const result = await until(async () => {
     const state = await readState();
     if (await panel.locator('.approval').count()) {
       await panel.getByRole('button', { name: '确认执行', exact: true }).evaluate((b) => b.click());
     }
-    return state.id === taskId && !['running', 'awaiting_confirmation'].includes(state.status)
+    return state.id === runId && !['running', 'awaiting_confirmation'].includes(state.status)
       ? state
       : false;
   }, 308_000);

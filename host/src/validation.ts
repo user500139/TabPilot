@@ -20,3 +20,8 @@ export function string(value: unknown, max: number, name: string): string {
   }
   return value;
 }
+
+export function publicError(error: unknown) {
+  if (error instanceof HostError) return { code: error.code, message: error.message };
+  return { code: 'HOST_ERROR', message: '本机组件未完成这次请求。' };
+}

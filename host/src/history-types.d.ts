@@ -10,8 +10,7 @@ export type Role = 'user' | 'assistant' | 'tool';
 export interface NewMessage {
   role: Role;
   text: string;
-  /** The persisted foreign key keeps its original name for existing histories. */
-  taskId?: string;
+  runId: string;
   callId?: string;
   data?: unknown;
 }
@@ -54,7 +53,8 @@ export interface Assessment {
 }
 
 export interface Action {
-  taskId: string;
+  sequence?: number;
+  runId: string;
   callId: string;
   tool: string;
   args: unknown;
@@ -65,47 +65,6 @@ export interface Action {
   result?: unknown;
   createdAt: number;
   updatedAt: number;
-}
-
-export interface ModelCallInfo {
-  responseId?: string;
-  callId?: string;
-  model?: string;
-  elapsedMs: number;
-  inputTokens?: number;
-  outputTokens?: number;
-  error?: string;
-}
-
-export interface ModelCallRecord extends ModelCallInfo {
-  id: string;
-  taskId: string;
-  createdAt: number;
-}
-
-export interface SummaryFact {
-  text: string;
-  sourceIds: string[];
-}
-
-export interface HistorySegment {
-  conversationId: string;
-  start: number;
-  end: number;
-  facts: SummaryFact[];
-}
-
-export interface ContextOptions {
-  /** Current messages are passed verbatim in the turn, not again in the history. */
-  currentRunId?: string;
-  /** Budget already net of instructions, page observations, tool schemas and response allowance. */
-  budgetTokens?: number;
-  summarize?: (input: { messages: HistoryMessage[] }) => Promise<SummaryFact[]>;
-}
-
-export interface HistoryContext {
-  text: string;
-  estimatedTokens: number;
 }
 
 export interface HistoryHit {

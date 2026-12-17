@@ -6,7 +6,7 @@ import { detectSlider, type Slider } from './slider';
 import { checkArgs, type Args } from './tools';
 
 export { browserTools, isWriteTool } from './tools';
-export type { PageObservation, Control, ClickTarget, ClickReceipt } from './page';
+export type { PageObservation, Control, ClickTarget, ClickReceipt, ScrollReceipt } from './page';
 
 export interface Binding {
   tabId: number;
@@ -561,7 +561,7 @@ async function fillEditor(binding: Binding, args: Args, rpc: HostRpc, active: ()
         snapshots.delete(binding.marker);
         return {
           summary: plan.skip ? '正文已符合要求，未重复填写' : '已填写并核对富文本正文',
-          data: { dispatched: !plan.skip, verified: true, mode: args.mode ?? 'replace' },
+          data: { dispatched: !plan.skip, verified: true, mode: args.mode },
         };
       }
       const method = plan.skip ? '核对时' : localEdit ? '本地编辑时' : '浏览器输入时';

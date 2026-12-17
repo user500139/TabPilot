@@ -65,7 +65,7 @@ test('pi completes a LocalLLM tool turn, replays its ID, evidence and screenshot
     reply(res, payloads.length === 1 ? call('lookup', { color: 'red' }) : answer);
   });
   const context = { systemPrompt: '解答问题', tools: [lookup], messages: [user] };
-  const first = await complete(context, { localMode: 'turn', requireTool: true });
+  const first = await complete(context);
   assert.equal(first.stopReason, 'toolUse');
   assert.equal(first.responseId, 'test-id');
   assert.equal(first.responseModel, 'codex-local');
@@ -94,7 +94,7 @@ test('pi completes a LocalLLM tool turn, replays its ID, evidence and screenshot
   assert.deepEqual(second.content, [{ type: 'text', text: '已完成' }]);
   assert.deepEqual(Object.keys(payloads[0]).sort(), ['messages', 'model']);
   assert.equal(payloads[0].model, 'codex-local');
-  assert.match(payloads[0].messages[0].content, /A tool call is required/);
+  assert.match(payloads[0].messages[0].content, /Registered tools/);
   assert.ok(payloads[0].messages[0].content.includes(lookup.description));
   const messages = payloads[1].messages;
   assert.deepEqual(
@@ -112,36 +112,30 @@ test('pi completes a LocalLLM tool turn, replays its ID, evidence and screenshot
   ]);
 });
 
-test('only a registered tool with matching arguments can satisfy a required tool turn', async (t) => {
+test('LocalLLM rejects malformed decisions before handing calls to Pi', async (t) => {
   let text;
   const complete = await fixture(t, (_req, res) => reply(res, text));
   for (const invalid of [
     call('other', {}),
-    call('lookup', {}),
-    call('lookup', { color: 'green' }),
-    call('lookup', { color: 'red', extra: true }),
-    answer,
+    call('lookup', []),
+    call('lookup', null),
     'plain text',
   ]) {
     text = invalid;
-    const result = await complete({ tools: [lookup], messages: [user] }, { requireTool: true });
+    const result = await complete({ tools: [lookup], messages: [user] });
     assert.equal(result.stopReason, 'error');
     assert.equal(result.rawStopReason, 'MODEL_DECISION');
   }
 });
 
-test('LocalLLM summaries receive the summary prompt and return its raw JSON', async (t) => {
-  const json = '{"entries":[{"text":"完成","sourceIds":["m1"]}]}';
+test('requests without tools return plain text for Pi compaction and review', async t => {
   const complete = await fixture(t, (_req, res, body) => {
-    assert.deepEqual(body.messages[0], { role: 'system', content: '按来源摘要' });
-    reply(res, json);
+    assert.deepEqual(body.messages[0], { role: 'system', content: '压缩历史' });
+    reply(res, '已核实');
   });
-  const result = await complete(
-    { systemPrompt: '按来源摘要', messages: [user] },
-    { localMode: 'summary' },
-  );
+  const result = await complete({ systemPrompt: '压缩历史', messages: [user] });
   assert.equal(result.stopReason, 'stop');
-  assert.deepEqual(result.content, [{ type: 'text', text: json }]);
+  assert.deepEqual(result.content, [{ type: 'text', text: '已核实' }]);
 });
 
 test('LocalLLM redirections and incomplete completions fail without disclosing their bodies', async (t) => {
@@ -178,4 +172,29 @@ test('stopping a LocalLLM call closes the in-flight loopback request', async (t)
   controller.abort();
   assert.equal((await result).stopReason, 'aborted');
   await closed.promise;
+});
+
+test('Pi AgentSession uses the LocalLLM adapter for browser actions and subsequent replies', async t => {
+  const { PiService } = await import('../dist/pi-session.js');
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const path = await import('node:path');
+  const root = await mkdtemp(path.join(tmpdir(),'tp-local-session-'));
+  const requests = [];
+  await fixture(t,(req,res,body)=>{
+    requests.push(body);
+    assert.equal(req.headers.authorization,'Bearer test-token');
+    reply(res,requests.length === 1 ? call('dom_observe',{}) : answer);
+  });
+  const service = new PiService(root,crypto.randomUUID(),async()=>({ model:localPiModel,key:'test-token' }));
+  t.after(()=>{service.shutdown();return rm(root,{recursive:true,force:true});});
+  const runId = service.history.startRun(service.history.createConversation().id,'查看').id;
+  const tool = { name:'dom_observe',description:'读取',parameters:{type:'object',properties:{},required:[],additionalProperties:false} };
+  const active = [tool.name];
+  const event = await service.request('pi.next',{runId,options:{tools:[tool],instructions:'请核对',active}});
+  assert.equal(event.name,'dom_observe');
+  const final = await service.request('pi.next',{runId,active,receipt:{id:event.id,text:'SSO',history:'SSO'}});
+  assert.equal(final.text,'已完成');
+  assert.equal(requests.length,2);
+  assert.match(JSON.stringify(requests[1].messages),/SSO/);
 });

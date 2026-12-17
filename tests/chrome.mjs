@@ -1,3 +1,4 @@
+import { piRecords } from '../tests/pi-records.mjs';
 import { testBridge } from './bridge-fixture.mjs';
 // Runs the shipped panel UI against a private fixture website and the real Native Messaging host.
 import { chromium } from 'playwright';
@@ -125,44 +126,23 @@ async function session(index) {
       if (state.done) break;
       await wait(140);
     }
-    const transcript = await panel.evaluate(async () => {
-      const db = await new Promise((resolve, reject) => {
-        const q = indexedDB.open('tab-pilot-history');
-        q.onsuccess = () => resolve(q.result);
-        q.onerror = () => reject(q.error);
-      });
-      const stores = ['tasks', 'actions', 'messages', 'modelCalls'];
-      try {
-        const data = await Promise.all(
-          stores.map(
-            (s) =>
-              new Promise((r, j) => {
-                const q = db.transaction(s).objectStore(s).getAll();
-                q.onsuccess = () => r(q.result);
-                q.onerror = () => j(q.error);
-              }),
-          ),
-        );
-        const task = data[0].sort((a, b) => b.createdAt - a.createdAt)[0];
-        const actions = data[1]
-          .filter((x) => x.taskId === task.id)
-          .sort((a, b) => a.createdAt - b.createdAt);
-        const messages = data[2].filter((x) => x.taskId === task.id && x.role === 'assistant');
-        const calls = data[3].filter((x) => x.taskId === task.id);
-        return {
-          status: task.status,
-          reason: task.detail,
-          answer: messages[0]?.text || '',
-          items: messages[0]?.data,
-          actions: actions.map((a) => [a.tool, a.status, a.result?.summary]),
-          models: [...new Set(calls.map((c) => c.model).filter(Boolean))],
-          calls: calls.length,
-          tokens: calls.reduce((acc, c) => acc + (c.inputTokens || 0) + (c.outputTokens || 0), 0),
-        };
-      } finally {
-        db.close();
-      }
-    });
+    const data = await piRecords(panel);
+    const run = data.runs.sort((a, b) => b.createdAt - a.createdAt)[0];
+    const actions = data.actions
+      .filter((x) => x.runId === run.id)
+      .sort((a, b) => a.createdAt - b.createdAt);
+    const messages = data.messages.filter((x) => x.runId === run.id && x.role === 'assistant');
+    const calls = data.calls.filter((x) => x.runId === run.id);
+    const transcript = {
+      status: run.status,
+      reason: run.detail,
+      answer: messages[0]?.text || '',
+      items: messages[0]?.data,
+      actions: actions.map((a) => [a.tool, a.status, a.result?.summary]),
+      models: [...new Set(calls.map((c) => c.model).filter(Boolean))],
+      calls: calls.length,
+      tokens: calls.reduce((acc, c) => acc + (c.inputTokens || 0) + (c.outputTokens || 0), 0),
+    };
     return { ...transcript, previews, portalError };
   }
   return { open, ask, panel, target, ctx };

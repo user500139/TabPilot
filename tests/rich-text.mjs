@@ -198,7 +198,7 @@ export async function checkRichText({ p, worker, binding, invoke, ok }) {
       const rpc = async method => { calls.push(method); return { ready: true }; };
       await api.connectPlaywright(binding, rpc);
       try {
-        const result = await api.executeAction(binding, 'dom_fill', { ref, value: body }, rpc);
+        const result = await api.executeAction(binding, 'dom_fill', { ref, value: body, mode: 'replace', waitForText: [] }, rpc);
         const ready = await api.playwrightReady(binding, rpc);
         return { ready, calls: [...calls], data: result.data };
       } finally {

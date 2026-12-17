@@ -1,22 +1,24 @@
-// Exercise the shipped background, side panel, IndexedDB and browser adapter.
+// Exercise the shipped background, side panel, Pi JSONL and browser adapter.
 // Only the temporary extension's native port is replaced. No account or key needed.
+import { readRecords } from './pi-records.mjs';
+import { piBridge } from './pi-bridge.mjs';
 import assert from 'node:assert/strict';
-import { cp, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { chromium } from 'playwright';
 
-function installFixture() {
+function installFixture(endpoint) {
   const fixture = globalThis.fixture = { queue: [], requests: [], errors: [], held: null };
   // Decode only the image actually handed to the mock model. Don't record
   // image bytes, pixel values or a copy of the model request.
   async function checkScreenshot(input, raw, expectReadOnly) {
     const images = input.flatMap(i => Array.isArray(i.content) ? i.content : [])
-      .filter(part => part.type === 'input_image');
-    const url = images[0]?.image_url;
+      .filter(part => part.type === 'image');
+    const url = 'data:' + images[0]?.mimeType + ';base64,' + images[0]?.data;
     if (images.length !== 1 || !url?.startsWith('data:image/')) throw Error('Missing screenshot');
-    const data = JSON.parse(input.findLast(i => i.type === 'function_call_output').output).data;
+    const data = JSON.parse(input.findLast(i => i.role === 'toolResult').content[0].text).data;
     if (expectReadOnly && (!data.readOnly || data.snapshot)) throw Error('Dynamic frame gave coordinates');
     const bytes = Uint8Array.from(atob(url.split(',')[1]), c => c.charCodeAt(0));
     const bitmap = await createImageBitmap(new Blob([bytes]));
@@ -36,41 +38,39 @@ function installFixture() {
       async postMessage({ id, method, params }) {
         const respond = (result) => queueMicrotask(() => receive({ id, ok: true, result }));
         if (method === 'config.status') return respond({ model: 'mock', keySource: 'keychain' });
-        if (method === 'model.cancel') {
-          fixture.held?.();
-          return respond(true);
-        }
         try {
-          if (method !== 'model.turn') throw Error('Unexpected method ' + method);
-          const tools = params.tools.map(t => t.name);
-          const input = params.input.filter(i => i.role === 'user' && typeof i.content === 'string')
-            .map(i => i.content).join('\n');
-          fixture.requests.push({ tools, input });
-          const command = fixture.queue.shift();
-          if (!command) throw Error('Unexpected request #' + fixture.requests.length);
-          const { tool, click, answer, hold, expectText, expectRaw, expectReadOnly, ...args } = command;
-          if (expectText && !input.includes(expectText)) throw Error('Missing context: ' + expectText);
-          if (expectRaw !== undefined) await checkScreenshot(params.input, expectRaw, expectReadOnly);
-          const name = click ? 'dom_click' : tool;
-          if (name && !tools.includes(name)) throw Error('Unavailable tool ' + name);
-          if (click) {
-            const page = JSON.parse(input.split('最近一次网页观察\n').at(-1).split('\n')[0]);
-            const control = page.controls.find(c => c.label === click);
-            if (!control) throw Error('Missing control ' + click);
-            Object.assign(args, { ref: control.ref, waitForText: [], confirmBeforeAction: false });
-          }
-          const result = { model: 'fixture', output: [answer
-            ? { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: answer }] }
-            : { type: 'function_call', name, call_id: id, arguments: JSON.stringify(args) }] };
-          const release = () => { fixture.held = null; respond(result); };
-          if (hold) fixture.held = release;
-          else release();
+          const result = await fetch(endpoint,{method:'POST',body:JSON.stringify({method,params})}).then(r=>r.json());
+          if (method === 'pi.steer') fixture.held?.();
+          if (result.error) throw Error(result.error);
+          respond(result.result);
         } catch (error) {
           fixture.errors.push(error.message);
           receive({ id, ok: false, error: { message: error.message } });
         }
       },
     };
+  };
+  fixture.sample = async ({ messages, tools }) => {
+    try {
+          const input = messages.filter(m=>m.role!=='system').map(m => typeof m.content === 'string'
+            ? m.content : m.content.map(p=>p.text).join('')).join('\n');
+          fixture.requests.push({ tools, input });
+          const command = fixture.queue.shift();
+          if (!command) throw Error('Unexpected request #' + fixture.requests.length);
+          const { tool, click, answer, hold, expectText, expectRaw, expectReadOnly, ...args } = command;
+          if (expectText && !input.includes(expectText)) throw Error('Missing context: ' + expectText);
+          if (expectRaw !== undefined) await checkScreenshot(messages, expectRaw, expectReadOnly);
+          const name = click ? 'dom_click' : tool;
+          if (name && !tools.includes(name)) throw Error('Unavailable tool ' + name);
+          if (click) {
+            const page = JSON.parse(messages.findLast(m=>m.role==='toolResult').content[0].text).page;
+            const control = page.controls.find(c => c.label === click);
+            if (!control) throw Error('Missing control ' + click);
+            Object.assign(args, { ref: control.ref, waitForText: [], confirmBeforeAction: false });
+          }
+          if (hold) await new Promise(resolve=>{fixture.held=()=>{fixture.held=null;resolve()};});
+          return answer ? {text:answer} : {name,args};
+    } catch (error) { fixture.errors.push(error.message); throw error; }
   };
 }
 
@@ -98,6 +98,8 @@ const site = createServer((_, res) => {
 const temp = await mkdtemp(path.join(tmpdir(), 'tabpilot-chat-'));
 const ext = path.join(temp, 'extension');
 let context, panel, worker;
+const bridge = await piBridge(temp, ({messages,tools}) => worker.evaluate(
+  request=>fixture.sample(request), { messages, tools:tools.map(t=>t.name) }));
 try {
   await new Promise(resolve => site.listen(0, '127.0.0.1', resolve));
   const url = 'http://127.0.0.1:' + site.address().port;
@@ -106,7 +108,7 @@ try {
   manifest.host_permissions = ['http://127.0.0.1/*'];
   await writeFile(path.join(ext, 'manifest.json'), JSON.stringify(manifest));
   const entry = path.join(ext, manifest.background.service_worker);
-  await writeFile(entry, '(' + installFixture.toString() + ')();\n' + await readFile(entry, 'utf8'));
+  await writeFile(entry, '(' + installFixture.toString() + ')(' + JSON.stringify(bridge.url) + ');\n' + await readFile(entry, 'utf8'));
   context = await chromium.launchPersistentContext(path.join(temp, 'profile'), {
     executablePath: process.env.TABPILOT_CFT_EXECUTABLE || chromium.executablePath(),
     channel: 'chromium', headless: true, viewport: { width: 900, height: 740 },
@@ -139,24 +141,13 @@ try {
     await panel.locator('.live').waitFor({ state: 'detached' });
     assert.deepEqual(await worker.evaluate(() => [fixture.errors, fixture.queue]), [[], []]);
   };
-  const records = () => panel.evaluate(async () => {
-    const db = await new Promise(resolve => {
-      const open = indexedDB.open('tab-pilot-history');
-      open.onsuccess = () => resolve(open.result);
-    });
-    try {
-      return await Promise.all(['tasks', 'actions', 'messages'].map(name => new Promise(resolve => {
-        const rows = db.transaction(name).objectStore(name).getAll();
-        rows.onsuccess = () => resolve(rows.result);
-      })));
-    } finally { db.close(); }
-  });
+  const records = () => readRecords(bridge.sessionDir);
   await send('闲聊一下', [{ answer: '当然可以。' }]);
   await expectReply('当然可以。');
   await send('写封信', [{ expectText: '当然可以。', answer: '主题是什么？' }]);
   await expectReply('主题是什么？');
   assert.equal(await page.locator('html').getAttribute('data-tabpilot-document'), null);
-  assert.ok((await records())[0].every(run => run.tabId === undefined));
+  assert.ok((await records()).runs.every(run => run.tabId === undefined));
   assert.ok(await worker.evaluate(() => fixture.requests.every(r => !r.input.includes('XP-391'))));
   assert.equal(await worker.evaluate(() => fixture.requests[0].input.split('闲聊一下').length), 2);
   console.log('PASS chat and clarification without reading or reserving the page');
@@ -174,7 +165,7 @@ try {
   await expectReply('已点击发送，还未查到结果。');
   assert.equal(await neighbor.locator('html').getAttribute('data-tabpilot-document'), null);
   assert.deepEqual(await page.evaluate(() => counts), { send: 1, lookup: 0 });
-  const [runs, actions] = await records();
+  const { runs, actions } = await records();
   const original = actions.find(a => a.submissionKey);
   assert.ok(original);
   assert.equal(runs.filter(run => run.tabId !== undefined).length, 1);
@@ -186,10 +177,10 @@ try {
     { answer: '已核对发送记录 AB-192。' },
   ]);
   await expectReply('已核对发送记录 AB-192。');
-  const [, after, messages] = await records();
+  const { actions: after, messages } = await records();
   const assessed = after.find(a => a.callId === original.callId);
   assert.equal(assessed.assessment.outcome, 'confirmed');
-  assert.notEqual(assessed.assessment.runId, original.taskId);
+  assert.notEqual(assessed.assessment.runId, original.runId);
   assert.equal(after.filter(a => a.submissionKey).length, 1);
   assert.equal(after.find(a => a.callId === assessed.assessment.observedBy).tool, 'dom_click');
   assert.deepEqual(messages.sort((a,b) => a.seq - b.seq).map(m => m.role), Array(4).fill(['user','assistant']).flat());
@@ -274,6 +265,37 @@ try {
   assert.deepEqual(await worker.evaluate(() => fixture.requests.at(-1).tools), []);
   assert.ok(await worker.evaluate(() => fixture.requests.every(r => !r.tools.includes('finish_submission'))));
   console.log('PASS preference controls, same-run lookup after approval and tool-free answer review');
+
+  await panel.getByRole('button', { name: '新对话' }).click();
+  const fixtureSecret = crypto.randomUUID().replaceAll('-', '');
+  const detail = url + '/item/' + crypto.randomUUID();
+  await page.evaluate(({ fixtureSecret, detail }) => {
+    document.body.innerHTML = `<div>SSO鉴权: 启用</div><div><label>SSO SECRET:</label>
+      <span>${fixtureSecret}</span></div><a href="${detail}">查看产品</a>`;
+  }, { fixtureSecret, detail });
+  await send('看一下配置', [
+    observe, { answer: '已查看', expectText: 'SSO鉴权' }, { answer: '配置已核对。', expectText: detail },
+  ]);
+  await expectReply('配置已核对。');
+  // No link or hint in the new document. Only the previous observation contains the target.
+  await page.goto(url + '/other');
+  await send('打开上次的产品详情', [
+    { ...observe, expectText: detail },
+    { tool: 'dom_navigate', url: detail, waitForText: [] },
+    { answer: '已打开' }, { answer: '详情已打开。', expectText: 'SSO鉴权' },
+  ]);
+  await expectReply('详情已打开。');
+  assert.equal(page.url(), detail);
+  const audit = await records();
+  const current = audit.runs.find(r => r.input === '打开上次的产品详情');
+  assert.deepEqual(audit.actions.filter(a => a.runId === current.id).map(a => [a.tool, a.status]),
+    [['dom_observe', 'succeeded'], ['dom_navigate', 'succeeded']]);
+  assert.ok(await worker.evaluate(s => fixture.requests.every(r => !r.input.includes(s)), fixtureSecret));
+  for (const file of await readdir(bridge.sessionDir)) {
+    if (file.endsWith('.jsonl'))
+      assert.ok(!(await readFile(path.join(bridge.sessionDir, file), 'utf8')).includes(fixtureSecret));
+  }
+  console.log('PASS masked DOM, model, review and journal, direct verified link across turns');
   console.log('Chrome ' + context.browser().version() + ' · Tab Pilot ' + manifest.version);
 } catch (error) {
   console.error(await worker?.evaluate(() => ({ errors: fixture.errors, queue: fixture.queue })).catch(() => null));
@@ -281,6 +303,7 @@ try {
   throw error;
 } finally {
   await context?.close();
+  bridge.close();
   site.close();
   await rm(temp, { recursive: true, force: true });
 }

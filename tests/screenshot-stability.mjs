@@ -78,7 +78,7 @@ export async function checkScreenshotStability({ worker, page }) {
       }
       async function validate(snapshot) {
         try {
-          await api.prepareAction(binding, 'cdp_click', { snapshot, x: 30, y: 30 });
+          await api.prepareAction(binding, 'cdp_click', { snapshot, x: 30, y: 30, externalEffect: false, confirmBeforeAction: false, waitForText: [] });
           return 'valid';
         } catch (e) {
           return e.code;

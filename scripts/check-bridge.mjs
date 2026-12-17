@@ -185,7 +185,8 @@ try {
       },
       { binding, name, args },
     );
-  await act('cdp_key', { ref: field, key: 'Home' });
+  const options = { externalEffect: false, confirmBeforeAction: false, waitForText: [] };
+  await act('cdp_key', { ref: field, key: 'Home', ...options });
   assert.equal(await target.locator('#draft').getAttribute('data-last-key'), 'Home');
   assert.ok((await act('cdp_screenshot', {})).hasImage);
   assert.equal(await worker.evaluate((b) => adapter.playwrightReady(b, rpc), binding), false);
@@ -194,9 +195,9 @@ try {
   await worker.evaluate((b) => adapter.releaseBrowser(b, rpc, true), binding);
   assert.equal(await worker.evaluate((b) => adapter.playwrightReady(b, rpc), binding), true);
   assert.deepEqual(read.data, { visible: true, enabled: true });
-  await act('pw_click', { ref: button });
+  await act('pw_click', { ref: button, ...options });
   assert.equal(await target.locator('output').innerText(), '2');
-  await act('cdp_key', { ref: field, key: 'End' });
+  await act('cdp_key', { ref: field, key: 'End', ...options });
   assert.equal(await worker.evaluate((b) => adapter.playwrightReady(b, rpc), binding), false);
   assert.equal(await target.locator('#draft').getAttribute('data-last-key'), 'End');
   assert.equal(await target.locator('#draft').inputValue(), docs[0].draft);

@@ -1,5 +1,6 @@
 type Pending = {
   method: string;
+  chunks?: string[];
   bridge?: { tabId: number; marker: string; origin: string };
   authorizationOpened?: boolean;
   approvalTab?: { id: number; url: string };
@@ -9,6 +10,7 @@ type Pending = {
 };
 
 export class NativeClient {
+  profile?: string;
   private port?: chrome.runtime.Port;
   private pending = new Map<string, Pending>();
 
@@ -80,6 +82,12 @@ export class NativeClient {
       }
       const entry = this.pending.get(reply?.id);
       if (!entry) return;
+      if (typeof reply.chunk === 'string') {
+        (entry.chunks ??= []).push(reply.chunk);
+        if (reply.more) return;
+        try { reply = { id: reply.id, ok: true, result: JSON.parse(entry.chunks.join('')) }; }
+        catch { reply = { id: reply.id, ok: false, error: {message: '本机分段响应损坏'} }; }
+      }
       this.pending.delete(reply.id);
       clearTimeout(entry.timer);
       this.closeApproval(entry);
@@ -108,15 +116,12 @@ export class NativeClient {
   request<T = unknown>(
     method: string,
     params: object = {},
-    timeout = method === 'pw.status' ? 1200 : method === 'model.turn' || method === 'model.summarize' ? 187_000 : 47_000,
-    signal?: AbortSignal,
+    timeout = method === 'pw.status' ? 1200 : method === 'pi.next' ? 310_000 : 47_000,
   ): Promise<T> {
-    if (signal?.aborted) return Promise.reject(new Error('任务已停止'));
     const port = this.connect();
     const id = crypto.randomUUID();
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
-        cleanup();
         const entry = this.pending.get(id);
         this.pending.delete(id);
         if (entry?.bridge) {
@@ -125,29 +130,16 @@ export class NativeClient {
         }
         reject(new Error('本机请求超时：' + method));
       }, timeout);
-      const cancel = () => {
-        if (method.startsWith('model.'))
-          void this.request('model.cancel', { requestId: id }).catch(() => {});
-      };
-      signal?.addEventListener('abort', cancel, { once: true });
-      const cleanup = () => signal?.removeEventListener('abort', cancel);
       this.pending.set(id, {
         method,
         bridge: method === 'pw.connect' ? (params as Pending['bridge']) : undefined,
-        resolve: (value) => {
-          cleanup();
-          resolve(value as T);
-        },
-        reject: (error) => {
-          cleanup();
-          reject(error);
-        },
+        resolve: (value) => resolve(value as T),
+        reject,
         timer,
       });
       try {
-        port.postMessage({ id, method, params });
+        port.postMessage({ id, method, params: method.startsWith('pi.') ? { ...params, profile: this.profile } : params });
       } catch (error) {
-        cleanup();
         this.pending.delete(id);
         clearTimeout(timer);
         reject(error);

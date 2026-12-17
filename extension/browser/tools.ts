@@ -82,10 +82,11 @@ export const browserTools = [
   }),
   tool(
     'dom_navigate',
-    'Navigate the authorized tab to a known same-origin HTTP(S) URL supplied by the user, observed on the page or recovered from conversation history.',
+    'Navigate the authorized tab to an exact same-origin HTTP(S) URL supplied by the user or observed in this conversation. Previous historicalPage.url and link destinations are checked automatically. Do not guess a URL.',
     { url: { type: 'string', description: 'Exact known absolute URL' } },
   ),
-  tool('dom_scroll', 'Scroll the document vertically by a number of CSS pixels and observe again.', {
+  tool('dom_scroll', 'Scroll exactly one visible area vertically and observe again. Use the latest scrollAreas, choose a target containing the desired content and check moved, atTop and atBottom.', {
+    target: { type: 'string', description: 'Copy a target from scrollAreas: document for the whole page or s-… for an inner scroll area.' },
     delta: coordinate('Positive for down, negative for up; up to 4000 CSS pixels'),
   }),
   tool(
@@ -164,14 +165,11 @@ export function checkArgs(name: string, args: Args) {
     throw new Error('Invalid action arguments');
   for (const [k, property] of Object.entries(properties)) {
     const v = args[k];
-    if (name === 'dom_fill' && k === 'mode' && !Object.hasOwn(args, k)) continue; // legacy replace
     if (property.type === 'boolean') {
-      if (Object.hasOwn(args, k) && typeof v !== 'boolean') throw new Error('Invalid action parameter ' + k);
+      if (typeof v !== 'boolean') throw new Error('Invalid action parameter ' + k);
       continue;
     }
     if (property.type === 'array') {
-      // Existing callers don't send an observation condition.
-      if (!Object.hasOwn(args, k)) continue;
       if (!Array.isArray(v) || v.length > property.maxItems ||
           v.some((s) => typeof s !== 'string' || !s.trim() || s.length > 250))
         throw new Error('Invalid action parameter ' + k);
@@ -187,6 +185,8 @@ export function checkArgs(name: string, args: Args) {
   }
   if ('ref' in args && !/^r-[a-zA-Z0-9-]{8,80}$/.test(String(args.ref)))
     throw new Error('Invalid control ref');
+  if ('target' in args && !/^(document|s-[a-f0-9]{24})$/.test(String(args.target)))
+    throw new Error('Invalid scroll target');
   if ('delta' in args && Math.abs(Number(args.delta)) > 4000)
     throw new Error('Scroll exceeds 4000 CSS pixels');
 }

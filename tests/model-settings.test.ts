@@ -14,7 +14,7 @@ it('preserves the key source independently of the OpenAI model name', () => {
   expect(configUpdate('keychain', model, '')).toEqual({ model, keySource: 'keychain' });
 });
 
-it('keeps the local Codex route and legacy environment or missing key distinguishable', () => {
+it('keeps the local Codex route and environment or missing key distinguishable', () => {
   expect(configUpdate('local-llm', 'codex-local', 'discarded')).toEqual({
     model: 'codex-local', keySource: 'local-llm',
   });

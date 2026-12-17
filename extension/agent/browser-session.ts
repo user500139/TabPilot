@@ -30,9 +30,8 @@ export async function authorization(
   return { preview: confirmation, submissionKey, repeat, review };
 }
 
-// Retain the v2 byte representation so existing submissions remain protected.
 async function fingerprint(material: string) {
-  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(material)));
+  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(material));
   return Array.from(new Uint8Array(hash), (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
@@ -128,8 +127,14 @@ export class BrowserSession {
   async prepare(name: string, args: Args) {
     const binding = await this.acquire();
     this.signal.throwIfAborted();
-    if (name === 'dom_navigate' && !this.urls.has(String(args.url)))
-      throw new Error('请先从已观察页面、用户指令或对话原文核对目标链接');
+    if (name === 'dom_navigate' && !this.urls.has(String(args.url))) {
+      // Pi can retain an earlier link after the browser lease has ended. Verify
+      // just this URL against the original observation, without replaying it.
+      if (typeof args.url !== 'string' || !await db.hasObservedUrl(this.run.id, args.url))
+        throw new Error('请先从已观察页面或用户原话核对目标链接');
+      this.signal.throwIfAborted();
+      this.remember(args.url);
+    }
     return prepareAction(binding, name, args);
   }
 

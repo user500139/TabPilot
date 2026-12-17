@@ -44,3 +44,17 @@ export function frame(value: unknown) {
   bytes.copy(packet, 4);
   return packet;
 }
+
+// Chrome caps each host-to-browser frame at 1 MiB. Split large JSON results
+// without losing surrogate pairs, embedded newlines or the request identity.
+export function* replyFrames(id: string, result: unknown) {
+  const json = JSON.stringify(result);
+  if (!json || Buffer.byteLength(json) < maxOutput - 2048) {
+    yield frame({ id, ok: true, result });
+    return;
+  }
+  const size = 128 * 1024;
+  for (let offset = 0; offset < json.length; offset += size) {
+    yield frame({ id, chunk: json.slice(offset, offset + size), more: offset + size < json.length });
+  }
+}

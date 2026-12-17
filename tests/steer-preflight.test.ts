@@ -1,4 +1,4 @@
-import 'fake-indexeddb/auto';
+import { native, respondWith } from './pi-harness';
 import { afterEach, expect, it, vi } from 'vitest';
 import { AgentRun } from '../extension/agent/run';
 import { connectPlaywright, releaseBrowser, type Binding } from '../extension/browser';
@@ -27,10 +27,7 @@ it.each(['read', 'click'] as const)('handles steering while pw.action(%s) is pen
   const resume = Promise.withResolvers<void>();
   const calls: string[] = [];
   const request = async (method: string, params: Record<string, unknown>) => {
-    if (method === 'model.turn') return { output: [{
-      type: 'function_call', name: 'pw_click', call_id: 'send',
-      arguments: JSON.stringify({ ref, externalEffect: true, confirmBeforeAction: false, waitForText: [] }),
-    }] };
+    if (method.startsWith('pi.')) return native.request(method, params);
     if (method === 'pw.action') {
       calls.push(String(params.op));
       if (params.op === stage) {
@@ -40,6 +37,10 @@ it.each(['read', 'click'] as const)('handles steering while pw.action(%s) is pen
     }
     return { ready: true };
   };
+  respondWith(async () => ({
+    name: 'pw_click', id: 'send',
+    args: { ref, externalEffect: true, confirmBeforeAction: false, waitForText: [] },
+  }));
   const conversation = await db.createConversation();
   const record = await db.startRun(conversation.id, '请发送');
   const run = await db.updateRun(record.id, { tabId: binding.tabId });

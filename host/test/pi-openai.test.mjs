@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
@@ -7,21 +7,7 @@ import { after, before, mock, test } from 'node:test';
 
 const model = 'custom-model-alias';
 const servedModel = 'custom-model-2026-11-19';
-const tool = {
-  type: 'function',
-  name: 'lookup',
-  description: 'Look up an order',
-  strict: true,
-  parameters: {
-    type: 'object',
-    properties: { id: { type: 'string' } },
-    required: ['id'],
-    additionalProperties: false,
-  },
-};
-const input = [{ role: 'user', content: 'Look up order 42' }];
-const turnParams = { instructions: 'Use the observed order status.', input, tools: [tool] };
-let directory, turn, summarize, publicError;
+let directory, PiService;
 
 before(async () => {
   // This file has its own Node test process. Redirect credential lookups to fixtures.
@@ -42,7 +28,7 @@ before(async () => {
     OPENAI_PROJECT_ID: 'proj-other-fixture',
     OPENAI_BASE_URL: 'https://other-account.invalid/v1',
   });
-  ({ turn, summarize, publicError } = await import('../dist/model.js'));
+  ({ PiService } = await import('../dist/pi-session.js'));
 });
 after(() => rm(directory, { recursive: true, force: true }));
 
@@ -91,131 +77,157 @@ function mockResponses(t, ...responses) {
   return requests;
 }
 
-test('a stateless Responses tool round trip preserves signatures, tool ids, usage and credential selection', async (t) => {
-  const reasoning = { type: 'reasoning', id: 'rs_1', encrypted_content: 'opaque-fixture', summary: [] };
-  const call = {
-    type: 'function_call',
-    id: 'fc_1',
-    call_id: 'call_42',
-    name: 'lookup',
-    arguments: '{"id":"42"}',
-    status: 'completed',
-  };
-  const requests = mockResponses(t, events([reasoning, call]), events([answer('Delivered')]));
-  const first = await turn({ ...turnParams, requireTool: true });
-  assert.equal(first.responseId, 'resp_fixture');
-  assert.equal(first.model, servedModel);
-  assert.equal(first.usage.input_tokens, 20);
-  assert.equal(first.usage.output_tokens, 4);
+function start(t, tools = []) {
+  const service = new PiService(directory, crypto.randomUUID());
+  t.after(() => service.shutdown());
+  const id = service.history.createConversation().id;
+  const runId = service.history.startRun(id, '核实状态').id;
+  const active = tools.map(tool => tool.name);
+  const result = service.request('pi.next', { runId, options: { instructions: '按需查看', tools, active } });
+  return { service, runId, result, active };
+}
 
-  const [request] = requests;
-  assert.equal(request.url, 'https://api.openai.com/v1/responses');
-  assert.equal(request.body.model, model);
-  assert.equal(request.headers.get('authorization'), 'Bearer sk-platform-fixture');
-  assert.equal(request.headers.get('openai-organization'), null);
-  assert.equal(request.headers.get('openai-project'), null);
-  assert.equal(request.body.stream, true);
-  assert.equal(request.body.store, false);
-  assert.equal(request.body.max_output_tokens, 4096);
-  assert.equal(request.body.parallel_tool_calls, false);
-  assert.equal(request.body.tool_choice, 'required');
-  assert.ok(request.body.include.includes('reasoning.encrypted_content'));
-  assert.deepEqual(request.body.tools, [tool]);
-  assert.equal(first.output.find((item) => item.type === 'function_call')?.call_id, 'call_42');
-
-  const observed = { type: 'function_call_output', call_id: 'call_42', output: 'Delivered' };
-  const second = await turn({ ...turnParams, input: [...input, ...first.output, observed] });
-  assert.equal(second.output.find((item) => item.type === 'message')?.content[0].text, 'Delivered');
-  assert.notEqual(requests[1].body.tool_choice, 'required');
-  const replay = requests[1].body.input;
-  assert.deepEqual(
-    replay.find((item) => item.type === 'reasoning'),
-    reasoning,
-  );
-  const replayCall = replay.find((item) => item.type === 'function_call');
-  assert.equal(replayCall.id, call.id);
-  assert.equal(replayCall.call_id, call.call_id);
-  assert.equal(replayCall.arguments, call.arguments);
-  const replayResult = replay.find((item) => item.type === 'function_call_output');
-  assert.equal(replayResult.call_id, call.call_id);
-  assert.match(JSON.stringify(replayResult.output), /Delivered/);
-});
-
-test('cloud summaries use strict structured output and reject invented source references', async (t) => {
-  const entries = [{ text: 'Save the receipt', sourceIds: ['m1'] }];
-  const messages = [{ role: 'user', id: 'm1', text: 'Save the receipt' }];
-  const requests = mockResponses(
-    t,
-    events([answer(JSON.stringify({ entries }))]),
-    events([answer(JSON.stringify({ entries: [{ ...entries[0], sourceIds: ['missing'] }] }))]),
-  );
-  assert.deepEqual(await summarize({ messages }), { entries });
-  const format = requests[0].body.text.format;
-  assert.equal(format.type, 'json_schema');
-  assert.equal(format.strict, true);
-  assert.deepEqual(format.schema.properties.entries.items.required, ['text', 'sourceIds']);
-  assert.equal(requests[0].body.max_output_tokens, 2500);
-  await assert.rejects(summarize({ messages }), { code: 'SUMMARY_INVALID' });
-});
-
-test('incomplete output and HTTP errors produce safe public failures', async (t) => {
-  const privateDetail = 'provider body with sk-secret-fixture';
-  const errorBody = { error: { message: privateDetail, type: 'invalid_request_error' } };
-  const requests = mockResponses(
-    t,
-    events([answer('partial')], 'incomplete'),
-    events([], 'failed'),
-    Response.json(errorBody, { status: 401 }),
-    Response.json(errorBody, { status: 429 }),
-  );
-  for (const code of ['MODEL_INCOMPLETE', 'MODEL_INCOMPLETE', 'MODEL_AUTH', 'MODEL_LIMIT']) {
-    await assert.rejects(turn(turnParams), (error) => {
-      const failure = publicError(error);
-      assert.equal(failure.code, code);
-      assert.doesNotMatch(JSON.stringify(failure), /sk-secret-fixture|provider body/);
+test('Pi failures do not expose provider error bodies to Chrome or the session file', async t => {
+  const body = { error: {message:'provider body with sk-secret-fixture',type:'invalid_request_error'} };
+  const requests = mockResponses(t, Response.json(body,{status:401}), Response.json(body,{status:429}));
+  for (let i = 0; i < 2; i++) {
+    const { service, runId, result } = start(t);
+    await assert.rejects(result, error => {
+      assert.doesNotMatch(error.message,/sk-secret-fixture|provider body/);
       return true;
     });
+    const manager = service.history.manager(runId);
+    assert.doesNotMatch(await readFile(manager.getSessionFile(),'utf8'),/sk-secret-fixture|provider body/);
   }
-  assert.equal(requests.length, 4);
+  assert.equal(requests.length, 2);
 });
 
-test('cancelling a cloud turn aborts its in-flight fetch', { timeout: 5_000 }, async (t) => {
-  const controller = new AbortController();
-  let transportAborted = false;
+test('stopping a Pi prompt aborts the in-flight Responses fetch', {timeout:5000}, async t => {
+  const started = Promise.withResolvers();
+  const closed = Promise.withResolvers();
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     const request = new Request(url, options);
-    return new Promise((_, reject) => {
-      request.signal.addEventListener(
-        'abort',
-        () => {
-          transportAborted = true;
-          reject(request.signal.reason);
-        },
-        { once: true },
-      );
-      controller.abort();
-    });
+    started.resolve();
+    return new Promise((_, reject) => request.signal.addEventListener('abort', () => {
+      closed.resolve();
+      reject(request.signal.reason);
+    }, {once:true}));
   });
-  await assert.rejects(turn(turnParams, controller.signal));
-  assert.equal(transportAborted, true);
+  const {service,runId,result} = start(t);
+  await started.promise;
+  await service.request('pi.stop',{runId});
+  await closed.promise;
+  assert.equal((await result).type,'paused');
 });
 
-test('Responses retains a stable input prefix across several page and tool exchanges', async t => {
+test('Pi keeps the request prefix and paired receipts across tool calls', async t => {
   const toolTurn = n => events([{
-    id: 'fc_' + n, type: 'function_call', call_id: 'call_' + n, name: 'lookup',
-    arguments: JSON.stringify({ id: String(n) }), status: 'completed',
+    id:'fc_'+n, type:'function_call', call_id:'call_'+n, name:'dom_observe', arguments:'{}', status:'completed',
   }]);
   const requests = mockResponses(t, toolTurn(1), toolTurn(2), events([answer('OK')]));
-  const messages = [...input];
-  for (const n of [1, 2]) {
-    const reply = await turn({ ...turnParams, input: messages });
-    messages.push(...reply.output,
-      { type: 'function_call_output', call_id: 'call_' + n, output: 'found ' + n },
-      { role: 'user', content: 'observation ' + n });
+  const {service,runId,result,active} = start(t,[{name:'dom_observe',description:'读取',
+    parameters:{type:'object',properties:{},required:[],additionalProperties:false}}]);
+  let event = await result;
+  for (const n of [1,2]) {
+    assert.equal(event.name,'dom_observe');
+    event = await service.request('pi.next',{runId,active,receipt:{id:event.id,text:'observed '+n,history:'observed '+n}});
   }
-  await turn({ ...turnParams, input: messages });
+  assert.equal(event.text,'OK');
   const previous = requests[1].body.input;
   const last = requests[2].body.input;
   assert.deepEqual(last.slice(0, previous.length), previous);
-  assert.deepEqual(last.filter(i => i.type === 'function_call_output').map(i => i.call_id), ['call_1', 'call_2']);
+  assert.deepEqual(last.filter(i => i.type === 'function_call_output').map(i=>i.call_id),['call_1','call_2']);
+});
+
+test('Pi AgentSession uses the selected platform credential and Responses model alias', async t => {
+  const requests = mockResponses(t, events([answer('完整回复')]));
+  const service = new PiService(directory, crypto.randomUUID());
+  t.after(() => service.shutdown());
+  const conversation = service.history.createConversation();
+  const runId = service.history.startRun(conversation.id, '你好').id;
+  const reply = await service.request('pi.next', {runId, options: {
+    instructions:'仅对话',tools:[],active:[],
+  }});
+  assert.equal(reply.text,'完整回复');
+  assert.equal(requests.length,1);
+  const [request] = requests;
+  assert.equal(request.url,'https://api.openai.com/v1/responses');
+  assert.equal(request.headers.get('authorization'),'Bearer sk-platform-fixture');
+  assert.equal(request.headers.get('openai-organization'),null);
+  assert.equal(request.headers.get('openai-project'),null);
+  assert.equal(request.body.model, model);
+  assert.equal(request.body.store,false);
+  assert.deepEqual(request.body.tools ?? [],[]);
+});
+
+test('only Pi compaction uses Sol, including both summaries of a split turn', async t => {
+  const tool = { name: 'dom_observe', description: '查看',
+    parameters: { type: 'object', properties: {}, required: [], additionalProperties: false } };
+  const options = { instructions: '按需查看', tools: [tool], active: [tool.name] };
+  const requests = mockResponses(t,
+    events([answer('已记录')]),
+    events([{ type: 'function_call', id: 'fc_read', call_id: 'call_read',
+      name: tool.name, arguments: '{}', status: 'completed' }]),
+    events([answer('历史摘要')]),
+    events([answer('本轮摘要')]),
+    events([answer('查看完成')]),
+    events([answer('复核完成')]),
+  );
+  const service = new PiService(directory, crypto.randomUUID());
+  t.after(() => service.shutdown());
+  const db = service.history;
+  const { id } = db.createConversation();
+  const first = db.startRun(id, '记下我选的是蓝色').id;
+  const reply = await service.request('pi.next', { runId: first, options });
+  db.finishWithReply(first, reply.text, { status: 'completed' });
+  const runId = db.startRun(id, '查看页面').id;
+  const call = await service.request('pi.next', { runId, options: { ...options, review: true } });
+  assert.equal(call.name, tool.name);
+  // Cross the alias's 24k threshold mid-turn, leaving the tool pair in the retained tail.
+  const result = await service.request('pi.next', {
+    runId, active: options.active, receipt: { id: call.id, text: 'x'.repeat(100000), history: '页面摘录' },
+  });
+  assert.equal(result.text, '复核完成');
+  assert.deepEqual(requests.map(r => r.body.model), [
+    model, model, 'gpt-6.1-sol', 'gpt-6.1-sol', model, model,
+  ]);
+  for (const { body, headers } of requests.slice(2, 4)) {
+    assert.equal(headers.get('authorization'), 'Bearer sk-platform-fixture');
+    assert.equal(body.store, false);
+    assert.deepEqual(body.tools ?? [], []);
+  }
+  assert.match(JSON.stringify(requests[4].body.input), /历史摘要.*本轮摘要/);
+});
+
+test('Pi AgentSession forwards real Responses tool results and supports subsequent turns', async t => {
+  const call = {type:'function_call',id:'fc_read',call_id:'call_read',name:'dom_observe',arguments:'{}',status:'completed'};
+  const requests = mockResponses(t,events([call]),events([answer('看到了')]),events([answer('配置项')]));
+  const service = new PiService(directory,crypto.randomUUID());
+  t.after(()=>service.shutdown());
+  const db = service.history;
+  const {id} = db.createConversation();
+  const runId = db.startRun(id,'查看').id;
+  const options = {instructions:'按需查看',active:['dom_observe'],tools:[
+    {name:'dom_observe',description:'查看',parameters:{type:'object',properties:{},required:[],additionalProperties:false}},
+  ]};
+  const event = await service.request('pi.next',{runId,options});
+  assert.equal(event.name,'dom_observe');
+  const result = await service.request('pi.next',{runId,active:options.active,receipt:{
+    id:event.id,text:'SSO 配置 live',history:'SSO 配置'
+  }});
+  assert.equal(result.text,'看到了');
+  db.finishWithReply(runId,result.text,{status:'completed'});
+  const follow = await service.request('pi.next',{runId:db.startRun(id,'刚才看到什么').id,options});
+  assert.equal(follow.text,'配置项');
+  assert.equal(requests.length,3);
+  for (const {body} of requests.slice(1)) {
+    assert.equal(body.input.find(i=>i.type==='function_call').call_id,'call_read');
+    const item = body.input.find(i=>i.type==='function_call_output');
+    assert.equal(item.call_id,'call_read');
+    assert.match(JSON.stringify(item),/SSO 配置/);
+    assert.deepEqual(body.tools.map(t=>t.name),['dom_observe']);
+    assert.equal(body.parallel_tool_calls,false);
+    assert.equal(body.store,false);
+  }
+  assert.doesNotMatch(JSON.stringify(requests[2].body.input),/SSO 配置 live/);
 });

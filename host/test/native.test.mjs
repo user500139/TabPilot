@@ -1,7 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { FrameReader, frame } from '../dist/framing.js';
-import { validateSummary } from '../dist/model.js';
 import { Bridge, isBridgeApproval } from '../dist/bridge.js';
 
 test('approval only targets the official extension and its local relay', () => {
@@ -31,17 +30,6 @@ test('native messaging reads partial headers, split UTF-8 and multiple frames', 
   assert.deepEqual(messages, values);
   assert.throws(() => reader.push(Buffer.alloc(4, 255), () => {}), { code: 'FRAME_SIZE' });
   assert.throws(() => frame('x'.repeat(1024 * 1024)), { code: 'FRAME_SIZE' });
-});
-
-test('summaries must cite a real message in this segment', () => {
-  const sources = new Set(['m2']);
-  assert.deepEqual(
-    validateSummary({ entries: [{ text: '按周五到货筛选', sourceIds: ['m2', 'm2'] }] }, sources),
-    { entries: [{ text: '按周五到货筛选', sourceIds: ['m2'] }] },
-  );
-  assert.throws(() => validateSummary({ entries: [{ text: '虚构', sourceIds: ['m3'] }] }, sources), {
-    code: 'SUMMARY_INVALID',
-  });
 });
 
 const args = { tabId: 21, origin: 'https://example.org', marker: 'doc-91', ref: 'ref-18', op: 'click' };
@@ -141,4 +129,51 @@ test('release cancels a pending read before the subsequent click; other requests
   finishRead(read('TABPILOT_READY'));
   await assert.rejects(pending, { code: 'BRIDGE_STOPPED' });
   assert.deepEqual(calls, ['browser_evaluate']);
+});
+
+test('Native Messaging survives restart, recovers interrupted runs and chunks large Pi transcripts', async t => {
+  const { spawn } = await import('node:child_process');
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { once } = await import('node:events');
+  const { tmpdir } = await import('node:os');
+  const path = await import('node:path');
+  const { PiHistory } = await import('../dist/history.js');
+  const root = await mkdtemp(path.join(tmpdir(),'tab-pilot-host-'));
+  t.after(()=>rm(root,{recursive:true, force:true}));
+  const profile = crypto.randomUUID();
+  const db = new PiHistory(root,profile);
+  const {id} = db.createConversation();
+  const original = '中文🙂"'.repeat(2500);
+  for (let i=0;i<50;i++) {
+    const run = db.startRun(id,original);
+    db.finishWithReply(run.id,'已收到',{status:'completed'});
+  }
+  db.startRun(id,'中断');
+  const child = spawn(process.execPath,['host/dist/native.js'],{env:{ ...process.env, TAB_PILOT_CONFIG_DIR:root }});
+  t.after(()=>{ if (child.exitCode === null) child.kill(); });
+  const reader = new FrameReader();
+  const replies = [], pieces = new Map();
+  const done = Promise.withResolvers();
+  child.stdout.on('data',data => reader.push(data, msg=>{
+    if (msg.chunk) {
+      if (!pieces.has(msg.id)) pieces.set(msg.id,[]);
+      pieces.get(msg.id).push(msg.chunk);
+      if (!msg.more) msg.result = JSON.parse(pieces.get(msg.id).join(''));
+    }
+    if (!msg.more) replies.push(msg);
+    if (replies.length===2) done.resolve();
+  }));
+  for (const name of ['listMessages','listRuns']) child.stdin.write(frame({
+    id:name,method:'pi.history',params:{name,args:[id],profile},
+  }));
+  const timeout = setTimeout(()=>done.reject(Error('native host timeout')),10000);
+  try { await done.promise; } finally { clearTimeout(timeout); }
+  const exit = once(child,'exit');
+  child.stdin.end();
+  assert.equal((await exit)[0],0);
+  assert.ok(pieces.get('listMessages').length>1);
+  const messages = replies.find(r=>r.id==='listMessages').result;
+  assert.equal(messages.length,101);
+  assert.equal(messages[0].text,original);
+  assert.equal(replies.find(r=>r.id==='listRuns').result.at(-1).status,'paused');
 });

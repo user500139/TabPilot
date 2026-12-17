@@ -1,6 +1,6 @@
 {
   "name": "tab-pilot",
-  "version": "0.6.0",
+  "version": "0.6.2",
   "private": true,
   "type": "module",
   "engines": {
@@ -15,7 +15,6 @@
     "test:e2e": "node tests/chrome.mjs",
     "build:host": "tsc -p host/tsconfig.json",
     "install:host": "node scripts/install-host.mjs",
-    "verify:model": "node host/dist/order-cli.js",
     "test:host": "npm run build:host && node --test host/test/*.test.mjs",
     "test:browser": "node extension/browser/chrome-check.mjs",
     "test:bridge": "node scripts/check-bridge.mjs",
@@ -23,11 +22,12 @@
     "package:extension": "wxt zip"
   },
   "dependencies": {
+    "@earendil-works/pi-agent-core": "1.8.0",
     "@earendil-works/pi-ai": "1.8.0",
+    "@earendil-works/pi-coding-agent": "1.8.0",
     "@modelcontextprotocol/sdk": "1.32.2",
     "@napi-rs/keyring": "2.1.2",
     "@playwright/mcp": "0.0.86",
-    "ajv": "8.20.0",
     "react": "^19.2.0",
     "react-dom": "^19.2.0"
   },
@@ -37,7 +37,6 @@
     "@types/react": "^19.2.0",
     "@types/react-dom": "^19.2.0",
     "@wxt-dev/module-react": "1.2.2",
-    "fake-indexeddb": "^6.2.0",
     "playwright": "1.58.2",
     "typescript": "~5.9.3",
     "vitest": "^4.1.0",

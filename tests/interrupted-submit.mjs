@@ -1,3 +1,4 @@
+import { piRecords } from '../tests/pi-records.mjs';
 // Interrupt exactly between the fixture committing a registration and its interrupted reply.
 // Both Chrome instances use the same isolated user profile and the shipping extension.
 import assert from 'node:assert/strict';
@@ -49,56 +50,37 @@ async function until(probe, description, timeout = 15000) {
   throw Error('Timed out waiting for ' + description);
 }
 
-// Serialized in the test extension's own worker or side panel. Read only persisted evidence.
-async function snapshot(taskId) {
-  const db = await new Promise((ok, no) => {
-    const r = indexedDB.open('tab-pilot-history');
-    r.onsuccess = () => ok(r.result);
-    r.onerror = () => no(r.error);
-  });
-  try {
-    const all = await Promise.all(
-      ['tasks', 'actions', 'messages', 'modelCalls'].map(
-        (store) =>
-          new Promise((ok, no) => {
-            const r = db.transaction(store).objectStore(store).getAll();
-            r.onsuccess = () => ok(r.result);
-            r.onerror = () => no(r.error);
-          }),
+async function snapshot(surface, runId) {
+  const all = await piRecords(surface);
+  const run = runId
+    ? all.runs.find((t) => t.id === runId)
+    : all.runs.sort((a, b) => b.createdAt - a.createdAt)[0];
+  if (!run) return null;
+  return {
+    id: run.id,
+    conversationId: run.conversationId,
+    status: run.status,
+    reason: run.detail,
+    actions: all.actions
+      .filter((a) => a.runId === run.id)
+      .map(({ callId, tool, status, submissionKey }) => ({
+        callId,
+        tool,
+        status,
+        submission: Boolean(submissionKey),
+      })),
+    assistantMessages: all.messages
+      .filter((m) => m.runId === run.id && m.role === 'assistant')
+      .map((m) => m.text),
+    models: [
+      ...new Set(
+        all.calls
+          .filter((m) => m.runId === run.id)
+          .map((m) => m.model)
+          .filter(Boolean),
       ),
-    );
-    const task = taskId
-      ? all[0].find((t) => t.id === taskId)
-      : all[0].sort((a, b) => b.createdAt - a.createdAt)[0];
-    if (!task) return null;
-    return {
-      id: task.id,
-      conversationId: task.conversationId,
-      status: task.status,
-      reason: task.detail,
-      actions: all[1]
-        .filter((a) => a.taskId === task.id)
-        .map(({ callId, tool, status, submissionKey }) => ({
-          callId,
-          tool,
-          status,
-          submission: Boolean(submissionKey),
-        })),
-      assistantMessages: all[2]
-        .filter((m) => m.taskId === task.id && m.role === 'assistant')
-        .map((m) => m.text),
-      models: [
-        ...new Set(
-          all[3]
-            .filter((m) => m.taskId === task.id)
-            .map((m) => m.model)
-            .filter(Boolean),
-        ),
-      ],
-    };
-  } finally {
-    db.close();
-  }
+    ],
+  };
 }
 try {
   await mkdir(path.dirname(output), { recursive: true });
@@ -175,7 +157,7 @@ try {
     300000,
   );
   report.recorded = receipt;
-  report.before = await worker.evaluate(snapshot);
+  report.before = await snapshot(worker);
   assert.ok(report.previews.some((p) => p.includes('林青') && p.includes('lin@example.org')));
   assert.equal(report.before.status, 'running');
   assert.equal(report.before.assistantMessages.length, 0);
@@ -215,13 +197,13 @@ try {
       ),
     'restored task visible in side panel',
   );
-  report.after = await panel.evaluate(snapshot, t);
+  report.after = await snapshot(panel, t);
   assert.ok(['paused', 'uncertain'].includes(report.after.status));
   assert.equal(report.after.assistantMessages.length, 0);
   await reopened.getByRole('link', { name: '查询本次报名回执' }).click();
   await reopened.getByText(receipt.id, { exact: false }).waitFor();
   report.visibleReceipt = await reopened.locator('main li').innerText();
-  const final = await panel.evaluate(snapshot, t);
+  const final = await snapshot(panel, t);
   assert.deepEqual(
     final.actions.map((a) => a.callId).sort(),
     report.before.actions.map((a) => a.callId).sort(),
@@ -236,7 +218,7 @@ try {
 } catch (e) {
   report.error = e.message;
   report.observedReceipts = site.receipts(run);
-  if (panel) report.lastTask = await panel.evaluate(snapshot).catch(() => null);
+  if (panel) report.lastTask = await snapshot(panel).catch(() => null);
   process.exitCode = 1;
 } finally {
   release.resolve();

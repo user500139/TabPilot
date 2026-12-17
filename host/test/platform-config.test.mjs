@@ -16,12 +16,11 @@ test('the selected Platform source uses only its credential file and preserves t
   process.env.OPENAI_API_KEY = 'test-other-account';
   const source = 'local-llm-platform';
   const { saveConfig, status, modelSettings, getKey } = await import('../dist/config.js');
-  const { turn } = await import('../dist/model.js');
+  const { resolveModel } = await import('../dist/pi.js');
   const first = await saveConfig({ model: 'gpt-5.4-mini', keySource: source });
   assert.deepEqual(first, { configured: false, model: 'gpt-5.4-mini', keySource: source });
-  const params = { instructions: 'test', input: [], tools: [] };
-  await assert.rejects(turn(params), { code: 'PLATFORM_KEY_UNAVAILABLE' });
-  await assert.rejects(turn({ ...params, model: 'codex-local' }), { code: 'INVALID_PARAMS' });
+  await assert.rejects(resolveModel(), { code: 'PLATFORM_KEY_UNAVAILABLE' });
+  await assert.rejects(saveConfig({ keySource: source, model: 'codex-local' }), { code: 'INVALID_PARAMS' });
   await mkdir(keysDir, { recursive: true });
   await writeFile(keyPath, 'test-platform-account\n', { mode: 0o600 });
   assert.equal(await getKey(await modelSettings()), 'test-platform-account');
