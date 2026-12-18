@@ -1,3 +1,4 @@
+import { isClickTool } from '../browser/effects';
 import type { WriteObservationStatus } from '../browser/write-observation';
 import type { ClickTarget, PageObservation } from '../browser/page';
 import { canonicalJson } from '../history/action-descriptor';
@@ -105,7 +106,7 @@ export class RepetitionDetector {
 
   operation(page: string, name: string, args: Args, before?: PageObservation, target?: ClickTarget): Operation {
     const ref = target?.ref ?? (typeof args.ref === 'string' ? args.ref : undefined);
-    if (!ref || !['dom_click', 'cdp_click', 'pw_click'].includes(name))
+    if (!ref || !isClickTool(name))
       return { page, name, ref, key: eventKey(page, name, args) };
 
     // Different query/form values give the same button a different job.

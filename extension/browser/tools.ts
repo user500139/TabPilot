@@ -1,3 +1,7 @@
+import { defineTool } from '../tool-schema';
+import { isActivationTool, isWriteTool } from './effects';
+export { isWriteTool } from './effects';
+
 export type Args = Record<string, unknown>;
 type Parameter =
   | { type: 'string' | 'number'; description: string; enum?: string[] }
@@ -13,14 +17,23 @@ const snapshot: Parameter = {
 };
 const coordinate = (description: string): Parameter => ({ type: 'number', description });
 
-const writeTools = new Set([
-  'dom_click', 'dom_fill', 'dom_select', 'dom_navigate', 'dom_scroll', 'cdp_click',
-  'cdp_drag', 'cdp_drag_relative', 'cdp_move_slider', 'cdp_key', 'pw_click',
-]);
-export const isWriteTool = (name: string) => writeTools.has(name);
+export const keyCodes: Record<string, [string, number]> = {
+  ArrowDown: ['ArrowDown', 40],
+  ArrowUp: ['ArrowUp', 38],
+  ArrowLeft: ['ArrowLeft', 37],
+  ArrowRight: ['ArrowRight', 39],
+  Home: ['Home', 36],
+  End: ['End', 35],
+  Enter: ['Enter', 13],
+  Escape: ['Escape', 27],
+  Backspace: ['Backspace', 8],
+  Space: [' ', 32],
+};
 
-function tool(name: string, description: string, properties: Record<string, Parameter> = {}) {
-  if (['dom_click', 'cdp_click', 'cdp_key', 'pw_click'].includes(name)) {
+function tool<Name extends string>(
+  name: Name, description: string, properties: Record<string, Parameter> = {},
+) {
+  if (isActivationTool(name)) {
     properties = {
       ...properties,
       externalEffect: {
@@ -44,18 +57,7 @@ function tool(name: string, description: string, properties: Record<string, Para
       },
     };
   }
-  return {
-    type: 'function' as const,
-    name,
-    description,
-    strict: true,
-    parameters: {
-      type: 'object' as const,
-      properties,
-      required: Object.keys(properties),
-      additionalProperties: false,
-    },
-  };
+  return defineTool(name, description, properties);
 }
 
 export const browserTools = [
@@ -131,18 +133,7 @@ export const browserTools = [
     key: {
       type: 'string',
       description: 'A single key',
-      enum: [
-        'ArrowDown',
-        'ArrowUp',
-        'ArrowLeft',
-        'ArrowRight',
-        'Home',
-        'End',
-        'Enter',
-        'Escape',
-        'Backspace',
-        'Space',
-      ],
+      enum: Object.keys(keyCodes),
     },
   }),
   tool(
@@ -156,14 +147,18 @@ export const browserTools = [
   tool('pw_click', 'Use Playwright actionability checks to click an observed control.', { ref }),
 ];
 
-export function checkArgs(name: string, args: Args) {
-  const schema = browserTools.find((entry) => entry.name === name);
+export type BrowserTool = typeof browserTools[number]['name'];
+const byName = new Map<string, typeof browserTools[number]>(browserTools.map(tool => [tool.name, tool]));
+
+export function checkArgs(name: string, args: Args): asserts name is BrowserTool {
+  const schema = byName.get(name);
   if (!schema || !args || typeof args !== 'object' || Array.isArray(args))
     throw new Error('Unsupported browser action');
   const { properties } = schema.parameters;
   if (Object.keys(args).some((k) => !Object.hasOwn(properties, k)))
     throw new Error('Invalid action arguments');
   for (const [k, property] of Object.entries(properties)) {
+    if (!Object.hasOwn(args, k)) throw new Error('Invalid action parameter ' + k);
     const v = args[k];
     if (property.type === 'boolean') {
       if (typeof v !== 'boolean') throw new Error('Invalid action parameter ' + k);
@@ -176,7 +171,7 @@ export function checkArgs(name: string, args: Args) {
       continue;
     }
     if (
-      !Object.hasOwn(args, k) || typeof v !== property.type ||
+      typeof v !== property.type ||
       (typeof v === 'number' && !Number.isFinite(v)) ||
       (typeof v === 'string' && v.length > 8192) ||
       (property.enum && !property.enum.includes(String(v)))

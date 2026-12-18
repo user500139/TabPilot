@@ -389,6 +389,20 @@ try {
   const shot = saved.find(m => m.toolCallId === live.imageIds[0]);
   assert.ok(shot.content.some(p => p.type === 'image' && p.data.length > 0));
   console.log('PASS native Pi history retains page state, form values, refs and screenshots for review and recall');
+  // A pending card has no active driver RPC. Closing its target must still
+  // terminate the turn, remove the card and unlock the composer.
+  await panel.getByRole('button', { name: '新对话' }).click();
+  await page.goto(url);
+  await send('等待确认时关闭目标页', [observe, submit]);
+  await panel.locator('.approval pre').waitFor();
+  assert.deepEqual(await page.evaluate(() => counts), { send: 0, lookup: 0 });
+  await page.close();
+  await panel.locator('.approval').waitFor({ state: 'detached' });
+  await panel.locator('.live').waitFor({ state: 'detached' });
+  await panel.locator('.notice').filter({ hasText: '目标页已关闭' }).waitFor();
+  assert.equal(await panel.getByLabel('任务目标').isEnabled(), true);
+  assert.equal(await neighbor.locator('html').getAttribute('data-tabpilot-document'), null);
+  console.log('PASS target closure during approval releases the idle panel without dispatch');
   console.log('Chrome ' + context.browser().version() + ' · Tab Pilot ' + manifest.version);
 } catch (error) {
   console.error(await worker?.evaluate(() => ({ errors: fixture.errors, queue: fixture.queue })).catch(() => null));

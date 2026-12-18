@@ -1,15 +1,15 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { Conversation, Run } from '../../history';
-import { PanelClient } from './client';
-import { configStatus, configUpdate, selectedSource, type ModelConfig, type ModelSource } from './model-settings';
-import { ReviewSettings, ScreenshotMode } from './review-settings';
+import { PanelClient, errorText } from './client';
+import { ActiveTurn, type TurnView } from './active-turn';
+import { Settings } from './settings';
+import { ScreenshotMode } from './review-settings';
 import { transcriptRows, type Transcript } from './transcript';
 import './style.css';
 
 const client = new PanelClient();
 const extensionVersion = chrome.runtime.getManifest().version;
-type Approval = { callId: string; preview: string };
 const statusLabels: Record<Run['status'], string> = {
   running: '执行中',
   awaiting_confirmation: '等待确认',
@@ -19,7 +19,6 @@ const statusLabels: Record<Run['status'], string> = {
   failed: '未完成',
   stopped: '已停止',
 };
-const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 function PlaywrightConnection({ conversationId, tabId, origin, active, onError }: {
   conversationId: string;
@@ -58,7 +57,7 @@ function PlaywrightConnection({ conversationId, tabId, origin, active, onError }
   if (!origin && !connecting) return null;
   return (
     <button className="quiet" disabled={active || connected}
-      onClick={() => void connect().catch((e) => onError(errText(e)))}>
+      onClick={() => void connect().catch((e) => onError(errorText(e)))}>
       {connecting ? '取消连接 Playwright' : connected ? 'Playwright 已连接' : '连接 Playwright'}
     </button>
   );
@@ -76,21 +75,11 @@ function App() {
   const [draft, setDraft] = useState('');
   const drafts = useRef(new Map<string, string>());
   const [posting, setPosting] = useState(false);
-  const [confirming, setConfirming] = useState(false);
-  const [stopping, setStopping] = useState(false);
-  const [active, setActive] = useState('');
-  const runRef = useRef('');
-  const [progress, setProgress] = useState('');
-  const [approval, setApproval] = useState<Approval>();
+  const [view, setView] = useState<TurnView>();
+  const { id: active, approval, confirming, stopping, progress } = view ?? {};
   const [error, setError] = useState('');
   const [ready, setReady] = useState(false);
   const [settings, setSettings] = useState(false);
-  const [source, setSource] = useState<ModelSource | ''>('');
-  const [model, setModel] = useState('');
-  const [key, setKey] = useState('');
-  const [configMessage, setConfigMessage] = useState('');
-  const [saving, setSaving] = useState(false);
-  const [savingReview, setSavingReview] = useState(false);
   const end = useRef<HTMLDivElement>(null);
   const select = (id: string) => {
     setTarget({ origin: '' });
@@ -109,7 +98,7 @@ function App() {
     if (selection.current === id && reloadRequest.current === request) setTranscript(data);
   }
   function refreshTranscript() {
-    void reload().catch((e) => setError(errText(e)));
+    void reload().catch((e) => setError(errorText(e)));
   }
   const targetRequest = useRef(0);
   async function refreshTarget() {
@@ -119,21 +108,15 @@ function App() {
     const bound = await client.call<typeof target>('target', { conversationId: id });
     if (selection.current === id && targetRequest.current === request) setTarget(bound);
   }
+  const [turn] = useState(() => new ActiveTurn(client, setView, setError, () => {
+    refreshTranscript();
+    void refreshTarget().catch(e => setError(errorText(e)));
+  }));
   useEffect(() => {
-    client.onEvent = (event) => {
-      if (event.type === 'progress') setProgress('第 ' + event.round + ' 步 · ' + event.detail);
-      if (event.type === 'confirmation' && runRef.current) {
-        setApproval({ callId: event.callId, preview: event.preview });
-        setProgress('等待你确认操作');
-      }
-      if (event.type === 'target' || event.type === 'tabChanged')
-        void refreshTarget().catch((e) => setError(errText(e)));
-      if (event.type === 'refresh') refreshTranscript();
-      if (event.type === 'disconnect' && runRef.current) {
-        setError(event.detail);
-        clearRun(runRef.current);
-        refreshTranscript();
-      }
+    client.onEvent = event => {
+      if (event.type === 'target') void refreshTarget().catch(e => setError(errorText(e)));
+      else if (event.type === 'refresh') refreshTranscript();
+      else turn.receive(event);
     };
     void (async () => {
       client.windowId = (await chrome.windows.getCurrent()).id;
@@ -141,8 +124,8 @@ function App() {
       select((list[0] ?? await client.call<Conversation>('create')).id);
       await Promise.all([reload(), refreshTarget()]);
       setReady(true);
-    })().catch((e) => setError(errText(e)));
-    const refresh = () => void refreshTarget().catch((e) => setError(errText(e)));
+    })().catch((e) => setError(errorText(e)));
+    const refresh = () => void refreshTarget().catch((e) => setError(errorText(e)));
     const activated = (tab: chrome.tabs.OnActivatedInfo) => {
       if (tab.windowId === client.windowId) refresh();
     };
@@ -159,16 +142,6 @@ function App() {
   useEffect(() => {
     end.current?.scrollIntoView({ block: 'end' });
   }, [rows.length, approval, active, error, settings, selected]);
-  useEffect(() => {
-    // The driver is idle during approval. Closing the target can still end
-    // the run in the background, invalidating the card without another step.
-    if (!approval || confirming) return;
-    const run = transcript.runs.find((item) => item.id === active);
-    if (run && run.status !== 'running' && run.status !== 'awaiting_confirmation') {
-      clearRun(run.id);
-      void refreshTarget().catch((e) => setError(errText(e)));
-    }
-  }, [transcript.runs, active, approval, confirming]);
   async function selectConversation(id: string) {
     setReady(false);
     try {
@@ -178,77 +151,16 @@ function App() {
       setError('');
       await Promise.all([reload(), refreshTarget()]);
     } catch (e) {
-      setError(errText(e));
+      setError(errorText(e));
     } finally {
       setReady(true);
-    }
-  }
-  async function openSettings() {
-    setSettings(true);
-    setKey('');
-    setSource('');
-    setSaving(true);
-    setConfigMessage('正在连接本机组件…');
-    try {
-      const config = await client.call<ModelConfig>('config.status');
-      setSource(selectedSource(config));
-      setModel(config.model);
-      setConfigMessage(configStatus(config));
-    } catch (e) {
-      setConfigMessage(errText(e));
-    } finally {
-      setSaving(false);
-    }
-  }
-  function selectSource(next: ModelSource) {
-    setSource(next);
-    if (next === 'local-llm') setModel('codex-local');
-    else if (model === 'codex-local' || !model.trim()) setModel('gpt-5.4-mini');
-    setKey('');
-    setConfigMessage('');
-  }
-  async function saveConfig(event: React.FormEvent) {
-    event.preventDefault();
-    if (!source || !model.trim()) return;
-    setSaving(true);
-    try {
-      const result = await client.call<ModelConfig>('config.save', configUpdate(source, model, key));
-      setKey('');
-      setSource(selectedSource(result));
-      setModel(result.model);
-      setConfigMessage('设置已保存。' + configStatus(result));
-    } catch (e) {
-      setConfigMessage(errText(e));
-    } finally {
-      setSaving(false);
-    }
-  }
-  function clearRun(id: string) {
-    if (runRef.current !== id) return;
-    runRef.current = '';
-    setActive('');
-    setProgress('');
-    setApproval(undefined);
-  }
-  async function drive(id: string) {
-    try {
-      const state = await client.call('drive', { runId: id });
-      if (runRef.current === id && state.done) {
-        clearRun(id);
-        refreshTranscript();
-      }
-    } catch (e) {
-      if (runRef.current !== id) return;
-      clearRun(id);
-      setError(errText(e));
-      refreshTranscript();
     }
   }
   const locked = !ready || posting || !!approval || confirming || stopping;
   async function send(event: React.FormEvent) {
     event.preventDefault();
     const input = draft.trim();
-    if (!input || locked || active !== runRef.current) return;
+    if (!input || locked || active !== turn.id) return;
     setPosting(true);
     setError('');
     try {
@@ -263,131 +175,27 @@ function App() {
           conversationId: selection.current,
         });
         if (selection.current !== conversationId) select(conversationId);
-        runRef.current = runId;
-        setActive(runId);
-        setProgress('正在处理消息');
-        void drive(runId);
+        turn.start(runId);
       }
       drafts.current.delete(selection.current);
       setDraft('');
       refreshTranscript();
     } catch (e) {
-      setError(errText(e));
+      setError(errorText(e));
     } finally {
       setPosting(false);
-    }
-  }
-  async function confirm(approved: boolean) {
-    if (!approval || confirming || stopping) return;
-    const { callId } = approval;
-    const id = runRef.current;
-    if (!id) return;
-    setConfirming(true);
-    setError('');
-    setProgress(approved ? '正在执行已确认的操作' : '正在取消操作');
-    try {
-      const state = await client.call('confirm', { runId: id, callId, approved });
-      if (runRef.current !== id) return;
-      setApproval(undefined);
-      if (state.done) {
-        clearRun(id);
-        refreshTranscript();
-      } else void drive(id);
-    } catch (e) {
-      if (runRef.current === id) {
-        setError(errText(e));
-        setProgress('请核对当前操作');
-      }
-    } finally {
-      setConfirming(false);
-    }
-  }
-  async function stop() {
-    const id = runRef.current;
-    if (!id || stopping) return;
-    setStopping(true);
-    try {
-      await client.call('stop', { runId: id });
-      clearRun(id);
-      refreshTranscript();
-    } catch (e) {
-      if (runRef.current === id) setError(errText(e));
-    } finally {
-      setStopping(false);
     }
   }
   return (
     <div className="shell">
       <header>
         <h1>Tab Pilot <small>v{extensionVersion}</small></h1>
-        <button className="quiet" disabled={saving || !!active || posting} onClick={() => void openSettings()}>
+        <button className="quiet" disabled={settings || !!active || posting} onClick={() => setSettings(true)}>
           模型设置
         </button>
       </header>
       {settings ? (
-        <main className="settings">
-          <h2>模型设置</h2>
-          <form onSubmit={saveConfig}>
-            <label>
-              调用来源
-              <select value={source} disabled={saving} onChange={(e) => selectSource(e.target.value as ModelSource)}>
-                {!source && <option value="" disabled>选择调用来源</option>}
-                <option value="local-llm-platform">LocalLLM 的 OpenAI API Key</option>
-                <option value="local-llm">本机 LocalLLM（codex-local）</option>
-                <option value="keychain">单独配置 OpenAI API Key</option>
-              </select>
-            </label>
-            <label>
-              模型
-              <input
-                value={model}
-                readOnly={source === 'local-llm'}
-                disabled={!source || saving}
-                placeholder="gpt-5.4-mini"
-                onChange={(e) => {
-                  const value = e.target.value;
-                  if (value.trim() === 'codex-local') selectSource('local-llm');
-                  else setModel(value);
-                  setConfigMessage('');
-                }}
-              />
-            </label>
-            {source === 'local-llm' && <p className="subtle">通过本机 LocalLLM 调用 codex-local。</p>}
-            {source === 'keychain' && (
-              <>
-                <label>
-                  OpenAI API Key
-                  <input
-                    type="password"
-                    autoComplete="off"
-                    disabled={saving}
-                    value={key}
-                    placeholder="输入或替换 Key"
-                    onChange={(e) => setKey(e.target.value)}
-                  />
-                </label>
-                <p className="subtle">Key 由本机组件存入 macOS 钥匙串。所选模型需支持图片输入和工具调用。</p>
-              </>
-            )}
-            <p role="status">{configMessage}</p>
-            <div className="actions">
-              <button
-                type="button"
-                disabled={savingReview}
-                onClick={() => {
-                  setKey('');
-                  setSettings(false);
-                }}
-              >
-                返回对话
-              </button>
-              <button className="primary" disabled={saving || !source || !model.trim()}>
-                保存设置
-              </button>
-            </div>
-          </form>
-          <ReviewSettings writing={savingReview} setWriting={setSavingReview} />
-        </main>
+        <Settings client={client} close={() => setSettings(false)} />
       ) : (
         <>
           <nav>
@@ -442,8 +250,8 @@ function App() {
                 <h2>确认操作</h2>
                 <pre>{approval.preview}</pre>
                 <div className="actions">
-                  <button disabled={confirming || stopping} onClick={() => void confirm(false)}>拒绝</button>
-                  <button className="primary" disabled={confirming || stopping} onClick={() => void confirm(true)}>
+                  <button disabled={confirming || stopping} onClick={() => void turn.confirm(false)}>拒绝</button>
+                  <button className="primary" disabled={confirming || stopping} onClick={() => void turn.confirm(true)}>
                     确认执行
                   </button>
                 </div>
@@ -477,7 +285,7 @@ function App() {
             />
             <div className="actions">
               {active && (
-                <button type="button" aria-label="停止任务" disabled={stopping} onClick={() => void stop()}>
+                <button type="button" aria-label="停止任务" disabled={stopping} onClick={() => void turn.stop()}>
                   {stopping ? '正在停止…' : '停止执行'}
                 </button>
               )}

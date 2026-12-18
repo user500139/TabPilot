@@ -1,13 +1,18 @@
 import { historyStore as db, type Run, type RunStatus } from '../history';
 import type { Binding } from '../browser';
 import { BrowserSession, type BrowserTarget } from './browser-session';
-import { ToolDispatcher, schemas, errorText, type Note, type ToolRequest } from './tool-dispatcher';
-import { instructions } from './protocol';
+import { ToolDispatcher, schemas, errorText } from './tool-dispatcher';
+import { instructions, type Note, type ToolRequest } from './protocol';
 import type { NativeClient } from '../native';
 import type { Preferences } from '../preferences';
 
 export type { Binding } from '../browser';
 type Next = ToolRequest | { type: 'answer'; text: string; round: number } | { type: 'paused'; detail: string };
+
+type PartialReply = { id: string; answer: string };
+type Ending =
+  | { kind: 'answer'; text: string }
+  | { kind: 'stop'; status: RunStatus; detail: string; partial?: PartialReply };
 
 // One connection between the panel and a Pi prompt, including pauses for consent.
 export class PiTurn {
@@ -16,8 +21,8 @@ export class PiTurn {
   private readonly tools: ToolDispatcher;
   private readonly controller = new AbortController();
   private started = false;
-  private accepting = true;
-  private busy = false;
+  private processing?: 'model' | 'confirmation';
+  private closing?: Promise<void>;
   private additions: string[] = [];
 
   constructor(
@@ -44,7 +49,7 @@ export class PiTurn {
   }
   async steer(text: string) {
     this.check();
-    if (!this.accepting || this.tools.awaiting)
+    if (this.processing === 'confirmation' || this.tools.awaiting)
       throw new Error('当前正在确认或结束，请稍后再发送。');
     this.tools.steer(text);
     await db.appendMessage(this.record.conversationId, { role: 'user', runId: this.record.id, text });
@@ -57,26 +62,50 @@ export class PiTurn {
     if (this.done) throw new Error('本轮已停止');
     if (Date.now() >= this.deadline) throw new Error('本轮已达到 5 分钟时限');
   }
-  private async finish(status: RunStatus, detail: string, partial?: { id: string; answer: string }) {
+  private finish(status: RunStatus, detail: string, partial?: PartialReply) {
     if (this.tools.outcomes.pending && ['paused', 'failed', 'stopped'].includes(status)) {
       status = 'uncertain';
       detail = '提交已发出，结果待核对。' + detail;
     }
-    if (this.done) return;
+    return this.close({ kind: 'stop', status, detail, partial });
+  }
+
+  // Claim the end of the turn before the first journal round trip. A concurrent
+  // stop or tab invalidation waits for the same commit and browser cleanup.
+  private close(ending: Ending) {
+    return this.closing ??= this.settle(ending);
+  }
+
+  private async settle(ending: Ending) {
     this.controller.abort();
-    if (this.started) await this.native.request('pi.stop', { runId: this.record.id, partialCallId: partial?.id }).catch(() => {});
+    const id = this.record.id;
+    const keepBridge = ending.kind === 'answer' || (!this.tools.inflightWrite &&
+      (ending.status === 'failed' || (ending.status === 'paused' && !!ending.partial)));
+    let error: string | undefined;
     try {
-      if (partial && (status === 'paused' || status === 'uncertain')) {
-        await db.finishWithReply(this.record.id, partial.answer, { status, detail });
+      if (ending.kind === 'answer') {
+        await db.finishWithReply(id, ending.text, this.tools.outcomes.unseen
+          ? { status: 'uncertain', detail: '操作后未取得网页观察，结果待核对。' }
+          : { status: 'completed' });
       } else {
-        await db.updateRun(this.record.id, { status, detail });
+        const { status, detail, partial } = ending;
+        if (this.started)
+          await this.native.request('pi.stop', { runId: id, partialCallId: partial?.id }).catch(() => {});
+        if (partial) await db.finishWithReply(id, partial.answer, { status, detail });
+        else await db.updateRun(id, { status, detail });
       }
+    } catch (failure) {
+      error = '未能确认本轮记录，请核对结果。' + errorText(failure);
+      // Do not replay an answer on a lost acknowledgement. The journal rejects
+      // updates to an already completed run.
+      await db.updateRun(id, { status: 'uncertain', detail: error }).catch(() => {});
     } finally {
-      const keepBridge = !this.tools.inflightWrite && (status === 'failed' || (status === 'paused' && !!partial));
       await this.browser.release(keepBridge);
-      this.note({ type: 'refresh' });
+      // No drive request is waiting when a tab closes during confirmation.
+      this.note({ type: 'finished', error });
     }
   }
+
   async stop(pause = false, reason?: string) {
     const unknown = this.tools.inflightWrite;
     await this.finish(
@@ -101,9 +130,8 @@ export class PiTurn {
     this.started = true;
     this.note({ type: 'progress', detail: '正在判断下一步', round: this.tools.rounds + 1 });
     const runId = this.record.id;
-    const receipt = this.tools.receipt;
+    const receipt = this.tools.takeReceipt();
     const next = this.native.request<Next>('pi.next', { runId, options, active, receipt });
-    this.tools.receipt = undefined;
     const [choice] = await Promise.all([
       next,
       ...this.additions.splice(0).map(text => this.native.request('pi.steer', { runId, text })),
@@ -112,44 +140,32 @@ export class PiTurn {
     if (choice.type === 'tool') this.check();
     if (choice.type === 'paused') return this.finish('paused', choice.detail);
     if (choice.type === 'tool') return this.tools.handle(choice, active);
-    this.accepting = false;
-    await db.finishWithReply(this.record.id, choice.text, this.tools.outcomes.unseen
-      ? { status: 'uncertain', detail: '操作后未取得网页观察，结果待核对。' }
-      : { status: 'completed' });
-    this.controller.abort();
-    await this.browser.release(true);
-    this.note({ type: 'refresh' });
+    return this.close({ kind: 'answer', text: choice.text });
   }
+
   // Chrome only relays Pi's tool requests. The panel waits for confirmation
   // or the terminal event and does not schedule model requests.
   async drive() {
-    if (this.busy) throw new Error('本轮仍在运行');
+    if (this.processing) throw new Error('本轮仍在运行');
     while (!this.done && !this.tools.awaiting) await this.step();
     return this.state();
   }
   async step() {
-    if (this.busy || this.tools.awaiting || this.done) return this.state();
-    this.busy = true;
-    try {
-      await this.receivePiEvent();
-    } catch (error) {
-      await this.finish('failed', errorText(error));
-    } finally {
-      this.busy = false;
-    }
-    return this.state();
+    if (this.processing || this.tools.awaiting || this.done) return this.state();
+    return this.process('model', () => this.receivePiEvent());
   }
   async confirm(callId: string, approved: boolean) {
-    if (!this.tools.matches(callId) || this.done || this.busy) throw new Error('确认已失效');
-    this.accepting = false;
-    this.busy = true;
+    if (!this.tools.matches(callId) || this.done || this.processing) throw new Error('确认已失效');
+    return this.process('confirmation', () => this.tools.confirm(callId, approved));
+  }
+  private async process(phase: 'model' | 'confirmation', execute: () => Promise<void>) {
+    this.processing = phase;
     try {
-      await this.tools.confirm(callId, approved);
+      await execute();
     } catch (error) {
       await this.finish('failed', errorText(error));
     } finally {
-      this.accepting = true;
-      this.busy = false;
+      this.processing = undefined;
     }
     return this.state();
   }

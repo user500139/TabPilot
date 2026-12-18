@@ -1,54 +1,38 @@
-import { historyStore as db, type Run, type RunStatus, type ObservedPage } from '../history';
-import { readOperations } from '../history/operations';
-import { eventKey, RepetitionDetector, type Operation, type Progress } from './repetition';
+import { historyStore as db, type Run, type RunStatus } from '../history';
+import { browserTools, isBrowserTool, isWriteTool, type ClickReceipt, type ClickTarget } from '../browser';
+import { BrowserSession, type Authorization } from './browser-session';
+import { PageObservations, type PreparedCall, type RetryRejection, type ToolResult } from './page-observations';
+import { eventKey, RepetitionDetector } from './repetition';
 import { Outcomes } from './outcomes';
-import { BrowserActionError, browserTools, isWriteTool, type PageObservation, type ClickTarget, type ClickReceipt, type ScrollReceipt } from '../browser';
-import { BrowserSession, authorization, type Authorization } from './browser-session';
+import { executeSessionTool } from './session-tools';
 import {
-  parseList,
-  historyTools,
-  observationTool,
-  planTool,
-  listTool,
-  partialResultTool,
-  assessmentTool,
+  historyTools, observationTool, planTool, listTool, partialResultTool, assessmentTool,
+  type Note, type ToolRequest,
 } from './protocol';
 
-type Call = {
-  id: string;
-  name: string;
-  args: Record<string, unknown>;
-  eventKey: string;
-  operation?: Operation;
-  clickTarget?: ClickTarget;
-  revision: number;
-};
-type Pending = { call: Call } & Authorization;
-export type Note = (event: Record<string, unknown>) => void;
-const browserToolNames = new Set(browserTools.map((tool) => tool.name));
+type Call = PreparedCall & { eventKey: string };
+type Receipt = { id: string; text: string; image?: string; error: boolean };
 
 export function errorText(error: unknown) {
   return error instanceof Error ? error.message : String(error);
 }
-function codeOf(error: unknown) {
-  return (error as { code?: string })?.code;
+
+function clickDetails(click?: ClickTarget, receipt?: ClickReceipt) {
+  return click && { ref: click.ref, role: click.role, label: click.label, ...receipt };
 }
 
 export const schemas = [...historyTools, planTool, ...browserTools, listTool, observationTool, assessmentTool, partialResultTool];
-export type ToolRequest = Pick<Call, 'id' | 'name' | 'args' | 'revision'> & { type: 'tool'; round: number };
 
-// Only holds the active browser observation and guards needed to dispatch a Pi tool.
-// Previous pages and optional model notes live in the Pi conversation.
+// Only the dispatcher advances the lifecycle of a reserved call. An approved
+// call resumes at the same dispatch gate as a call that needed no review.
 export class ToolDispatcher {
-  private currentObservation?: PageObservation;
-  private observationNumber = 0;
-  private trace: string[] = [];
-  private repetition = new RepetitionDetector();
-  private pending?: Pending;
+  private readonly repetition = new RepetitionDetector();
+  private readonly pages: PageObservations;
+  private pending?: Call;
+  private executing?: Call;
+  private receipt?: Receipt;
   private revision = 0;
   rounds = 0;
-  inflightWrite = false;
-  receipt?: { id: string; text: string; image?: string; error: boolean };
   readonly outcomes: Outcomes;
 
   constructor(
@@ -61,10 +45,19 @@ export class ToolDispatcher {
     private signal: AbortSignal,
   ) {
     this.outcomes = new Outcomes(record);
+    this.pages = new PageObservations(browser, this.repetition);
     browser.rememberUrls(record.input);
   }
 
   get awaiting() { return !!this.pending; }
+  get inflightWrite() { return !!this.executing && isWriteTool(this.executing.name); }
+  matches(callId: string) { return this.pending?.id === callId; }
+
+  takeReceipt() {
+    const receipt = this.receipt;
+    this.receipt = undefined;
+    return receipt;
+  }
 
   steer(text: string) {
     this.revision++;
@@ -75,429 +68,254 @@ export class ToolDispatcher {
 
   async initialize() {
     await this.outcomes.load();
-    if (this.browser.attached) await this.refreshPage();
+    if (this.browser.attached) await this.pages.refresh();
+  }
+
+  private key(name: string, args: ToolRequest['args']) {
+    return eventKey(isBrowserTool(name) ? this.pages.scope : '', name, args);
   }
 
   async active() {
-    const page = this.pageScope();
-    const available = await this.browser.tools();
-    return [
-      ...historyTools, planTool, ...available,
-      ...(this.currentObservation ? [listTool] : []),
-      ...(this.observationNumber ? [observationTool] : []),
-      ...(this.outcomes.canAssess ? [assessmentTool] : []), partialResultTool,
-    ].filter(tool => Object.keys(tool.parameters.properties).length > 0 ||
-      !this.repetition.blocked(eventKey(browserToolNames.has(tool.name) ? page : '', tool.name, {})))
-      .map(tool => tool.name);
+    const available = new Set((await this.browser.tools()).map(tool => tool.name));
+    return schemas.filter(({ name, parameters }) => {
+      if (isBrowserTool(name) && !available.has(name)) return false;
+      if (name === listTool.name && !this.pages.current) return false;
+      if (name === observationTool.name && !this.pages.recorded) return false;
+      if (name === assessmentTool.name && !this.outcomes.canAssess) return false;
+      return parameters.required.length > 0 || !this.repetition.blocked(this.key(name, {}));
+    }).map(tool => tool.name);
   }
 
-  private pageScope(observation = this.currentObservation) {
-    return this.browser.scope(observation);
-  }
-  private rememberObservation(observation: PageObservation) {
-    for (const evidence of this.repetition.observe(this.pageScope(observation), observation))
-      this.trace.push('后续观察已核实先前操作的进展：' + evidence);
-    this.currentObservation = observation;
-    for (const control of observation.controls) if (control.href) this.browser.remember(control.href);
-  }
-  private async refreshPage() {
-    this.rememberObservation(await this.browser.read());
-  }
-  private trackFailure(name: string, code?: string) {
-    if (code !== 'executor_unavailable' && code !== 'unavailable') return;
-    this.browser.disable(name);
-    this.trace.push('上一执行器不可用，该操作没有派发。请在可用工具中选择另一种方式完成它。');
-  }
-  private failureResult(call: Call, error: unknown) {
-    const control = this.currentObservation?.controls.find(c => c.ref === call.args.ref);
-    return { summary: errorText(error), code: codeOf(error),
-      ...(control && { target: { role: control.role, label: control.label } }) };
-  }
-  private reportFailure(call: Call, message: string, code?: string) {
-    const ref = call.operation?.ref ?? (typeof call.args.ref === 'string' ? call.args.ref.slice(0, 100) : '');
-    const control = this.currentObservation?.controls.find((item) => item.ref === ref);
-    const target = [(call.operation?.label || control?.label)?.slice(0, 80), ref].filter(Boolean).join(' ');
-    const line = [call.name, target, message.slice(0, 250)].filter(Boolean).join(' · ');
-    const key = call.operation?.key ?? call.eventKey;
-    const page = browserToolNames.has(call.name) ? this.pageScope() : undefined;
-    const count = this.repetition.failure(key, code, message, `第 ${this.rounds} 轮 · ${line}`, page);
-    const failure = `第 ${this.rounds} 轮失败（累计 ${count} 次） ${line}`;
-    this.trace.push(failure);
-    const reason = this.repetition.blocked(key);
-    if (reason) {
-      this.trace.push(reason + '。请选择其他操作；没有可行路径时使用 report_partial_result 说明阻塞。');
-    }
-    this.feedback(call, {
-      error: message, code, target, failureCount: count, retryBlocked: !!reason,
+  private feedback(call: Call, payload: Record<string, unknown>, image?: string) {
+    const { id, notices } = call;
+    const text = JSON.stringify({
+      ...payload,
+      ...(notices.length && { notices }),
+      ...(this.outcomes.canAssess && { outcomes: this.outcomes.describe() }),
     });
-  }
-  private feedback(call: Call, result: unknown, image?: string) {
-    const payload = result as { error?: string; code?: string; summary?: string; data?: {observationId?: number}; progress?: unknown };
-    const observed = payload.data?.observationId;
-    const notices = this.trace.splice(0);
-    const common = { ...payload, ...(notices.length && { notices }),
-      ...(this.outcomes.canAssess && { outcomes: this.outcomes.describe() }) };
-    const text = JSON.stringify({ ...common, ...(observed && { page: this.currentObservation }) });
-    this.receipt = { id: call.id, text, image, error: !!payload.error };
-  }
-  private async superseded(call: Call) {
-    if (call.revision === this.revision) return false;
-    await db.markAction(this.record.id, call.id, 'rejected', { summary: '用户追加了说明，旧操作未派发' });
-    this.feedback(call, { error: '用户追加了说明，上一次建议的操作没有派发。' });
-    return true;
-  }
-  // Validate only public fields. Check older receipts on demand without
-  // retaining a second transcript or treating editable values as evidence.
-  private async verifyList(raw: unknown) {
-    const items = parseList(raw);
-    const missing = new Set(items.flatMap(row => [row.label, row.value, row.url]).filter(Boolean));
-    function check(page: ObservedPage) {
-      const evidence = [
-        page.text, page.title, page.url,
-        ...(page.controls ?? []).flatMap(c => [c.label, c.rowHint, c.href]),
-        ...(page.rows ?? []).flatMap(row => [row.label, row.value, row.url]),
-      ];
-      for (const field of missing) if (evidence.some(text => text?.includes(field))) missing.delete(field);
-    }
-    if (this.currentObservation) check(this.currentObservation);
-    if (missing.size) {
-      for (const action of (await db.listActions(this.record.id)).reverse()) {
-        this.check();
-        if (action.status !== 'succeeded' || !(action.result as { observationId?: number })?.observationId) continue;
-        const page = await db.observation(this.record.id, action.callId);
-        if (page) check(page);
-        if (!missing.size) break;
-      }
-    }
-    if (missing.size) throw new Error('结果中包含尚未在页面观察中核实的字段，请重新读取页面');
-    return items;
-  }
-
-  private async dispatch(call: Call, approval?: string, submissionKey?: string, repeat = false) {
-    this.check();
-    const { id, name, args } = call;
-    if (await this.superseded(call)) return;
-    if (!(await db.beginDispatched(this.record.id, id, submissionKey, repeat))) {
-      this.check();
-      await db.markAction(this.record.id, id, 'rejected');
-      this.reportFailure(call, '不可重复派发，请读取网页或历史核对先前结果。');
-      return;
-    }
-    let image: string | undefined;
-    let data: unknown;
-    let summary = name;
-    let attempted = false;
-    let cycle = 0;
-    let progress: Progress | undefined;
-    let receipt: ClickReceipt | undefined;
-    let observationId: number | undefined;
-    let scroll: Omit<ScrollReceipt, 'target'> | undefined;
-    const click = call.clickTarget;
-    const target = () => click && ({ ref: click.ref, role: click.role, label: click.label, ...receipt });
-    try {
-      this.check();
-      if (await this.superseded(call)) return;
-      this.check();
-      if (name === 'read_operations') {
-        data = await readOperations(db, this.record, args.messageId, args.step);
-        summary = '已回读历史操作，当前网页未改变';
-      } else if (name === 'search_history') {
-        if (typeof args.query !== 'string' || !args.query.trim()) throw new Error('缺少搜索词');
-        const matches = await db.searchHistory(this.record.conversationId, args.query, 8);
-        data = { matches, note: '以下为匹配摘录。引用原话前通过 read_history 回读命中的消息。' };
-      } else if (name === 'read_history') {
-        if (!Array.isArray(args.message_ids) || !args.message_ids.every((id) => typeof id === 'string'))
-          throw new Error('无效的消息编号');
-        const messages = await db.readHistory(this.record.conversationId, args.message_ids, 1);
-        for (const msg of messages) if (msg.role === 'user') this.browser.rememberUrls(msg.text);
-        data = messages;
-      } else if (name === observationTool.name) {
-        const action = (await db.listActions(this.record.id)).find(a =>
-          a.status === 'succeeded' && (a.result as { observationId?: number })?.observationId === args.observationId);
-        data = action && await db.observation(this.record.id, action.callId);
-        if (!data) throw new Error('观察编号不在本轮记录中');
-        summary = '已回读历史观察 ' + args.observationId + '，当前页面未改变';
-      } else if (name === assessmentTool.name) {
-        data = await this.outcomes.assess(args);
-        summary = '已记录模型对操作结果的判断';
-      } else if (name === planTool.name) {
-        if (!Array.isArray(args.steps) || args.steps.length > 12 ||
-            !args.steps.every(item => typeof item === 'string' && item.trim() && item.length <= 300))
-          throw new Error('请提供至多 12 个简短步骤');
-        if (typeof args.progress !== 'string' || args.progress.length > 3000)
-          throw new Error('进度笔记最多 3000 字符');
-        data = { steps: args.steps, progress: args.progress };
-        summary = '更新了本轮计划，剩余 ' + args.steps.length + ' 步';
-        this.note({ type: 'progress', detail: args.steps[0] || '已完成计划', round: this.rounds });
-      } else if (name === listTool.name) {
-        data = await this.verifyList(args.items);
-        await db.appendMessage(this.record.conversationId, {
-          role: 'tool',
-          runId: this.record.id,
-          callId: id,
-          text: '网页候选列表（未逐项核验详情）',
-          data,
-        });
-      } else {
-        this.inflightWrite = isWriteTool(name);
-        attempted = true;
-        const expected = this.repetition.expectations(call.operation, (args.waitForText as string[] | undefined) ?? []);
-        const { result, after, followed } = await this.browser.execute(
-          name, args, approval, click?.ref, this.currentObservation, expected,
-        );
-        ({ summary, image, data, receipt } = result);
-        if (submissionKey) summary = '已派发一次，请根据后续观察判断实际结果。';
-        if (name === 'dom_observe' || name === 'cdp_find_clickables') {
-          const observation = data as PageObservation;
-          this.rememberObservation(observation);
-          observationId = ++this.observationNumber;
-          data = { observationId };
-          const { count, warning } = this.repetition.unchangedRead(this.rounds, eventKey(this.pageScope(), name, args), observation);
-          if (warning) summary += `；近 20 轮已读到相同结果 ${count} 次，请核查操作目标或换一种方式`;
-        }
-        if (after) {
-          const { observation, status, evidence } = after;
-          if (!submissionKey && call.operation && this.currentObservation) {
-            const samePage = call.operation.page === this.pageScope(observation);
-            progress = samePage
-              ? this.repetition.afterWrite(call.operation, this.currentObservation, observation, status, expected, this.rounds)
-              : { outcome: 'navigated' };
-          }
-          if (progress?.outcome === 'navigated' && this.currentObservation)
-            cycle = this.repetition.navigation(this.currentObservation, observation, click);
-          else this.repetition.resetRoutes();
-          const pageChanged = this.currentObservation
-            ? JSON.stringify(this.currentObservation) !== JSON.stringify(observation)
-            : undefined;
-          this.rememberObservation(observation);
-          observationId = ++this.observationNumber;
-          if (status === 'matched') {
-            this.trace.push('网页出现预期文字 ' + evidence.join(' ').slice(0, 400));
-          }
-          const control = name === 'dom_fill' || name === 'dom_select'
-            ? observation.controls.find((control) => control.ref === args.ref)
-            : undefined;
-          if (name === 'dom_scroll') {
-            const { target: _handle, ...receipt } = data as ScrollReceipt;
-            scroll = receipt;
-          }
-          data = {
-            observationId, action: data,
-            dispatched: (data as { dispatched?: boolean } | undefined)?.dispatched ?? true, pageChanged,
-            observation: {
-              status,
-              evidence,
-              ...(control && { field: { label: control.label, value: control.value } }),
-            },
-          };
-          const outcome = status === 'matched' ? '已观察到预期文字'
-            : status === 'timed_out' ? '等待到期，未观察到指定的新文字'
-            : '已读取操作后的页面';
-          summary = submissionKey || name === 'dom_fill' ? summary + ' ' + outcome : outcome;
-          if (scroll) {
-            summary = scroll.moved
-              ? `实际滚动 ${scroll.moved}px（${scroll.before} → ${scroll.after}，最大 ${scroll.max}）`
-              : `未移动（位置 ${scroll.after}，最大 ${scroll.max}），请检查滚动区域和边界`;
-          }
-          if (followed) summary = '已切换到此操作打开的同源新标签页。' + summary;
-        }
-      }
-      if (click) {
-        const label = '「' + (click.label || click.ref) + '」';
-        const actual = receipt?.actual ? '「' + receipt.actual.label + '」' : '其他元素';
-        const hit = receipt?.delivery === 'matched' ? '点击命中' + label
-          : receipt?.delivery === 'different' ? '预检目标为' + label + '，实际命中' + actual + '，请重新观察'
-          : name === 'cdp_click' ? '预检目标为' + label + '，实际命中未确认'
-          : '已向' + label + '发出点击';
-        summary = hit + '。' + summary;
-      }
-      if (progress?.outcome === 'expectation_unmet') {
-        summary += `；同一操作未达预期累计 ${progress.count} 次`;
-        if (progress.blocked) summary += '，已停止重试，请换用其他操作或报告进展';
-        else summary += '，请核对目标和所在行，尝试其他入口';
-      } else if (progress?.evidence) {
-        summary += '；' + progress.evidence;
-      } else if (progress?.warning) {
-        summary += '；该操作多次得到相同页面观察，请核查目标或换一种方式';
-      }
-      if (cycle >= 2)
-        summary += '；检测到重复跳转，未见新结果。请回读原列表并切换到其他对象或入口';
-      const saved = await db.markAction(this.record.id, id, 'succeeded', {
-        ...(observationId && { observationId }),
-        ...(name === planTool.name && { note: data }),
-        ...(scroll && { scroll }),
-        summary, ...(click && { target: target() }), ...(progress && { progress, targetRef: call.operation?.ref }),
-      });
-      const actionId = submissionKey ? this.outcomes.add(saved) : undefined;
-      if (isWriteTool(name) || name === 'dom_observe' || name === 'cdp_find_clickables' || image)
-        this.outcomes.observed(id);
-      this.repetition.succeeded(call.eventKey);
-      if (call.operation) this.repetition.succeeded(call.operation.key);
-      this.feedback(call, { summary, actionId, target: click && { ...target(), rowHint: click.rowHint }, data, progress }, image);
-    } catch (error) {
-      const code = codeOf(error);
-      const message = errorText(error);
-      if (code === 'cancelled' && await this.superseded(call)) return;
-      if (name === 'dom_fill' && (code === 'edit_blocked' || code === 'edit_unverified' || code === 'unknown_result')) {
-        const reason = code === 'edit_blocked' ? '填写已暂停' : '填写结果待核对';
-        const detail = reason + '。' + message + '。本次填写未执行发送或提交。';
-        await db.markAction(this.record.id, id, code === 'edit_blocked' ? 'failed' : 'unknown', { summary: detail });
-        await this.finish('paused', detail);
-        return;
-      }
-      const unknown =
-        attempted &&
-        isWriteTool(name) &&
-        (code === 'unknown_result' || code === 'origin_changed' || code === 'stale_document');
-      const failed = await db.markAction(this.record.id, id, unknown ? 'unknown' : 'failed', {
-        ...this.failureResult(call, error), ...(click && { target: target() }),
-      });
-      this.reportFailure(call, message, code);
-      if (!unknown) this.trackFailure(name, code);
-      if (unknown && submissionKey && code === 'unknown_result' && !this.signal.aborted) {
-        this.outcomes.add(failed);
-        this.currentObservation = undefined;
-        this.trace.push('派发结果未知。先重新观察或查询记录，禁止重发。');
-      } else if (unknown) await this.finish('uncertain', '动作已发出，结果待核对。' + message);
-      else if (code === 'origin_changed' || code === 'permission') await this.finish('paused', message);
-      else if (code === 'stale_document' && !this.signal.aborted) {
-        await this.refreshPage();
-        this.trace.push('同源新文档已重新绑定，请用最新网页观察继续。');
-      }
-    } finally {
-      this.inflightWrite = false;
-    }
-  }
-  private async rejectRepeat(call: Call, reason: string) {
-    await db.markAction(this.record.id, call.id, 'rejected', { summary: reason, targetRef: call.operation?.ref });
-    this.feedback(call, { error: reason, retryBlocked: true, dispatched: false });
-    this.trace.push(reason);
+    this.receipt = { id, text, image, error: !!payload.error };
   }
 
   async handle(choice: ToolRequest, active: string[]) {
-    this.rounds = choice.round;
-    const page = this.pageScope();
-    const { args, id, name, revision } = choice;
+    const { args, id, name, revision, round } = choice;
+    this.rounds = round;
     const valid = !!args && typeof args === 'object' && !Array.isArray(args);
-    const call: Call = { id, name, args, revision, eventKey: eventKey(browserToolNames.has(name) ? page : '', name, args) };
-    if (revision !== this.revision) {
-      this.feedback(call, { error: '用户已追加说明，旧操作未执行。' });
-      return;
-    }
+    const call: Call = {
+      type: 'tool', args, id, name, revision, round, notices: [], eventKey: this.key(name, valid ? args : {}),
+    };
+    if (revision !== this.revision)
+      return this.feedback(call, { error: '用户已追加说明，旧操作未执行。' });
     const blocked = this.repetition.blocked(call.eventKey);
-    if (!valid || (!blocked && !active.includes(call.name))) {
-      this.trace.push(`第 ${this.rounds} 轮失败：${call.name} · 未知工具或参数无效`);
-      this.feedback(call, { error: '未知工具或参数无效' });
-      return;
+    if (!valid || (!blocked && !active.includes(name))) {
+      call.notices.push(`第 ${round} 轮失败：${name} · 未知工具或参数无效`);
+      return this.feedback(call, { error: '未知工具或参数无效' });
     }
-    if (call.name === partialResultTool.name) {
-      const answer = call.args.answer;
-      if (typeof answer !== 'string' || !answer.trim()) {
-        this.feedback(call, { error: '请写明进展和阻塞原因' });
-        return;
-      }
-      await this.finish('paused', '执行已暂停', { id, answer: answer.trim() });
-      return;
+    if (name === partialResultTool.name) {
+      const answer = args.answer;
+      if (typeof answer !== 'string' || !answer.trim())
+        return this.feedback(call, { error: '请写明进展和阻塞原因' });
+      return this.finish('paused', '执行已暂停', { id, answer: answer.trim() });
     }
-    const { fresh, action } = await db.reserveAction(this.record.id, call.id, call.name, call.args, this.rounds);
+
+    const { fresh, action } = await db.reserveAction(this.record.id, id, name, args, round);
     this.check();
     if (!fresh) {
-      if (action.status === 'unknown' || action.status === 'dispatched') {
-        await this.finish('uncertain', '已有同编号动作，结果待核对。');
-        return;
-      }
-      this.feedback(call, { status: action.status, result: action.result });
-      return;
+      if (action.status === 'unknown' || action.status === 'dispatched')
+        return this.finish('uncertain', '已有同编号动作，结果待核对。');
+      return this.feedback(call, { status: action.status, result: action.result });
     }
-    if (blocked) {
-      await this.rejectRepeat(call, blocked);
-      return;
-    }
-    this.note({ type: 'progress', detail: '正在调用 ' + call.name, round: this.rounds });
-    if (browserToolNames.has(call.name)) {
-      let preparation;
-      let permission;
+    if (revision !== this.revision) return this.rejectSuperseded(call);
+    if (blocked) return this.rejectRepeat(call, { blocked });
+
+    this.note({ type: 'progress', detail: '正在调用 ' + name, round });
+    if (isBrowserTool(name)) {
+      let rejection;
       try {
-        if (!this.browser.attached && isWriteTool(name))
-          throw new BrowserActionError('needs_observation', '请先调用 dom_observe 获取本轮网页、控件和 scrollAreas，再根据最新观察操作。');
-        if (name === 'dom_scroll' && !this.currentObservation?.scrollAreas?.some(area => area.target === args.target))
-          throw new BrowserActionError('needs_observation', '请使用最新 scrollAreas 中的 target，区域已变化时先调用 dom_observe。');
-        preparation = await this.browser.prepare(call.name, call.args);
-        call.clickTarget = preparation.clickTarget;
-        permission = await authorization(this.record.id, call.args, preparation, this.reviewActions);
+        const prepared = await this.browser.prepare(name, args, this.pages.current, this.reviewActions);
+        call.clickTarget = prepared.clickTarget;
+        call.permission = prepared.permission;
+        if (isWriteTool(name) && !call.permission?.submissionKey)
+          rejection = await this.pages.checkRepeat(call);
       } catch (error) {
-        await db.markAction(this.record.id, call.id, 'failed', this.failureResult(call, error));
-        this.reportFailure(call, errorText(error), codeOf(error));
-        this.trackFailure(call.name, codeOf(error));
-        if (codeOf(error) === 'origin_changed' || codeOf(error) === 'permission')
-          await this.finish('paused', errorText(error));
-        else if (codeOf(error) === 'stale_document') {
-          await this.refreshPage();
-          this.trace.push('同源新文档已重新绑定，请用最新网页观察继续。');
-        }
-        return;
+        return this.fail(call, error, 'prepare');
       }
       this.check();
-      if (isWriteTool(call.name) && !preparation.submissionKeyMaterial) {
-        const operation = this.repetition.operation(page, call.name, call.args, this.currentObservation, preparation.clickTarget);
-        call.operation = operation;
-        const failureBlock = this.repetition.blocked(operation.key);
-        if (failureBlock) {
-          await this.rejectRepeat(call, failureBlock);
-          return;
-        }
-        if (this.repetition.pending(operation.key)) {
-          await this.refreshPage();
-          this.check();
-          const refreshed = this.repetition.operation(this.pageScope(), call.name, call.args, this.currentObservation, preparation.clickTarget);
-          const reason = refreshed.key === operation.key && this.repetition.progressBlock(operation.key);
-          if (reason) {
-            await this.rejectRepeat(call, reason);
-            return;
-          }
-          if (!this.repetition.pending(operation.key) || refreshed.key !== operation.key) {
-            const summary = '已观察到先前操作后的变化，请先核对最新网页。此次未再次派发。';
-            await db.markAction(this.record.id, call.id, 'rejected', { summary });
-            this.feedback(call, { summary });
-            return;
-          }
-        }
-      }
-      if (permission) {
-        const { preview, submissionKey, repeat, review } = permission;
-        if (!review) {
-          await this.dispatch(call, preview, submissionKey);
-          return;
-        }
-        this.check();
-        if (await this.superseded(call)) return;
-        this.pending = { call, preview, submissionKey, repeat };
-        await db.updateRun(
-          this.record.id,
-          { status: 'awaiting_confirmation', detail: '等待用户确认操作' },
-          'running',
-        );
-        this.check();
-        const warning = repeat ? '此前已派发过相同操作。确认后将再次执行，请先核对是否需要重复。\n' : '';
-        this.note({ type: 'confirmation', callId: call.id, preview: warning + preview });
-        return;
-      }
+      if (rejection) return this.rejectRepeat(call, rejection);
     }
-    await this.dispatch(call);
+    return this.dispatch(call);
+  }
+
+  private async rejectSuperseded(call: Call) {
+    await db.markAction(this.record.id, call.id, 'rejected', { summary: '用户追加了说明，旧操作未派发' });
+    this.feedback(call, { error: '用户追加了说明，上一次建议的操作没有派发。' });
+  }
+
+  private async rejectRepeat(call: Call, rejection: RetryRejection) {
+    if ('changed' in rejection) {
+      const summary = '已观察到先前操作后的变化，请先核对最新网页。此次未再次派发。';
+      await db.markAction(this.record.id, call.id, 'rejected', { summary });
+      return this.feedback(call, { summary });
+    }
+    const reason = rejection.blocked;
+    await db.markAction(this.record.id, call.id, 'rejected', { summary: reason, targetRef: call.operation?.ref });
+    this.feedback(call, { error: reason, retryBlocked: true, dispatched: false });
+  }
+
+  private async requestConfirmation(call: Call, { preview, repeat }: Authorization) {
+    this.pending = call;
+    await db.updateRun(this.record.id, { status: 'awaiting_confirmation', detail: '等待用户确认操作' }, 'running');
+    this.check();
+    const warning = repeat ? '此前已派发过相同操作。确认后将再次执行，请先核对是否需要重复。\n' : '';
+    this.note({ type: 'confirmation', callId: call.id, preview: warning + preview });
   }
 
   async confirm(callId: string, approved: boolean) {
-    const pending = this.pending;
-    if (!pending || pending.call.id !== callId) throw new Error('确认已失效');
+    const call = this.pending;
+    if (!call || call.id !== callId) throw new Error('确认已失效');
     this.pending = undefined;
     this.check();
     if (!approved) {
       await db.markAction(this.record.id, callId, 'rejected');
-      await this.finish('stopped', '用户拒绝了操作。');
-    } else {
-      await db.updateRun(this.record.id, { status: 'running', detail: '' }, 'awaiting_confirmation');
-      await this.dispatch(pending.call, pending.preview, pending.submissionKey, pending.repeat);
+      return this.finish('stopped', '用户拒绝了操作。');
+    }
+    await db.updateRun(this.record.id, { status: 'running', detail: '' }, 'awaiting_confirmation');
+    return this.dispatch(call, true);
+  }
+
+  private async dispatch(call: Call, approved = false) {
+    this.check();
+    const { id, name, permission } = call;
+    if (call.revision !== this.revision) return this.rejectSuperseded(call);
+    if (permission?.review && !approved) return this.requestConfirmation(call, permission);
+    try {
+      const granted = await db.beginDispatched(this.record.id, id, permission?.submissionKey, approved && permission?.repeat);
+      // Steering can arrive during the journal round trip. Do not yield between
+      // this revision check and entering the browser's cancellable preflight.
+      this.check();
+      if (call.revision !== this.revision) return await this.rejectSuperseded(call);
+      if (!granted) {
+        await db.markAction(this.record.id, id, 'rejected');
+        return this.reportFailure(call, '不可重复派发，请读取网页或历史核对先前结果。');
+      }
+      this.executing = call;
+      if (isBrowserTool(name)) await this.executeBrowser(call);
+      else await this.executeSession(call);
+    } catch (error) {
+      await this.recoverDispatch(call, error);
+    } finally {
+      this.executing = undefined;
     }
   }
-  matches(callId: string) { return this.pending?.call.id === callId; }
+
+  private async executeSession(call: Call) {
+    let result;
+    try {
+      result = await executeSessionTool(call, {
+        run: this.record, current: this.pages.current, outcomes: this.outcomes,
+        rememberUrls: text => this.browser.rememberUrls(text), note: this.note, check: this.check,
+      });
+    } catch (error) {
+      return this.fail(call, error, 'execute');
+    }
+    return this.succeed(call, result);
+  }
+
+  private async executeBrowser(call: Call) {
+    const { name, args, permission, clickTarget } = call;
+    const expected = this.repetition.expectations(call.operation, (args.waitForText as string[] | undefined) ?? []);
+    let execution;
+    try {
+      execution = await this.browser.execute(name, args, permission?.preview, clickTarget?.ref, this.pages.current, expected);
+    } catch (error) {
+      return this.fail(call, error, 'execute');
+    }
+    return this.succeed(call, this.pages.record(call, execution, expected));
+  }
+
+  private async succeed(call: Call, result: ToolResult) {
+    const { id, name, operation, clickTarget, permission } = call;
+    const { summary, data, image, observation, progress, scroll } = result;
+    const target = clickDetails(clickTarget, result.receipt);
+    const saved = await db.markAction(this.record.id, id, 'succeeded', {
+      summary, ...(target && { target }),
+      ...(observation && { observationId: observation.id }),
+      ...(name === planTool.name && { note: data }),
+      ...(scroll && { scroll }),
+      ...(progress && { progress, targetRef: operation?.ref }),
+    });
+    const actionId = permission?.submissionKey ? this.outcomes.add(saved) : undefined;
+    if (observation || image) this.outcomes.observed(id);
+    this.repetition.succeeded(call.eventKey);
+    if (operation) this.repetition.succeeded(operation.key);
+    this.feedback(call, {
+      summary, actionId, data, progress, page: observation?.page,
+      target: target && { ...target, rowHint: clickTarget?.rowHint },
+    }, image);
+  }
+
+  // A missing journal reply can hide a committed grant or receipt. Keep any
+  // terminal state, release an outstanding claim, and never replay the tool.
+  private async recoverDispatch(call: Call, error: unknown) {
+    const fallback = !this.executing ? 'rejected' : this.inflightWrite ? 'unknown' : 'failed';
+    const detail = (this.inflightWrite ? '操作可能已发出，无法确认操作记录，请先核对结果。' : '') + errorText(error);
+    try {
+      const action = (await db.listActions(this.record.id)).find(a => a.callId === call.id);
+      if (action?.status === 'dispatched' || action?.status === 'reserved')
+        await db.markAction(this.record.id, call.id, fallback, { summary: detail });
+    } finally {
+      await this.finish(this.inflightWrite ? 'uncertain' : 'failed', detail);
+    }
+  }
+
+  private async fail(call: Call, error: unknown, phase: 'prepare' | 'execute') {
+    const { id, name, permission, notices } = call;
+    const code = (error as { code?: string })?.code;
+    const message = errorText(error);
+    if (call.revision !== this.revision && (phase === 'prepare' || code === 'cancelled'))
+      return this.rejectSuperseded(call);
+    const write = phase === 'execute' && isWriteTool(name);
+    if (write && name === 'dom_fill' && (code === 'edit_blocked' || code === 'edit_unverified' || code === 'unknown_result')) {
+      const reason = code === 'edit_blocked' ? '填写已暂停' : '填写结果待核对';
+      const detail = reason + '。' + message + '。本次填写未执行发送或提交。';
+      await db.markAction(this.record.id, id, code === 'edit_blocked' ? 'failed' : 'unknown', { summary: detail });
+      return this.finish('paused', detail);
+    }
+    const unknown = write && (code === 'unknown_result' || code === 'origin_changed' || code === 'stale_document');
+    const control = this.pages.current?.controls.find(c => c.ref === call.args.ref);
+    const target = clickDetails(call.clickTarget) ?? (control && { role: control.role, label: control.label });
+    const failed = await db.markAction(this.record.id, id, unknown ? 'unknown' : 'failed', {
+      summary: message, code, target,
+    });
+    if (unknown) {
+      if (!permission?.submissionKey || code !== 'unknown_result' || this.signal.aborted)
+        return this.finish('uncertain', '动作已发出，结果待核对。' + message);
+      this.outcomes.add(failed);
+      this.pages.invalidate();
+      notices.push('派发结果未知。先重新观察或查询记录，禁止重发。');
+    } else if (code === 'origin_changed' || code === 'permission') {
+      return this.finish('paused', message);
+    } else if (code === 'stale_document' && !this.signal.aborted) {
+      await this.pages.refresh(notices);
+      notices.push('同源新文档已重新绑定，请用最新网页观察继续。');
+    } else if (code === 'executor_unavailable' || code === 'unavailable') {
+      this.browser.disable(name);
+      notices.push('上一执行器不可用，该操作没有派发。请在可用工具中选择另一种方式完成它。');
+    }
+    this.reportFailure(call, message, code);
+  }
+
+  private reportFailure(call: Call, message: string, code?: string) {
+    const { name, round, operation, notices } = call;
+    const ref = operation?.ref ?? (typeof call.args.ref === 'string' ? call.args.ref.slice(0, 100) : '');
+    const control = this.pages.current?.controls.find(item => item.ref === ref);
+    const target = [(operation?.label || control?.label)?.slice(0, 80), ref].filter(Boolean).join(' ');
+    const line = [name, target, message.slice(0, 250)].filter(Boolean).join(' · ');
+    const key = operation?.key ?? call.eventKey;
+    const page = isBrowserTool(name) ? this.pages.scope : undefined;
+    const count = this.repetition.failure(key, code, message, `第 ${round} 轮 · ${line}`, page);
+    notices.push(`第 ${round} 轮失败（累计 ${count} 次） ${line}`);
+    const reason = this.repetition.blocked(key);
+    if (reason) notices.push(reason + '。请选择其他操作；没有可行路径时使用 report_partial_result 说明阻塞。');
+    this.feedback(call, { error: message, code, target, failureCount: count, retryBlocked: !!reason });
+  }
 }

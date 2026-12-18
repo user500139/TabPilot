@@ -1,8 +1,14 @@
+import type { TurnEvent } from '../../agent/protocol';
+
+export type PanelEvent = (TurnEvent & { runId: string }) | { type: 'disconnect'; detail: string };
+
+export const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
+
 export class PanelClient {
   windowId?: number;
   private connection?: Promise<chrome.runtime.Port>;
   private pending = new Map<string, { resolve: (v: any) => void; reject: (e: Error) => void }>();
-  onEvent: (event: any) => void = () => {};
+  onEvent: (event: PanelEvent) => void = () => {};
 
   private async connect() {
     const port = chrome.runtime.connect({ name: 'tab-pilot-panel' });

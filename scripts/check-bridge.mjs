@@ -1,7 +1,7 @@
 import { testBridge } from '../tests/bridge-fixture.mjs';
 // Real Chrome + official bridge, in a throwaway browser profile. Run after build:host.
 import { chromium } from 'playwright';
-import { build } from 'vite';
+import { buildPageAdapter } from '../tests/page-adapter.mjs';
 import { createServer } from 'node:http';
 import { spawn, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -47,16 +47,7 @@ try {
     import {NativeClient} from ${JSON.stringify(path.join(here, 'native.ts'))};
     const host=new NativeClient(); globalThis.adapter=api; globalThis.rpc=host.request.bind(host);`,
   );
-  await build({
-    configFile: false,
-    logLevel: 'error',
-    build: {
-      target: 'esnext',
-      minify: false,
-      outDir: adapter,
-      lib: { entry, formats: ['es'], fileName: () => 'worker.js' },
-    },
-  });
+  await buildPageAdapter(entry, adapter);
   const app = JSON.parse(
     await readFile(
       fileURLToPath(new URL('../.output/chrome-mv3/manifest.json', import.meta.url)),

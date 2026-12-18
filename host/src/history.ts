@@ -5,95 +5,17 @@ import { mkdirSync, writeFileSync, lstatSync } from 'node:fs';
 import path from 'node:path';
 import type {
   Run,
-  Action,
   Assessment,
   RunStatus,
   ActionStatus,
-  HistoryMessage,
   Conversation,
   NewMessage,
 } from './history-types.js';
-import { HostError } from './validation.js';
-import { cleanEvidence, isSensitiveUrl } from './redaction.js';
+import { Journal, check, live, sent, unresolved } from './journal.js';
+import { isSensitiveUrl } from './redaction.js';
 
 const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
 const digest = /^[a-f0-9]{64}$/;
-const live = (r: Run) => r.status === 'running' || r.status === 'awaiting_confirmation';
-const sent = (a: Action) => !!a.submissionKey && ['dispatched', 'succeeded', 'unknown'].includes(a.status);
-const unresolved = (a: Action) => !a.assessment || a.assessment.outcome === 'unknown';
-function check(condition: unknown, message: string): asserts condition {
-  if (!condition) throw new HostError('SESSION_STATE', message);
-}
-
-type Event =
-  | { kind: 'run'; run: Run }
-  | { kind: 'action'; action: Action }
-  | { kind: 'message'; message: HistoryMessage };
-const eventType = 'tab-pilot';
-
-class Journal {
-  readonly runs = new Map<string, Run>();
-  readonly actions = new Map<string, Action>();
-  readonly messages: HistoryMessage[] = [];
-  constructor(readonly manager: SessionManager) {
-    for (const entry of manager.getEntries()) {
-      if (entry.type === 'custom' && entry.customType === eventType) this.apply(entry.data as Event);
-    }
-  }
-  private apply(event: Event) {
-    if (event.kind === 'run') this.runs.set(event.run.id, event.run);
-    else if (event.kind === 'action')
-      this.actions.set(event.action.runId + ':' + event.action.callId, event.action);
-    else this.messages.push(event.message);
-  }
-  save(event: Event) {
-    this.manager.appendCustomEntry(eventType, event);
-    this.apply(event);
-  }
-  // UI events are not fed to the LLM. Pi appends its own native messages.
-  display(input: NewMessage) {
-    const message = {
-      ...input,
-      ...(input.data !== undefined && { data: cleanEvidence(input.data) }),
-      conversationId: this.manager.getSessionId(),
-      id: randomUUID(),
-      createdAt: Date.now(),
-      seq: this.messages.length + 1,
-    };
-    this.save({ kind: 'message', message });
-    return message;
-  }
-  run(run: Run) {
-    this.save({ kind: 'run', run });
-    return run;
-  }
-  action(action: Action) {
-    this.save({ kind: 'action', action });
-    return action;
-  }
-  recover() {
-    for (const run of this.runs.values()) {
-      if (!live(run)) continue;
-      const unknown: string[] = [];
-      for (let a of this.actions.values()) {
-        if (a.runId !== run.id) continue;
-        if (a.status === 'dispatched' || a.status === 'reserved')
-          a = this.action({
-            ...a,
-            status: a.status === 'dispatched' ? 'unknown' : 'rejected',
-            updatedAt: Date.now(),
-          });
-        if ((sent(a) || a.status === 'unknown') && unresolved(a))
-          unknown.push(a.tool + ' (' + a.callId + ')');
-      }
-      const detail = unknown.length
-        ? '操作已发出，结果待核对，请勿重复提交。' + unknown.join('、')
-        : '本轮已中断，可以在对话中继续';
-      this.run({ ...run, status: unknown.length ? 'uncertain' : 'paused', detail, updatedAt: Date.now() });
-      this.manager.appendCustomMessageEntry('interrupted', detail, false);
-    }
-  }
-}
 
 // One Native Messaging connection per profile. Checks and appends are synchronous:
 // a second browser request cannot interleave between claiming and recording a dispatch.
@@ -115,13 +37,12 @@ export class PiHistory {
       const manager = SessionManager.open(file, this.dir);
       check(manager.getSessionId() === id, '对话文件编号不一致');
       journal = new Journal(manager);
-      journal.recover();
       for (const run of journal.runs.values()) this.owners.set(run.id, id);
       this.journals.set(id, journal);
       // Inactive conversations can be reconstructed from Pi at any time.
       for (const [key, old] of this.journals) {
         if (this.journals.size <= 8) break;
-        if (key !== id && ![...old.runs.values()].some(live)) this.journals.delete(key);
+        if (key !== id && old.evictable) this.journals.delete(key);
       }
     }
     return journal;
@@ -159,14 +80,14 @@ export class PiHistory {
     return [...this.open(id).runs.values()];
   }
   listActions(runId: string) {
-    return [...this.owner(runId).actions.values()].filter((a) => a.runId === runId);
+    return [...this.owner(runId).actions].filter((a) => a.runId === runId);
   }
   getRun(runId: string) {
     return this.owner(runId).runs.get(runId)!;
   }
   startRun(conversationId: string, input: string) {
     const j = this.open(conversationId);
-    check(![...j.runs.values()].some(live), '当前对话仍在运行');
+    check(!j.hasLiveRun, '当前对话仍在运行');
     if (!j.messages.length && j.manager.getSessionName() === '新对话')
       j.manager.appendSessionInfo(input.slice(0, 40));
     const now = Date.now();
@@ -201,28 +122,12 @@ export class PiHistory {
           check(r.id === id || !live(r) || r.tabId !== patch.tabId, '该标签页正在运行其他操作');
     }
     const j = this.owner(id);
-    const next = j.run({ ...run, ...patch, updatedAt: Date.now() });
-    if (!live(next) && next.detail) {
-      // A completed partial report already carries the pause as a tool result.
-      // Preserve distinct notices, especially uncertainty after a submission.
-      const last = next.status === 'paused'
-        ? j.manager.getEntries().findLast(e => e.type === 'message')?.message
-        : undefined;
-      const recorded = last?.role === 'toolResult' && last.toolName === 'report_partial_result' &&
-        !last.isError && (last.details as { runId?: string } | undefined)?.runId === id &&
-        last.content[0]?.type === 'text' && last.content[0].text === next.detail;
-      if (!recorded) j.manager.appendCustomMessageEntry('status', next.detail, false);
-    }
-    return next;
+    return j.run({ ...run, ...patch, updatedAt: Date.now() });
   }
   appendMessage(id: string, message: NewMessage) {
-    check(
-      message.runId &&
-        this.getRun(message.runId).conversationId === id &&
-        live(this.getRun(message.runId)),
-      '当前对话已变化，请重新发送',
-    );
-    return this.open(id).display(message);
+    const run = this.getRun(message.runId);
+    check(run.conversationId === id && live(run), '当前对话已变化，请重新发送');
+    return this.owner(run.id).display(message);
   }
   finishWithReply(id: string, text: string, patch: Pick<Run, 'status' | 'detail'>, data?: unknown) {
     const j = this.owner(id);
@@ -261,7 +166,7 @@ export class PiHistory {
     sequence?: number,
   ) {
     const j = this.owner(runId);
-    const existing = j.actions.get(runId + ':' + callId);
+    const existing = j.findAction(runId, callId);
     if (existing) {
       check(
         existing.tool === tool && (existing.args as typeof args).fingerprint === args.fingerprint,
@@ -286,27 +191,21 @@ export class PiHistory {
     };
   }
   hasPriorSubmission(id: string, key: string) {
-    return [...this.owner(id).actions.values()].some(
+    return [...this.owner(id).actions].some(
       (a) => a.runId !== id && a.submissionKey === key && sent(a),
     );
   }
   beginDispatched(id: string, callId: string, submissionKey?: string, repeat = false) {
     const j = this.owner(id);
     const run = this.getRun(id);
-    const a = j.actions.get(id + ':' + callId);
+    const a = j.findAction(id, callId);
     if (run.status !== 'running' || a?.status !== 'reserved') return false;
-    for (const journal of this.journals.values())
-      for (const item of journal.actions.values()) {
-        if (
-          item.status === 'dispatched' &&
-          (item.runId === id ||
-            (run.tabId !== undefined && journal.runs.get(item.runId)?.tabId === run.tabId))
-        )
-          return false;
-      }
+    for (const journal of this.journals.values()) {
+      if (journal.blocksDispatch(run)) return false;
+    }
     if (submissionKey) {
       check(digest.test(submissionKey), '提交指纹无效');
-      for (const item of j.actions.values()) {
+      for (const item of j.actions) {
         if (item.runId === id && item.status === 'unknown' && unresolved(item)) return false;
         if (
           sent(item) &&
@@ -320,33 +219,10 @@ export class PiHistory {
     return true;
   }
   markAction(id: string, callId: string, status: ActionStatus, result?: unknown) {
-    const j = this.owner(id);
-    const a = j.actions.get(id + ':' + callId);
-    check(a, '动作不存在');
-    if (a.status === status) return a;
-    const allowed: Partial<Record<ActionStatus, ActionStatus[]>> = {
-      reserved: ['rejected', 'failed'],
-      dispatched: ['unknown', 'succeeded', 'failed', 'rejected'],
-      unknown: ['succeeded', 'failed'],
-    };
-    check(allowed[a.status]?.includes(status), '动作状态已变化');
-    // UI diagnostics must not carry live DOM references or screenshot payloads.
-    const safe =
-      result &&
-      JSON.parse(
-        JSON.stringify(result, (key, value) =>
-          /^(ref|targetRef|snapshot|imageBase64|screenshot|apiKey|password|cookie|authorization)$/i.test(
-            key,
-          ) ||
-          (typeof value === 'string' && value.startsWith('data:image/'))
-            ? undefined
-            : value,
-        ),
-      );
-    return j.action({ ...a, status, result: cleanEvidence(safe), updatedAt: Date.now() });
+    return this.owner(id).markAction(id, callId, status, result);
   }
   recentSubmissions(id: string, limit = 5) {
-    return [...this.open(id).actions.values()]
+    return [...this.open(id).actions]
       .filter(sent)
       .reverse()
       .slice(0, limit)
@@ -359,8 +235,8 @@ export class PiHistory {
   recordAssessment(id: string, source: string, callId: string, assessment: Assessment) {
     const j = this.open(id);
     const run = j.runs.get(assessment.runId);
-    const a = j.actions.get(source + ':' + callId);
-    const observation = j.actions.get(assessment.runId + ':' + assessment.observedBy);
+    const a = j.findAction(source, callId);
+    const observation = j.findAction(assessment.runId, assessment.observedBy);
     check(run?.status === 'running' && j.runs.has(source), '核验须在同一对话的当前运行中完成');
     check(a && sent(a), '未找到已派发的提交');
     check(!a.siteKey || a.siteKey === run.siteKey, '需要在原网站核对操作');
@@ -387,7 +263,7 @@ export class PiHistory {
       const message = entry.message;
       const source = (message.details as { runId?: string } | undefined)?.runId;
       if (!source || source === id || message.isError || !/^(dom|cdp|pw)_/.test(message.toolName)) continue;
-      const action = journal.actions.get(source + ':' + message.toolCallId);
+      const action = journal.findAction(source, message.toolCallId);
       if (
         action?.status !== 'succeeded' ||
         action.siteKey !== run.siteKey ||
@@ -405,8 +281,7 @@ export class PiHistory {
   observation(id: string, callId: string) {
     const entry = this.owner(id)
       .manager.getEntries()
-      .reverse()
-      .find(
+      .findLast(
         (e) =>
           e.type === 'message' &&
           e.message.role === 'toolResult' &&

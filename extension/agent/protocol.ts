@@ -1,19 +1,20 @@
-// The extension builds every tool definition, including its parameter schema.
-type Schema = Record<string, unknown>;
-export function tool(name: string, description: string, properties: Record<string, Schema>) {
-  return {
-    type: 'function',
-    name,
-    description,
-    strict: true,
-    parameters: {
-      type: 'object',
-      properties,
-      required: Object.keys(properties),
-      additionalProperties: false,
-    },
-  };
-}
+import { defineTool as tool } from '../tool-schema';
+export { tool };
+
+export type ToolRequest = {
+  type: 'tool';
+  id: string;
+  name: string;
+  args: Record<string, unknown>;
+  revision: number;
+  round: number;
+};
+export type TurnEvent =
+  | { type: 'progress'; detail: string; round: number }
+  | { type: 'confirmation'; callId: string; preview: string }
+  | { type: 'refresh' | 'target' }
+  | { type: 'finished'; error?: string };
+export type Note = (event: TurnEvent) => void;
 
 export const historyTools = [
   tool('read_operations', '按本对话历史消息的 messageId 回读当轮工具。step=0 列出步骤，正整数回读对应调用结果和可用的历史网页摘录。不会执行网页操作。', {

@@ -1,5 +1,6 @@
+import { isBridgeApproval } from '../host/src/shared/bridge-approval';
+
 type Pending = {
-  method: string;
   chunks?: string[];
   bridge?: { tabId: number; marker: string; origin: string };
   authorizationOpened?: boolean;
@@ -32,24 +33,8 @@ export class NativeClient {
       bridge.origin !== event.origin
     )
       return;
+    if (!isBridgeApproval(event.url)) return;
     const url = new URL(event.url);
-    const relay = new URL(url.searchParams.get('mcpRelayUrl') || '');
-    if (
-      url.protocol !== 'chrome-extension:' ||
-      url.hostname !== 'mmlmfjhmonkocbjadbfplnigmagldckm' ||
-      url.pathname !== '/connect.html' ||
-      url.searchParams.has('token')
-    )
-      return;
-    if (
-      relay.protocol !== 'ws:' ||
-      !['127.0.0.1', '[::1]', 'localhost'].includes(relay.hostname) ||
-      !relay.port ||
-      !relay.pathname.startsWith('/extension/') ||
-      relay.username ||
-      relay.password
-    )
-      return;
     request.authorizationOpened = true;
     const tab = await chrome.tabs.get(bridge.tabId);
     if (
@@ -71,6 +56,15 @@ export class NativeClient {
     }).catch(() => {});
   }
 
+  private take(id: string) {
+    const entry = this.pending.get(id);
+    if (!entry) return;
+    this.pending.delete(id);
+    clearTimeout(entry.timer);
+    this.closeApproval(entry);
+    return entry;
+  }
+
   private connect() {
     if (this.port) return this.port;
     const port = chrome.runtime.connectNative('com.tabpilot.host');
@@ -88,9 +82,7 @@ export class NativeClient {
         try { reply = { id: reply.id, ok: true, result: JSON.parse(entry.chunks.join('')) }; }
         catch { reply = { id: reply.id, ok: false, error: {message: '本机分段响应损坏'} }; }
       }
-      this.pending.delete(reply.id);
-      clearTimeout(entry.timer);
-      this.closeApproval(entry);
+      this.take(reply.id);
       if (reply.ok) entry.resolve(reply.result);
       else
         entry.reject(
@@ -103,12 +95,8 @@ export class NativeClient {
       const detail = chrome.runtime.lastError?.message || '连接中断';
       if (this.port !== port) return;
       this.port = undefined;
-      for (const entry of this.pending.values()) {
-        clearTimeout(entry.timer);
-        this.closeApproval(entry);
-        entry.reject(new Error('本机组件无法连接，请检查安装状态。' + detail));
-      }
-      this.pending.clear();
+      const error = new Error('本机组件无法连接，请检查安装状态。' + detail);
+      for (const id of this.pending.keys()) this.take(id)?.reject(error);
     });
     return port;
   }
@@ -122,16 +110,13 @@ export class NativeClient {
     const id = crypto.randomUUID();
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
-        const entry = this.pending.get(id);
-        this.pending.delete(id);
+        const entry = this.take(id);
         if (entry?.bridge) {
-          this.closeApproval(entry);
           void this.request('pw.release', { marker: entry.bridge.marker }).catch(() => {});
         }
         reject(new Error('本机请求超时：' + method));
       }, timeout);
       this.pending.set(id, {
-        method,
         bridge: method === 'pw.connect' ? (params as Pending['bridge']) : undefined,
         resolve: (value) => resolve(value as T),
         reject,
@@ -140,8 +125,7 @@ export class NativeClient {
       try {
         port.postMessage({ id, method, params: method.startsWith('pi.') ? { ...params, profile: this.profile } : params });
       } catch (error) {
-        this.pending.delete(id);
-        clearTimeout(timer);
+        this.take(id);
         reject(error);
       }
     });

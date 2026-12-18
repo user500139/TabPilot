@@ -2,7 +2,7 @@ import { respondWith, reopen, native } from './pi-harness';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { PiTurn } from '../extension/agent/turn';
 import { HistoryStore, historyStore as db } from '../extension/history';
-import { isWriteTool, type Binding } from '../extension/browser';
+import { isActivationTool, isWriteTool, type Binding } from '../extension/browser';
 import * as writes from '../extension/browser/write-observation';
 
 const transport = vi.hoisted(() => ({
@@ -28,7 +28,7 @@ const toolCall = (id: string, name: string, args: Record<string, unknown> = {}) 
   id, name,
   args: {
     ...(isWriteTool(name) && { waitForText: [] }),
-    ...(['dom_click', 'cdp_click', 'cdp_key', 'pw_click'].includes(name) &&
+    ...(isActivationTool(name) &&
       { externalEffect: false, confirmBeforeAction: false }),
     ...args,
   },
@@ -41,6 +41,17 @@ async function start(model: (params: { input: { content?: string }[]; tools: { n
   await db.updateRun(task.id, { tabId: binding.tabId });
   respondWith(model);
   return { task, run: new PiTurn(task, binding, native, () => {}, preferences) };
+}
+
+// Keep the worker and the original journal alive. Restarting the host here
+// would hide a leaked dispatch lock by recovering the previous action.
+async function claimSameTab(conversationId: string) {
+  const next = await db.startRun(conversationId, '继续');
+  await db.updateRun(next.id, { tabId: binding.tabId });
+  await db.reserveAction(next.id, 'check', 'dom_observe', {});
+  expect(await db.beginDispatched(next.id, 'check')).toBe(true);
+  await db.markAction(next.id, 'check', 'succeeded');
+  return next;
 }
 
 describe('agent stop, interruption and submission delivery', () => {
@@ -431,6 +442,23 @@ describe('agent stop, interruption and submission delivery', () => {
     await run.stop();
   });
 
+  it('applies the same permission policy when rechecking a repeated click', async () => {
+    const page = { text: '详情', controls: [] };
+    transport.prepare.mockResolvedValue({ confirmation: null });
+    transport.observe.mockResolvedValueOnce(page).mockResolvedValueOnce(page)
+      .mockRejectedValueOnce(Object.assign(new Error('网页权限已撤回'), { code: 'permission' }));
+    const choices = [submit('first'), submit('retry')];
+    const { task, run } = await start(async () => choices.shift());
+    await run.step();
+    await run.step();
+    expect(transport.execute).toHaveBeenCalledTimes(1);
+    expect(await db.getRun(task.id)).toMatchObject({ status: 'paused', detail: '网页权限已撤回' });
+    expect(await db.listActions(task.id)).toMatchObject([
+      { callId: 'first', status: 'succeeded' },
+      { callId: 'retry', status: 'failed', result: { code: 'permission' } },
+    ]);
+  });
+
   it('saves a partial answer on the last round without dispatching another browser operation', async () => {
     let calls = 0;
     const { run, task } = await start(async () => {
@@ -574,6 +602,94 @@ describe('agent stop, interruption and submission delivery', () => {
     expect(transport.execute).not.toHaveBeenCalled();
   });
 
+  it('rejects a superseded action even after the journal granted dispatch', async ({ onTestFinished }) => {
+    transport.prepare.mockResolvedValue({ confirmation: null });
+    const granted = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const claim = db.beginDispatched.bind(db);
+    const gate = vi.spyOn(db, 'beginDispatched').mockImplementationOnce(async (...args) => {
+      const allowed = await claim(...args);
+      granted.resolve();
+      await resume.promise;
+      return allowed;
+    });
+    onTestFinished(() => gate.mockRestore());
+    const choices = [submit('before'), answer('已停止操作')];
+    const { run, task } = await start(async () => choices.shift());
+    const step = run.step();
+    await granted.promise;
+    await run.steer('先别点');
+    resume.resolve();
+    await step;
+    await run.step();
+    expect(transport.execute).not.toHaveBeenCalled();
+    expect(await db.listActions(task.id)).toMatchObject([{ callId: 'before', status: 'rejected' }]);
+  });
+
+  it.for(['before', 'after'])('preserves a submission when the journal disconnects %s saving success',
+    async (stage, { onTestFinished }) => {
+      const mark = db.markAction.bind(db);
+      const lost = vi.spyOn(db, 'markAction').mockImplementationOnce(async (...args) => {
+        if (stage === 'after') await mark(...args);
+        throw new Error('写入回执中断');
+      });
+      onTestFinished(() => lost.mockRestore());
+      const choices = [submit('sent'), toolCall('retry', 'dom_click', { ref: 'submit', externalEffect: true })];
+      const { run, task } = await start(async () => choices.shift());
+      await run.step();
+      await run.confirm('sent', true);
+      await run.step();
+      expect(transport.execute).toHaveBeenCalledTimes(1);
+      expect(await db.getRun(task.id)).toMatchObject({ status: 'uncertain' });
+      expect(await db.listActions(task.id)).toMatchObject([
+        { callId: 'sent', status: stage === 'before' ? 'unknown' : 'succeeded' },
+      ]);
+      const next = await claimSameTab(task.conversationId);
+      const [submission] = await db.recentSubmissions(task.conversationId);
+      expect(await db.hasPriorSubmission(next.id, submission.submissionKey!)).toBe(true);
+    });
+
+  it.for([
+    { name: 'dom_observe', fails: false },
+    { name: 'dom_observe', fails: true },
+    { name: 'update_plan', fails: false },
+    { name: 'update_plan', fails: true },
+    { name: 'dom_click', fails: true },
+  ])('settles a lost $name receipt and releases the tab (execution failed = $fails)',
+    async ({ name, fails }, { onTestFinished }) => {
+      const write = isWriteTool(name);
+      const lost = vi.spyOn(db, 'markAction').mockRejectedValueOnce(new Error('记录中断'));
+      onTestFinished(() => lost.mockRestore());
+      if (!write) transport.prepare.mockResolvedValue({ confirmation: null });
+      if (fails) transport.execute.mockRejectedValueOnce(Object.assign(new Error('回执断开'), { code: 'unknown_result' }));
+      else transport.execute.mockResolvedValueOnce({ summary: '已读取', data: { text: '详情', controls: [] } });
+      const args = name === 'update_plan' ? { steps: fails ? [''] : [], progress: '' }
+        : write ? { ref: 'submit', externalEffect: true } : {};
+      const { run, task } = await start(async () => toolCall('lost', name, args));
+      await run.step();
+      const status = write ? 'unknown' : 'failed';
+      expect(lost.mock.calls[0][2]).toBe(fails ? status : 'succeeded');
+      expect(await db.getRun(task.id)).toMatchObject({ status: write ? 'uncertain' : 'failed' });
+      expect(await db.listActions(task.id)).toMatchObject([{ callId: 'lost', status }]);
+      await claimSameTab(task.conversationId);
+    });
+
+  it('releases a lost dispatch grant without starting a browser action', async ({ onTestFinished }) => {
+    const begin = db.beginDispatched.bind(db);
+    const lost = vi.spyOn(db, 'beginDispatched').mockImplementationOnce(async (...args) => {
+      await begin(...args);
+      throw new Error('派发许可回执中断');
+    });
+    onTestFinished(() => lost.mockRestore());
+    const { run, task } = await start(async () => submit('grant'));
+    await run.step();
+    await run.confirm('grant', true);
+    expect(transport.execute).not.toHaveBeenCalled();
+    expect(await db.listActions(task.id)).toMatchObject([{ callId: 'grant', status: 'rejected' }]);
+    expect(await db.recentSubmissions(task.conversationId)).toEqual([]);
+    await claimSameTab(task.conversationId);
+  });
+
   it('keeps in-flight submissions uncertain after stopping and never starts a later action', async () => {
     const sent = Promise.withResolvers<void>();
     const late = Promise.withResolvers<{ summary: string }>();
@@ -605,7 +721,11 @@ describe('agent stop, interruption and submission delivery', () => {
       .mockResolvedValue({ confirmation: null });
     const responses = [submit('lost'), toolCall('repeat', 'dom_click', { ref: 'submit', externalEffect: true }),
       toolCall('lookup', 'dom_observe'), answer('已尝试发送，暂未查到记录。')];
-    const { task, run } = await start(async () => responses.shift());
+    const receipts: string[] = [];
+    const { task, run } = await start(async ({ input }) => {
+      receipts.push(input.at(-1)?.content ?? '');
+      return responses.shift();
+    });
     await run.step();
     await run.confirm('lost', true);
     for (let i = 0; i < 3; i++) await run.step();
@@ -613,6 +733,8 @@ describe('agent stop, interruption and submission delivery', () => {
     const actions = await db.listActions(task.id);
     expect(actions.find(a => a.callId === 'lost')?.status).toBe('unknown');
     expect(actions.find(a => a.callId === 'repeat')?.status).toBe('rejected');
+    expect(receipts[1]).toContain('禁止重发');
+    expect(receipts[2]).not.toContain('禁止重发');
     expect(transport.execute.mock.calls.map(args => args[1])).toEqual(['dom_click', 'dom_observe']);
     expect((await db.listMessages(task.conversationId)).at(-1)?.text).toBe('已尝试发送，暂未查到记录。');
   });

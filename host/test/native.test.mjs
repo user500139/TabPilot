@@ -131,6 +131,64 @@ test('release cancels a pending read before the subsequent click; other requests
   assert.deepEqual(calls, ['browser_evaluate']);
 });
 
+test('a cancelled replacement never starts its client while the previous bridge is closing', async () => {
+  const closing = Promise.withResolvers();
+  const closed = Promise.withResolvers();
+  const opened = [];
+  const next = { ...args, tabId: 22, marker: 'doc-92' };
+  const bridge = new Bridge(async ({ marker }) => {
+    opened.push(marker);
+    return {
+      call: async () => read('TABPILOT_DOCUMENT'),
+      async close() {
+        closing.resolve();
+        await closed.promise;
+      },
+    };
+  });
+  await bridge.connect(args);
+  const connecting = bridge.connect(next);
+  await closing.promise;
+  assert.equal(bridge.isCurrent(args.marker), false);
+  assert.deepEqual(await bridge.release('unrelated'), { released: false });
+  const cancelled = await bridge.release(next.marker);
+  closed.resolve();
+  await assert.rejects(connecting, { code: 'BRIDGE_STOPPED' });
+  assert.deepEqual(cancelled, { released: true });
+  assert.deepEqual(opened, [args.marker]);
+  assert.equal(bridge.isCurrent(next.marker), false);
+  assert.deepEqual(await bridge.status(next), { ready: false });
+  assert.deepEqual(await bridge.connect(next), { ready: true });
+  await bridge.release();
+});
+
+test('cancelling a reconnect during its document probe does not restart approval', async () => {
+  const probing = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  let opened = 0, calls = 0;
+  const bridge = new Bridge(async () => {
+    opened++;
+    return {
+      async call() {
+        if (++calls === 2) {
+          probing.resolve();
+          await finish.promise;
+        }
+        return read('TABPILOT_DOCUMENT');
+      },
+      async close() {},
+    };
+  });
+  await bridge.connect(args);
+  const reconnect = bridge.connect(args);
+  await probing.promise;
+  await bridge.release(args.marker);
+  finish.resolve();
+  await assert.rejects(reconnect, { code: 'BRIDGE_STOPPED' });
+  assert.equal(opened, 1);
+  assert.equal(bridge.isCurrent(args.marker), false);
+});
+
 test('Native Messaging survives restart, recovers interrupted runs and chunks large Pi transcripts', async t => {
   const { spawn } = await import('node:child_process');
   const { mkdtemp, rm } = await import('node:fs/promises');

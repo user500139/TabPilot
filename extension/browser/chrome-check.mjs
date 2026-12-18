@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
-import { build } from 'vite';
+import { buildPageAdapter } from '../../tests/page-adapter.mjs';
 import { startSite } from '../../tests/site.mjs';
 import { checkScrollAreas } from '../../tests/scroll-areas.mjs';
 import { checkDisplayPrivacy } from '../../tests/display-privacy.mjs';
@@ -64,16 +64,7 @@ try {
      }
      Object.assign(globalThis, { api, PiTurn: Adapter, historyStore });`,
   );
-  await build({
-    configFile: false,
-    logLevel: 'error',
-    build: {
-      target: 'esnext',
-      minify: false,
-      outDir: ext,
-      lib: { entry: join(dir, 'entry.ts'), formats: ['es'], fileName: () => 'worker.js' },
-    },
-  });
+  await buildPageAdapter(join(dir, 'entry.ts'), ext);
   await writeFile(
     join(ext, 'manifest.json'),
     JSON.stringify({
@@ -106,12 +97,14 @@ try {
     const [tab] = await chrome.tabs.query({ url, active: true });
     return globalThis.api.bindTab(tab.id);
   }, url);
+  // Neither the callable kernel nor its document state may be exposed in MAIN.
+  assert.equal(await p.evaluate(() => '__tabPilotKernelV1' in globalThis || '__tabPilotBrowser' in globalThis), false);
   const invoke = (func, ...args) =>
     worker.evaluate(
       async ({ func, args }) => {
         try {
           if (['execute', 'prepareAction'].includes(func) && api.isWriteTool(args[1])) {
-            const click = ['dom_click', 'cdp_click', 'cdp_key', 'pw_click'].includes(args[1]);
+            const click = api.isActivationTool(args[1]);
             args[2] = { waitForText: [], ...(click && { externalEffect: false, confirmBeforeAction: false }), ...args[2] };
           }
           const data =

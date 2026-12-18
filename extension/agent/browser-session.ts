@@ -1,5 +1,6 @@
+import { fingerprint } from '../history/action-descriptor';
 import {
-  bindTab, browserTools, executeAction, isWriteTool, observe, pageRevision, playwrightReady,
+  bindTab, BrowserActionError, browserTools, executeAction, isActivationTool, isWriteTool, observe, pageRevision, playwrightReady,
   prepareAction, releaseBrowser, type Binding, type HostRpc, type PageObservation,
 } from '../browser';
 import { watchOpenedTab } from '../browser/opened-tab';
@@ -10,13 +11,13 @@ export type BrowserTarget = Pick<Binding, 'tabId' | 'origin'> & { bind: () => Pr
 type Args = Record<string, unknown>;
 type Preparation = Awaited<ReturnType<typeof prepareAction>>;
 
-export type Authorization = { preview: string; submissionKey?: string; repeat: boolean };
+export type Authorization = { preview: string; submissionKey?: string; repeat: boolean; review: boolean };
 
 // Repetition is authorized by an explicit click in the panel. A model argument
 // cannot attest that the user approved a second dispatch.
-export async function authorization(
+async function authorization(
   runId: string, args: Args, preparation: Preparation, alwaysReview: boolean,
-) {
+): Promise<Authorization | undefined> {
   const { confirmation, submissionKeyMaterial } = preparation;
   if (!confirmation) {
     if (submissionKeyMaterial || args.externalEffect === true || args.confirmBeforeAction === true)
@@ -30,18 +31,12 @@ export async function authorization(
   return { preview: confirmation, submissionKey, repeat, review };
 }
 
-async function fingerprint(material: string) {
-  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(material));
-  return Array.from(new Uint8Array(hash), (b) => b.toString(16).padStart(2, '0')).join('');
-}
-
 /** A single optional page lease per run. Never consults the newly active tab. */
 export class BrowserSession {
   private candidate?: BrowserTarget;
   private binding?: Binding;
   private offline = new Set<string>();
   private urls = new Set<string>();
-  private touched = false;
   private activation?: AbortController;
 
   constructor(
@@ -58,7 +53,6 @@ export class BrowserSession {
 
   get target() { return this.binding ?? this.candidate; }
   get attached() { return !!this.binding; }
-  get used() { return this.touched; }
 
   invalidate() {
     this.candidate = undefined;
@@ -96,8 +90,8 @@ export class BrowserSession {
     const ready = this.binding && !this.offline.has('pw') && await playwrightReady(this.binding, this.rpc);
     return browserTools.filter(({ name }) => {
       if (this.offline.has(name.split('_')[0]!)) return false;
-      // Declare DOM capabilities before the first observation. The dispatcher
-      // checks observation prerequisites without acquiring a tab for chat.
+      // Declare DOM capabilities before the first observation. prepare()
+      // checks prerequisites without acquiring a tab for chat.
       if (!this.binding) return name.startsWith('dom_') || name === 'cdp_screenshot';
       if (ready) return name !== 'cdp_find_clickables';
       return !name.startsWith('pw_');
@@ -126,7 +120,11 @@ export class BrowserSession {
     return binding;
   }
 
-  async prepare(name: string, args: Args) {
+  async prepare(name: string, args: Args, current: PageObservation | undefined, reviewActions: boolean) {
+    if (!this.attached && isWriteTool(name))
+      throw new BrowserActionError('needs_observation', '请先调用 dom_observe 获取本轮网页、控件和 scrollAreas，再根据最新观察操作。');
+    if (name === 'dom_scroll' && !current?.scrollAreas?.some(area => area.target === args.target))
+      throw new BrowserActionError('needs_observation', '请使用最新 scrollAreas 中的 target，区域已变化时先调用 dom_observe。');
     const binding = await this.acquire();
     this.signal.throwIfAborted();
     if (name === 'dom_navigate' && !this.urls.has(String(args.url))) {
@@ -137,7 +135,9 @@ export class BrowserSession {
       this.signal.throwIfAborted();
       this.remember(args.url);
     }
-    return prepareAction(binding, name, args);
+    const preparation = await prepareAction(binding, name, args);
+    const permission = await authorization(this.run.id, args, preparation, reviewActions);
+    return { clickTarget: preparation.clickTarget, permission };
   }
 
   async read() {
@@ -163,7 +163,7 @@ export class BrowserSession {
     const binding = this.binding;
     if (!binding) throw new Error('未接入网页');
     this.signal.throwIfAborted();
-    const activating = ['dom_click', 'pw_click', 'cdp_click', 'cdp_key'].includes(name);
+    const activating = isActivationTool(name);
     const opened = activating ? watchOpenedTab(binding.tabId, binding.origin, this.signal) : undefined;
     this.activation = activating ? new AbortController() : undefined;
     const dispatchSignal = this.activation
@@ -184,7 +184,6 @@ export class BrowserSession {
       this.changed();
     };
     try {
-      this.touched = true;
       const result = await executeAction(
         binding, name, args, this.rpc, approval, dispatchSignal, expectedRef, this.rawScreenshots,
       );

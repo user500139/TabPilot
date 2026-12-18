@@ -1,7 +1,8 @@
 import { defineBackground } from 'wxt/utils/define-background';
-import { bindTab, connectPlaywright, renewBinding, playwrightReady, releaseBrowser, releasePlaywright } from '../browser';
+import { bridgeFor, releaseBrowser } from '../browser';
+import { candidateFor, pageOrigin, PanelBridge } from '../browser/targets';
 import { historyStore as db } from '../history';
-import { PiTurn, type Binding } from '../agent/turn';
+import { PiTurn } from '../agent/turn';
 import { NativeClient } from '../native';
 import { readPreferences } from '../preferences';
 
@@ -20,25 +21,7 @@ export default defineBackground(() => {
   });
   const panels = new Set<chrome.runtime.Port>();
   const runs = new Set<PiTurn>();
-  // Only an explicit Playwright connection needs to keep a page binding between runs.
-  const bridges = new Map<number, Binding>();
-  function pageOrigin(tab?: chrome.tabs.Tab) {
-    if (!tab?.url || !/^https?:\/\//.test(tab.url)) return '';
-    const url = new URL(tab.url);
-    if (url.hostname === 'chromewebstore.google.com'
-      || (url.hostname === 'chrome.google.com' && url.pathname.startsWith('/webstore'))) return '';
-    return url.origin;
-  }
-  async function bindingFor(tab: chrome.tabs.Tab) {
-    const existing = bridges.get(tab.id!);
-    if (existing) {
-      if (existing.origin === pageOrigin(tab) && await renewBinding(existing).catch(() => false))
-        return existing;
-      bridges.delete(existing.tabId);
-      await releaseBrowser(existing, native.request.bind(native)).catch(() => {});
-    }
-    return bindTab(tab.id!, pageOrigin(tab));
-  }
+  const rpc = native.request.bind(native);
   const notify = (port: chrome.runtime.Port, event: object) => {
     if (panels.has(port)) {
       try {
@@ -56,10 +39,9 @@ export default defineBackground(() => {
       if (!run.done && run.target?.tabId === tabId && run.target.origin !== origin)
         run.invalidateTarget();
     }
-    const bridge = bridges.get(tabId);
+    const bridge = bridgeFor(tabId);
     if (bridge && bridge.origin !== origin) {
-      bridges.delete(tabId);
-      void releaseBrowser(bridge, native.request.bind(native)).catch(() => {});
+      void releaseBrowser(bridge, rpc).catch(() => {});
     }
   }
   chrome.tabs.onRemoved.addListener((id) => tabChanged(id));
@@ -79,14 +61,15 @@ export default defineBackground(() => {
     let run: PiTurn | undefined;
     let windowId: number | undefined;
     let starting = false;
-    let pendingBridge: Binding | undefined;
     const activeTab = async () => {
       if (windowId === undefined) throw new Error('侧栏尚未连接到浏览器窗口');
       return (await chrome.tabs.query({ active: true, windowId }))[0];
     };
-    const send = (event: Record<string, unknown>) => notify(port, event);
+    const bridge = new PanelBridge(rpc, activeTab, tabId =>
+      starting || [...runs].some(item => !item.done && item.target?.tabId === tabId));
     const route = async (method: string, params: Record<string, any>) => {
       await ready;
+      if (!panels.has(port)) throw new Error('侧栏已关闭');
       switch (method) {
         case 'hello':
           if (!Number.isInteger(params.windowId)) throw new Error('未知的浏览器窗口');
@@ -97,33 +80,13 @@ export default defineBackground(() => {
           const tab = await activeTab();
           return { tabId: tab?.id, origin: pageOrigin(tab) };
         }
-        case 'pw.cancel': {
-          if (pendingBridge) await releasePlaywright(pendingBridge, (m, p) => native.request(m, p));
+        case 'pw.cancel':
+          await bridge.cancel();
           return true;
-        }
         case 'pw.status':
-        case 'pw.connect': {
-          const tab = await activeTab();
-          if (tab?.id === undefined || !pageOrigin(tab)) {
-            if (method === 'pw.status') return false;
-            throw new Error('请打开普通 HTTP/HTTPS 网页');
-          }
-          if (method === 'pw.status') {
-            const bridge = bridges.get(tab.id);
-            return !!bridge && await playwrightReady(bridge, (m, p) => native.request(m, p));
-          }
-          if (starting || pendingBridge || [...runs].some((item) => item.target?.tabId === tab.id && !item.done))
-            throw new Error('请等待当前操作结束');
-          const binding = await bindingFor(tab);
-          pendingBridge = binding;
-          try {
-            await connectPlaywright(binding, (m, p) => native.request(m, p));
-            bridges.set(binding.tabId, binding);
-            return true;
-          } finally {
-            pendingBridge = undefined;
-          }
-        }
+          return bridge.status();
+        case 'pw.connect':
+          return bridge.connect();
         case 'config.status':
           return native.request('config.status', {});
         case 'config.save':
@@ -142,29 +105,24 @@ export default defineBackground(() => {
             runs: await db.listRuns(params.id),
           };
         case 'start': {
-          if (pendingBridge) throw new Error('请先完成或取消 Playwright 连接');
+          if (bridge.connecting) throw new Error('请先完成或取消 Playwright 连接');
           if (starting || (run && !run.done)) throw new Error('当前对话仍在运行');
           const input = messageText(params.input);
           starting = true;
           try {
             const [tab, preferences] = await Promise.all([activeTab(), readPreferences()]);
             const cid = params.conversationId || (await db.createConversation()).id;
-            const origin = pageOrigin(tab);
-            // Keep only a candidate. No page script, snapshot or tab lock until a tool is used.
-            const target = origin && tab?.id !== undefined ? {
-              tabId: tab.id,
-              origin,
-              bind: async () => {
-                const current = await chrome.tabs.get(tab.id!);
-                if (pageOrigin(current) !== origin || current.url !== tab.url)
-                  throw new Error('选定网页已变化，请在目标页重新发消息。');
-                return bindingFor(current);
-              },
-            } : undefined;
+            const target = candidateFor(tab, rpc);
             const record = await db.startRun(cid, input);
-            run = new PiTurn(record, target, native, send, preferences);
-            if (!panels.has(port)) await run.stop(true);
-            else runs.add(run);
+            const current = new PiTurn(record, target, native, event => {
+              if (event.type === 'finished') runs.delete(current);
+              if (current !== run) return;
+              if (event.type === 'finished') run = undefined;
+              notify(port, { ...event, runId: record.id });
+            }, preferences);
+            run = current;
+            if (!panels.has(port)) await current.stop(true);
+            else runs.add(current);
             return { runId: record.id, conversationId: cid };
           } finally {
             starting = false;
@@ -175,21 +133,12 @@ export default defineBackground(() => {
         case 'confirm':
         case 'stop': {
           if (!run || params.runId !== run.record.id) throw new Error('当前侧栏未绑定此轮对话');
+          if (method === 'steer') return run.steer(messageText(params.input));
+          if (method === 'drive') return run.drive();
+          if (method === 'confirm') return run.confirm(params.callId, params.approved === true);
           const current = run;
-          try {
-            if (method === 'steer') return await current.steer(messageText(params.input));
-            if (method === 'drive') return await current.drive();
-            if (method === 'confirm')
-              return await current.confirm(params.callId, params.approved === true);
-            await current.stop();
-            return current.state();
-          } finally {
-            if (current.done) {
-              runs.delete(current);
-              if (run === current) run = undefined;
-              send({ type: 'tabChanged' });
-            }
-          }
+          await current.stop();
+          return current.state();
         }
         default:
           throw new Error('未知操作');
@@ -212,7 +161,7 @@ export default defineBackground(() => {
     });
     port.onDisconnect.addListener(() => {
       panels.delete(port);
-      if (pendingBridge) void releasePlaywright(pendingBridge, (m, p) => native.request(m, p)).catch(() => {});
+      void bridge.cancel().catch(() => {});
       if (run) {
         runs.delete(run);
         void run.stop(true);

@@ -332,3 +332,40 @@ test('opening legacy evidence preserves original messages, links and interrupted
     next.shutdown();
   }
 });
+
+test('a late or concurrent receipt cannot cancel the pending Pi request', async t => {
+  const { service } = setup(t, async ({ messages }) =>
+    messages.some(m => m.role === 'toolResult') ? { text: '收到' } : { name: 'dom_observe', id: 'current' },
+  );
+  const db = service.history;
+  const runId = db.startRun(db.createConversation().id, '查看').id;
+  const call = await service.request('pi.next', { runId, options });
+  const submit = id => service.request('pi.next', {
+    runId, active: options.active, receipt: { id, text: '已观察' },
+  });
+  await assert.rejects(submit('old'), { code: 'INVALID_RECEIPT' });
+  const [answer] = await Promise.all([
+    submit(call.id),
+    assert.rejects(submit(call.id), { code: 'SESSION_BUSY' }),
+  ]);
+  assert.equal(answer.text, '收到');
+  const messages = db.manager(runId).buildSessionProjection().messages;
+  assert.deepEqual(messages.filter(m => m.role === 'toolResult').map(m => m.toolCallId), [call.id]);
+});
+
+test('timeout while Chrome holds a tool returns a pause instead of replaying the old call', async t => {
+  const { service } = setup(t, async () => ({ name: 'dom_observe', id: 'expires' }));
+  const db = service.history;
+  const runId = db.startRun(db.createConversation().id, '查看').id;
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const call = await service.request('pi.next', { runId, options });
+  assert.equal(call.type, 'tool');
+  t.mock.timers.tick(300_000);
+  const next = await service.request('pi.next', {
+    runId, active: options.active, receipt: { id: call.id, text: '迟到的确认' },
+  });
+  assert.equal(next.type, 'paused');
+  assert.match(next.detail, /5 分钟/);
+  const results = db.manager(runId).buildSessionProjection().messages.filter(m => m.role === 'toolResult');
+  assert.deepEqual(results.map(m => [m.toolCallId, m.isError]), [[call.id, true]]);
+});
