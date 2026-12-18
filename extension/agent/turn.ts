@@ -57,22 +57,22 @@ export class PiTurn {
     if (this.done) throw new Error('本轮已停止');
     if (Date.now() >= this.deadline) throw new Error('本轮已达到 5 分钟时限');
   }
-  private async finish(status: RunStatus, detail: string, partialReply?: string) {
+  private async finish(status: RunStatus, detail: string, partial?: { id: string; answer: string }) {
     if (this.tools.outcomes.pending && ['paused', 'failed', 'stopped'].includes(status)) {
       status = 'uncertain';
       detail = '提交已发出，结果待核对。' + detail;
     }
     if (this.done) return;
     this.controller.abort();
-    if (this.started) await this.native.request('pi.stop', { runId: this.record.id }).catch(() => {});
+    if (this.started) await this.native.request('pi.stop', { runId: this.record.id, partialCallId: partial?.id }).catch(() => {});
     try {
-      if (partialReply && (status === 'paused' || status === 'uncertain')) {
-        await db.finishWithReply(this.record.id, partialReply, { status, detail });
+      if (partial && (status === 'paused' || status === 'uncertain')) {
+        await db.finishWithReply(this.record.id, partial.answer, { status, detail });
       } else {
         await db.updateRun(this.record.id, { status, detail });
       }
     } finally {
-      const keepBridge = !this.tools.inflightWrite && (status === 'failed' || (status === 'paused' && !!partialReply));
+      const keepBridge = !this.tools.inflightWrite && (status === 'failed' || (status === 'paused' && !!partial));
       await this.browser.release(keepBridge);
       this.note({ type: 'refresh' });
     }
@@ -101,11 +101,7 @@ export class PiTurn {
     this.started = true;
     this.note({ type: 'progress', detail: '正在判断下一步', round: this.tools.rounds + 1 });
     const runId = this.record.id;
-    // v0.6.2 treats a missing history field as permission to archive live text.
-    // New hosts ignore this constant and sanitize the actual receipt themselves.
-    const receipt = this.tools.receipt && {
-      ...this.tools.receipt, history: '请升级 Tab Pilot 本机组件至 v0.6.3 或更新版本。',
-    };
+    const receipt = this.tools.receipt;
     const next = this.native.request<Next>('pi.next', { runId, options, active, receipt });
     this.tools.receipt = undefined;
     const [choice] = await Promise.all([

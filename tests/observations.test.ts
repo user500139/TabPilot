@@ -41,24 +41,15 @@ it('keeps different states under identical text through Pi recall, review and re
   const wire = vi.spyOn(native, 'request');
   const turn = new PiTurn(first, { ...binding, bind: async () => binding }, native, () => {}, { reviewAnswers: true });
   await turn.drive();
-  // A v0.6.2 host persists live text verbatim when this field is missing.
-  expect(wire).toHaveBeenCalledWith('pi.next', expect.objectContaining({
-    receipt: expect.objectContaining({
-      text: expect.stringContaining('private-draft'),
-      history: '请升级 Tab Pilot 本机组件至 v0.6.3 或更新版本。',
-    }),
-  }));
+  const receipts = wire.mock.calls.filter(([method]) => method === 'pi.next')
+    .map(([, params]) => params.receipt).filter(Boolean);
+  expect(receipts).toHaveLength(3);
+  for (const receipt of receipts) expect(receipt).not.toHaveProperty('history');
+  expect(JSON.parse(receipts[0].text).page).toEqual(page(true));
   wire.mockRestore();
   expect(inputs[2][0].page).toEqual(page(true));
   const recalled = inputs[3][2].data;
-  expect(recalled).toMatchObject({
-    truncated: true, rows: page(true).rows,
-    controls: [{ href: binding.origin + '/detail' }, { checked: true, rowHint: '产品一', disabled: false },
-      { selected: true, expanded: false, blocked: true, pressed: 'mixed' },
-      { options: [{ label: '选项', selected: true }] }],
-    scrollAreas: [{ top: 40, max: 100, height: 60 }],
-  });
-  expect(JSON.stringify(recalled)).not.toMatch(/live-|private-|rect/);
+  expect(recalled).toEqual(page(true));
   reopen();
   const next = await db.startRun(first.conversationId, '刚才发生了什么变化？');
   const [message] = await db.listMessages(first.conversationId);
@@ -67,8 +58,7 @@ it('keeps different states under identical text through Pi recall, review and re
   expect(inputs).toHaveLength(6);
   for (const results of inputs.slice(4)) {
     expect(results[0].page).toEqual(recalled);
-    expect(results[1].page.controls[1].checked).toBe(false);
-    expect(JSON.stringify(results)).not.toMatch(/live-|private-|rect/);
+    expect(results[1].page).toEqual(page(false));
   }
   expect(execute).toHaveBeenCalledTimes(2);
   expect(await db.listActions(next.id)).toEqual([]);

@@ -195,9 +195,20 @@ try {
   await worker.evaluate((b) => adapter.releaseBrowser(b, rpc, true), binding);
   assert.equal(await worker.evaluate((b) => adapter.playwrightReady(b, rpc), binding), true);
   assert.deepEqual(read.data, { visible: true, enabled: true });
-  await act('pw_click', { ref: button, ...options });
+  const fresh = await worker.evaluate(async b => {
+    await adapter.renewBinding(b);
+    const { controls } = await adapter.observe(b);
+    return {
+      field: controls.find(c => c.label === 'Draft').ref,
+      button: controls.find(c => c.label === 'Go').ref,
+    };
+  }, binding);
+  assert.notEqual(fresh.button, button);
+  assert.notEqual(fresh.field, field);
+  await assert.rejects(act('pw_click', { ref: button, ...options }), /控件已变化/);
+  await act('pw_click', { ref: fresh.button, ...options });
   assert.equal(await target.locator('output').innerText(), '2');
-  await act('cdp_key', { ref: field, key: 'End', ...options });
+  await act('cdp_key', { ref: fresh.field, key: 'End', ...options });
   assert.equal(await worker.evaluate((b) => adapter.playwrightReady(b, rpc), binding), false);
   assert.equal(await target.locator('#draft').getAttribute('data-last-key'), 'End');
   assert.equal(await target.locator('#draft').inputValue(), docs[0].draft);

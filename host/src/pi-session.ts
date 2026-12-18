@@ -5,12 +5,15 @@ import {
   ModelRuntime,
   SettingsManager,
   type AgentSession,
+  type Extension,
   type ResourceLoader,
   type ToolDefinition,
 } from '@earendil-works/pi-coding-agent';
 import { contentText, type ImageContent, type Model, type Provider } from '@earendil-works/pi-ai';
 import path from 'node:path';
-import { PiHistory, promptManager } from './history.js';
+import { PiHistory } from './history.js';
+import { toolCompaction } from './tool-compaction.js';
+import { limitToolResult, type ResultCache } from './tool-result.js';
 import { cleanToolText } from './redaction.js';
 import { localProvider } from './local-llm.js';
 import { resolveModel } from './pi.js';
@@ -32,10 +35,10 @@ type Event =
   | { type: 'paused'; detail: string };
 type Options = { instructions: string; tools: Schema[]; active: string[]; review?: boolean };
 
-function resources(prompt: string): ResourceLoader {
+function resources(prompt: string, compaction: Extension): ResourceLoader {
   const runtime = createExtensionRuntime();
   return {
-    getExtensions: () => ({ extensions: [], errors: [], runtime }),
+    getExtensions: () => ({ extensions: [compaction], errors: [], runtime }),
     getSkills: () => ({ skills: [], diagnostics: [] }),
     getPrompts: () => ({ prompts: [], diagnostics: [] }),
     getThemes: () => ({ themes: [], diagnostics: [] }),
@@ -64,7 +67,7 @@ class Prompt {
   private sampled = 0;
   private browserUsed = false;
   private event = Promise.withResolvers<Event>();
-  private tool?: { id: string; reply: ReturnType<typeof Promise.withResolvers<ToolReply>> };
+  private tool?: { id: string; name: string; reply: ReturnType<typeof Promise.withResolvers<ToolReply>> };
   private names = new Set<string>();
   private deadline = Date.now() + 300_000;
   private timer = setTimeout(() => this.stop('本轮已达到 5 分钟时限'), 300_000);
@@ -101,7 +104,7 @@ class Prompt {
         if (this.sampled !== this.revision) throw new Error('用户已追加说明，旧操作未执行。');
         if (/^(dom|pw|cdp)_/.test(name)) this.browserUsed = true;
         const reply = Promise.withResolvers<ToolReply>();
-        this.tool = { id, reply };
+        this.tool = { id, name, reply };
         this.event.resolve({ type: 'tool', round: this.round, id, name, args, revision: this.sampled });
         const result = await reply.promise;
         const content: ({ type: 'text'; text: string } | ImageContent)[] = [
@@ -111,7 +114,10 @@ class Prompt {
           const match = /^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/=]+)$/.exec(result.image);
           if (match) content.push({ type: 'image', mimeType: match[1], data: match[2] });
         }
-        return { content, details: { runId: this.id }, isError: result.error };
+        return {
+          content, details: { runId: this.id }, isError: result.error,
+          terminate: name === 'report_partial_result' && !result.error,
+        };
       },
     };
   }
@@ -132,10 +138,15 @@ class Prompt {
     else if (route.model.provider === localProvider.id) runtime.registerNativeProvider(localProvider);
     await runtime.setRuntimeApiKey(route.model.provider, route.key);
     const stream = runtime.streamSimple.bind(runtime);
+    // Pi stores the complete receipt. Bound only model input, including answer
+    // review, and reuse the projection while a multi-step prompt is running.
+    const receipts: ResultCache = new Map();
     runtime.streamSimple = (requested, context, opts) => {
       // Pi can make two summary requests for a split turn. Tool-free chat and review stay on the main model.
       const model = this.session?.isCompacting && route.compactionModel ? route.compactionModel : requested;
-      return stream(model, context, {
+      const messages = context.messages.map(message =>
+        message.role === 'toolResult' ? limitToolResult(message, receipts) : message);
+      return stream(model, { ...context, messages }, {
         ...opts,
         maxRetries: 0,
         maxTokens: Math.min(model.maxTokens, 4096),
@@ -144,6 +155,13 @@ class Prompt {
         }),
         ...(model.api === 'openai-responses' && {
           timeoutMs: 45000,
+          // Reject account errors at the HTTP boundary. The provider can echo
+          // credentials in these bodies. Leave context-limit errors to Pi.
+          onResponse: (response, model) => {
+            if ([401, 403, 429].includes(response.status))
+              throw new Error('OpenAI HTTP ' + response.status);
+            return opts?.onResponse?.(response, model);
+          },
           samplingParams: {
             ...opts?.samplingParams,
             parallel_tool_calls: false,
@@ -153,14 +171,18 @@ class Prompt {
       });
     };
     const window = route.model.contextWindow || 32000;
+    const model = { ...route.model, contextWindow: window };
     const manager = this.history.manager(this.id);
     const { session } = await createAgentSession({
       cwd: path.parse(cwd).root,
       agentDir: cwd,
       modelRuntime: runtime,
-      model: { ...route.model, contextWindow: window },
-      sessionManager: promptManager(manager, () => !!this.session?.isCompacting),
-      resourceLoader: resources(string(options.instructions, 64000, 'instructions')),
+      model,
+      sessionManager: manager,
+      resourceLoader: resources(
+        string(options.instructions, 64000, 'instructions'),
+        toolCompaction(model, runtime),
+      ),
       noTools: 'builtin',
       customTools: options.tools.map((s) => this.definition(s)),
       settingsManager: SettingsManager.inMemory({
@@ -196,7 +218,7 @@ class Prompt {
       let answer = contentText(last.content, '\n').trim();
       if (!answer) throw incomplete();
       if (options.review && this.browserUsed) {
-        // Optional review has no tools, no executable page handles and no effect on dispatch.
+        // Review uses Pi's current projection, with no tools available for execution.
         const messages = convertToLlm(manager.buildSessionProjection().messages).filter(
           (m) => m.role !== 'system',
         );
@@ -251,11 +273,17 @@ class Prompt {
     if (this.started) await this.session!.steer(text);
     else this.queued.push(text);
   }
-  async stop(detail = '本轮已停止') {
+  async stop(detail = '本轮已停止', partialCallId?: unknown) {
     clearTimeout(this.timer);
     this.controller.abort();
     this.event.resolve({ type: 'paused', detail });
-    this.tool?.reply.reject(stopped());
+    // An accepted partial answer completed its tool. Cancellation, including
+    // cancellation while that same tool is pending, must still reject it.
+    if (this.tool?.name === 'report_partial_result' && this.tool.id === partialCallId) {
+      this.tool.reply.resolve({ id: this.tool.id, text: '执行已暂停', error: false });
+    } else {
+      this.tool?.reply.reject(stopped());
+    }
     const settled = this.session?.abort().catch(() => {});
     // A suspended custom tool can be settled now. Let Pi persist its cancellation
     // before Chrome closes the run. A slow provider must not block the stop button.
@@ -327,7 +355,7 @@ export class PiService {
     const id = string(params.runId, 64, 'runId');
     let prompt = this.prompts.get(id);
     if (method === 'pi.stop') {
-      await prompt?.stop();
+      await prompt?.stop(undefined, params.partialCallId);
       this.prompts.delete(id);
       return true;
     }

@@ -2,7 +2,7 @@ import { historyStore as db, type Run, type RunStatus, type ObservedPage } from 
 import { readOperations } from '../history/operations';
 import { eventKey, RepetitionDetector, type Operation, type Progress } from './repetition';
 import { Outcomes } from './outcomes';
-import { browserTools, isWriteTool, type PageObservation, type ClickTarget, type ClickReceipt, type ScrollReceipt } from '../browser';
+import { BrowserActionError, browserTools, isWriteTool, type PageObservation, type ClickTarget, type ClickReceipt, type ScrollReceipt } from '../browser';
 import { BrowserSession, authorization, type Authorization } from './browser-session';
 import {
   parseList,
@@ -57,7 +57,7 @@ export class ToolDispatcher {
     private note: Note,
     private reviewActions: boolean,
     private check: () => void,
-    private finish: (status: RunStatus, detail: string, reply?: string) => Promise<void>,
+    private finish: (status: RunStatus, detail: string, partial?: { id: string; answer: string }) => Promise<void>,
     private signal: AbortSignal,
   ) {
     this.outcomes = new Outcomes(record);
@@ -396,7 +396,7 @@ export class ToolDispatcher {
         this.feedback(call, { error: '请写明进展和阻塞原因' });
         return;
       }
-      await this.finish('paused', '执行已暂停', answer.trim());
+      await this.finish('paused', '执行已暂停', { id, answer: answer.trim() });
       return;
     }
     const { fresh, action } = await db.reserveAction(this.record.id, call.id, call.name, call.args, this.rounds);
@@ -418,6 +418,10 @@ export class ToolDispatcher {
       let preparation;
       let permission;
       try {
+        if (!this.browser.attached && isWriteTool(name))
+          throw new BrowserActionError('needs_observation', '请先调用 dom_observe 获取本轮网页、控件和 scrollAreas，再根据最新观察操作。');
+        if (name === 'dom_scroll' && !this.currentObservation?.scrollAreas?.some(area => area.target === args.target))
+          throw new BrowserActionError('needs_observation', '请使用最新 scrollAreas 中的 target，区域已变化时先调用 dom_observe。');
         preparation = await this.browser.prepare(call.name, call.args);
         call.clickTarget = preparation.clickTarget;
         permission = await authorization(this.record.id, call.args, preparation, this.reviewActions);

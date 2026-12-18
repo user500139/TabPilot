@@ -113,6 +113,10 @@ async function page<T>(binding: Binding, op: string, args: Args = {}, approved: 
 export function observe(binding: Binding): Promise<PageObservation> {
   return page(binding, 'observe');
 }
+export function renewBinding(binding: Binding): Promise<boolean> {
+  snapshots.delete(binding.marker);
+  return page(binding, 'renew');
+}
 export async function pageRevision(binding: Binding): Promise<string | undefined> {
   try {
     return await page<string>(binding, 'revision');

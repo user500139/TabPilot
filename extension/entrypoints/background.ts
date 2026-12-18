@@ -1,5 +1,5 @@
 import { defineBackground } from 'wxt/utils/define-background';
-import { bindTab, connectPlaywright, pageRevision, playwrightReady, releaseBrowser, releasePlaywright } from '../browser';
+import { bindTab, connectPlaywright, renewBinding, playwrightReady, releaseBrowser, releasePlaywright } from '../browser';
 import { historyStore as db } from '../history';
 import { PiTurn, type Binding } from '../agent/turn';
 import { NativeClient } from '../native';
@@ -32,7 +32,7 @@ export default defineBackground(() => {
   async function bindingFor(tab: chrome.tabs.Tab) {
     const existing = bridges.get(tab.id!);
     if (existing) {
-      if (existing.origin === pageOrigin(tab) && await pageRevision(existing).catch(() => undefined))
+      if (existing.origin === pageOrigin(tab) && await renewBinding(existing).catch(() => false))
         return existing;
       bridges.delete(existing.tabId);
       await releaseBrowser(existing, native.request.bind(native)).catch(() => {});

@@ -61,7 +61,7 @@ function tool(name: string, description: string, properties: Record<string, Para
 export const browserTools = [
   tool(
     'dom_observe',
-    'Read visible page text, interactive control refs, values and links from the authorized document.',
+    'Read the selected page and obtain current control refs, values, links and scrollAreas targets. Call this first when a follow-up requires more page evidence. Historical refs and scroll targets expire between turns.',
   ),
   tool(
     'cdp_find_clickables',
@@ -85,7 +85,7 @@ export const browserTools = [
     'Navigate the authorized tab to an exact same-origin HTTP(S) URL supplied by the user or observed in this conversation. Previously observed page URLs and link destinations are checked automatically. Do not guess a URL.',
     { url: { type: 'string', description: 'Exact known absolute URL' } },
   ),
-  tool('dom_scroll', 'Scroll exactly one visible area vertically and observe again. Use the latest scrollAreas, choose a target containing the desired content and check moved, atTop and atBottom.', {
+  tool('dom_scroll', 'Scroll one visible area vertically and observe again. On a new turn call dom_observe first for fresh scrollAreas targets. Choose the relevant area and check moved, atTop and atBottom.', {
     target: { type: 'string', description: 'Copy a target from scrollAreas: document for the whole page or s-… for an inner scroll area.' },
     delta: coordinate('Positive for down, negative for up; up to 4000 CSS pixels'),
   }),

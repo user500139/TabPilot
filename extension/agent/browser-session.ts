@@ -96,7 +96,9 @@ export class BrowserSession {
     const ready = this.binding && !this.offline.has('pw') && await playwrightReady(this.binding, this.rpc);
     return browserTools.filter(({ name }) => {
       if (this.offline.has(name.split('_')[0]!)) return false;
-      if (!this.binding) return name === 'dom_observe' || name === 'cdp_screenshot';
+      // Declare DOM capabilities before the first observation. The dispatcher
+      // checks observation prerequisites without acquiring a tab for chat.
+      if (!this.binding) return name.startsWith('dom_') || name === 'cdp_screenshot';
       if (ready) return name !== 'cdp_find_clickables';
       return !name.startsWith('pw_');
     });

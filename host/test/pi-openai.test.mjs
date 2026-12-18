@@ -4,6 +4,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { after, before, mock, test } from 'node:test';
+import { tokenCount } from '../dist/tool-result.js';
 
 const model = 'custom-model-alias';
 const servedModel = 'custom-model-2026-11-19';
@@ -87,7 +88,7 @@ function start(t, tools = []) {
   return { service, runId, result, active };
 }
 
-test('Pi failures do not expose provider error bodies to Chrome or the session file', async t => {
+test('account errors do not expose provider credentials to Chrome or Pi', async t => {
   const body = { error: {message:'provider body with sk-secret-fixture',type:'invalid_request_error'} };
   const requests = mockResponses(t, Response.json(body,{status:401}), Response.json(body,{status:429}));
   for (let i = 0; i < 2; i++) {
@@ -165,6 +166,8 @@ test('only Pi compaction uses Sol, including both summaries of a split turn', as
     parameters: { type: 'object', properties: {}, required: [], additionalProperties: false } };
   const options = { instructions: '按需查看', tools: [tool], active: [tool.name] };
   const requests = mockResponses(t,
+    events([{ type: 'function_call', id: 'fc_old', call_id: 'call_old',
+      name: tool.name, arguments: '{}', status: 'completed' }]),
     events([answer('已记录')]),
     events([{ type: 'function_call', id: 'fc_read', call_id: 'call_read',
       name: tool.name, arguments: '{}', status: 'completed' }]),
@@ -178,7 +181,11 @@ test('only Pi compaction uses Sol, including both summaries of a split turn', as
   const db = service.history;
   const { id } = db.createConversation();
   const first = db.startRun(id, '记下我选的是蓝色').id;
-  const reply = await service.request('pi.next', { runId: first, options });
+  const observation = await service.request('pi.next', { runId: first, options });
+  const evidence = ' blue'.repeat(2001) + ' 尾部证据 $&';
+  const reply = await service.request('pi.next', {
+    runId: first, active: options.active, receipt: { id: observation.id, text: evidence },
+  });
   db.finishWithReply(first, reply.text, { status: 'completed' });
   const runId = db.startRun(id, '查看页面').id;
   const call = await service.request('pi.next', { runId, options: { ...options, review: true } });
@@ -187,22 +194,34 @@ test('only Pi compaction uses Sol, including both summaries of a split turn', as
   const result = await service.request('pi.next', {
     runId, active: options.active, receipt: {
       id: call.id,
-      text: JSON.stringify({ page: { text: 'x'.repeat(100000),
-        controls: [{ ref: 'temp-control', value: 'temp-draft', checked: false }] } }),
+      text: JSON.stringify({ page: {
+        controls: [{ ref: 'temp-control', value: 'temp-draft', checked: false }], text: 'x'.repeat(100000) } }),
     },
   });
   assert.equal(result.text, '复核完成');
   assert.deepEqual(requests.map(r => r.body.model), [
-    model, model, 'gpt-6.1-sol', 'gpt-6.1-sol', model, model,
+    model, model, model, 'gpt-6.1-sol', 'gpt-6.1-sol', model, model,
   ]);
-  for (const { body, headers } of requests.slice(2, 4)) {
+  assert.ok(JSON.stringify(requests[3].body.input).includes(evidence));
+  for (const { body, headers } of requests.slice(3, 5)) {
     assert.equal(headers.get('authorization'), 'Bearer sk-platform-fixture');
     assert.equal(body.store, false);
     assert.deepEqual(body.tools ?? [], []);
-    assert.doesNotMatch(JSON.stringify(body.input), /temp-control|temp-draft/);
   }
-  assert.match(JSON.stringify(requests[4].body.input), /历史摘要.*本轮摘要/);
-  assert.doesNotMatch(JSON.stringify(requests[5].body.input), /temp-control|temp-draft/);
+  // The current tool pair stays in the retained tail. Pi summarizes only
+  // earlier messages and the user request that preceded the tool call.
+  const prefix = JSON.stringify(requests[4].body.input);
+  assert.match(prefix, /查看页面/);
+  assert.doesNotMatch(prefix, /dom_observe|Tool result/);
+  assert.match(JSON.stringify(requests[5].body.input), /历史摘要.*本轮摘要/);
+  for (const { body } of requests.slice(5)) {
+    const receipt = body.input.find(i => i.type === 'function_call_output');
+    assert.equal(receipt.call_id, 'call_read');
+    assert.ok(tokenCount(receipt.output) <= 10000);
+    assert.equal(JSON.parse(receipt.output).resultTruncated, true);
+    assert.match(JSON.stringify(receipt), /temp-control/);
+    assert.match(JSON.stringify(receipt), /temp-draft/);
+  }
 });
 
 test('Pi AgentSession forwards real Responses tool results and supports subsequent turns', async t => {
@@ -236,5 +255,6 @@ test('Pi AgentSession forwards real Responses tool results and supports subseque
     assert.equal(body.store,false);
   }
   assert.match(JSON.stringify(requests[1].body.input),/live-control/);
-  assert.doesNotMatch(JSON.stringify(requests[2].body.input),/live-control/);
+  assert.deepEqual(requests[2].body.input.find(i => i.type === 'function_call_output'),
+    requests[1].body.input.find(i => i.type === 'function_call_output'));
 });

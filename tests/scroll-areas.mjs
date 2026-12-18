@@ -61,8 +61,17 @@ export async function checkScrollAreas({ p, binding, invoke, ok, rejected }) {
     assert.equal((await move(panel.target, 667)).moved, 0);
     assert.equal((await move(panel.target, -900)).atTop, true);
     assert.equal((await observe()).scrollY, first.scrollY);
+    // With a retained bridge the document and elements can stay identical.
+    await ok(invoke('renewBinding', binding));
+    await rejected(prepareKey('下载', 'End'), 'needs_observation');
+    await rejected(invoke('prepareAction', binding, 'dom_scroll', { target: panel.target, delta: 100 }), 'needs_observation');
+    const renewed = await observe();
+    const freshPanel = renewed.scrollAreas.find(a => a.label === '详情');
+    assert.notEqual(freshPanel.target, panel.target);
+    assert.notEqual(renewed.controls.find(c => c.label === '下载').ref, ref('下载'));
+    await ok(invoke('prepareAction', binding, 'dom_scroll', { target: freshPanel.target, delta: 100 }));
     await p.locator('#nested-fixture main').evaluate(el => el.replaceWith(el.cloneNode(true)));
-    await rejected(invoke('execute', binding, 'dom_scroll', {target:panel.target, delta:100}, null), 'needs_observation');
+    await rejected(invoke('execute', binding, 'dom_scroll', {target:freshPanel.target, delta:100}, null), 'needs_observation');
     assert.equal(await p.locator('#nested-fixture main').evaluate(el => el.scrollTop), 0);
     console.log('PASS targeted scroll, clipping, isolation, delayed rendering, no motion, stale area and link-key checks');
   } finally {

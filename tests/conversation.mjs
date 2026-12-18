@@ -7,18 +7,19 @@ import { cp, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { parseSessionEntries } from '@earendil-works/pi-coding-agent';
 import { chromium } from 'playwright';
 
 function installFixture(endpoint) {
   const fixture = globalThis.fixture = { queue: [], requests: [], errors: [], held: null };
   // Decode only the image actually handed to the mock model. Don't record
   // image bytes, pixel values or a copy of the model request.
-  async function checkScreenshot(input, raw, expectReadOnly) {
-    const images = input.flatMap(i => Array.isArray(i.content) ? i.content : [])
-      .filter(part => part.type === 'image');
+  async function checkScreenshot(result, raw, expectReadOnly) {
+    if (result?.toolName !== 'cdp_screenshot') throw Error('Missing current screenshot result');
+    const images = result.content.filter(part => part.type === 'image');
     const url = 'data:' + images[0]?.mimeType + ';base64,' + images[0]?.data;
     if (images.length !== 1 || !url?.startsWith('data:image/')) throw Error('Missing screenshot');
-    const data = JSON.parse(input.findLast(i => i.role === 'toolResult').content[0].text).data;
+    const data = JSON.parse(result.content[0].text).data;
     if (expectReadOnly && (!data.readOnly || data.snapshot)) throw Error('Dynamic frame gave coordinates');
     const bytes = Uint8Array.from(atob(url.split(',')[1]), c => c.charCodeAt(0));
     const bitmap = await createImageBitmap(new Blob([bytes]));
@@ -54,19 +55,29 @@ function installFixture(endpoint) {
     try {
           const input = messages.filter(m=>m.role!=='system').map(m => typeof m.content === 'string'
             ? m.content : m.content.map(p=>p.text).join('')).join('\n');
-          fixture.requests.push({ tools, input });
+          const imageIds = messages.filter(m => m.role === 'toolResult' && m.content.some(p => p.type === 'image'))
+            .map(m => m.toolCallId);
+          fixture.requests.push({ tools, input, imageIds });
           const command = fixture.queue.shift();
           if (!command) throw Error('Unexpected request #' + fixture.requests.length);
-          const { tool, click, answer, hold, expectText, expectRaw, expectReadOnly, ...args } = command;
+          const { tool, click, scrollArea, answer, hold, expectText, expectRaw, expectReadOnly, ...args } = command;
           if (expectText && !input.includes(expectText)) throw Error('Missing context: ' + expectText);
-          if (expectRaw !== undefined) await checkScreenshot(messages, expectRaw, expectReadOnly);
+          // Prior tool results remain in the transcript, including their images and handles.
+          const current = messages.slice(messages.findLastIndex(m => m.role === 'user') + 1)
+            .findLast(m => m.role === 'toolResult');
+          if (expectRaw !== undefined) await checkScreenshot(current, expectRaw, expectReadOnly);
           const name = click ? 'dom_click' : tool;
           if (name && !tools.includes(name)) throw Error('Unavailable tool ' + name);
+          const page = (click || scrollArea) && JSON.parse(current.content[0].text).page;
           if (click) {
-            const page = JSON.parse(messages.findLast(m=>m.role==='toolResult').content[0].text).page;
             const control = page.controls.find(c => c.label === click);
             if (!control) throw Error('Missing control ' + click);
             Object.assign(args, { ref: control.ref, waitForText: [], confirmBeforeAction: false });
+          }
+          if (scrollArea) {
+            const area = page.scrollAreas.find(a => a.label === scrollArea);
+            if (!area?.target) throw Error('Missing live scroll target ' + scrollArea);
+            args.target = area.target;
           }
           if (hold) await new Promise(resolve=>{fixture.held=()=>{fixture.held=null;resolve()};});
           return answer ? {text:answer} : {name,args};
@@ -240,8 +251,43 @@ try {
   await expectReply('动态页面截图已收到。');
   await page.evaluate(() => clearInterval(window.tick));
   console.log('PASS read-only image from dynamic page with a Shadow DOM mail body');
-  assert.ok(!JSON.stringify(await records()).includes('data:image/'));
-  console.log('PASS raw screenshots by default, persistent off/on preferences, no images in history');
+  assert.equal(await worker.evaluate(() => fixture.requests.at(-1).imageIds.length), 4);
+  console.log('PASS screenshot history and current frame masking across preference changes');
+
+  await panel.getByRole('button', { name: '新对话' }).click();
+  await page.evaluate(() => {
+    document.body.innerHTML = `<main aria-label="鉴权" style="height:240px;overflow:auto">
+      <div style="height:260px">组件配置</div><div style="height:220px">SSO 已启用</div>
+      <div style="height:80px">短信鉴权已启用</div></main>`;
+  });
+  const scroll = { tool: 'dom_scroll', scrollArea: '鉴权', delta: 160, waitForText: [] };
+  await send('查一下是否有 SSO', [observe, scroll, { answer: '有 SSO。', expectText: 'SSO 已启用' }]);
+  await expectReply('有 SSO。');
+  assert.equal(await page.locator('main').evaluate(el => el.scrollTop), 160);
+  await send('只有 SSO 吗？', [observe, scroll, { answer: '还有短信鉴权。', expectText: '短信鉴权已启用' }]);
+  await expectReply('还有短信鉴权。');
+  const [before, resume, fresh, bottom] = await worker.evaluate(() => fixture.requests.slice(-4));
+  const lastPage = request => JSON.parse(request.input.split('\n')
+    .findLast(line => line.startsWith('{') && line.includes('"page":')));
+  const area = request => lastPage(request).page.scrollAreas.find(a => a.label === '鉴权');
+  assert.ok(resume.tools.includes('dom_observe'));
+  assert.ok(resume.tools.includes('dom_scroll'));
+  assert.deepEqual([area(resume).top, area(resume).max], [160, 320]);
+  assert.match(area(resume).target, /^s-[0-9a-f]{24}$/);
+  assert.deepEqual(lastPage(resume), lastPage(before));
+  assert.doesNotMatch(resume.input, /短信鉴权/);
+  assert.notEqual(area(before).target, area(fresh).target);
+  assert.equal(lastPage(bottom).data.action.target, area(fresh).target);
+  assert.equal(lastPage(bottom).data.action.atBottom, true);
+  assert.equal(await page.locator('main').evaluate(el => el.scrollTop), 320);
+  await send('刚才还看到了哪种鉴权？', [{ answer: '短信鉴权也已启用。', expectText: '短信鉴权已启用' }]);
+  await expectReply('短信鉴权也已启用。');
+  const scrollAudit = await records();
+  const recall = scrollAudit.runs.find(r => r.input === '刚才还看到了哪种鉴权？');
+  assert.equal(recall.tabId, undefined);
+  assert.ok(!scrollAudit.actions.some(a => a.runId === recall.id));
+  console.log('PASS cross-turn scroll discovery, fresh area target, bottom evidence and history-only recall');
+
   await settings.click();
   const alwaysAsk = panel.getByLabel('提交前始终确认');
   const review = panel.getByLabel('网页操作后用模型复核答复');
@@ -309,34 +355,40 @@ try {
     document.querySelector('[aria-label="备注"]').value = draft;
   }, draft);
   await send('先看一下这几个开关', [
-    observe, { answer: '已读取。', expectText: '"checked":true' }, { answer: '看过了。', expectText: '"checked":false' },
+    observe, { tool: 'cdp_screenshot' },
+    { answer: '已读取。', expectText: '"checked":true' }, { answer: '看过了。', expectText: '"checked":false' },
   ]);
   await expectReply('看过了。');
   await page.evaluate(() => { document.body.textContent = '已离开原页面'; });
   await send('刚才甲乙丙都是开着的吗？', [{ answer: '只有甲开启。' }]);
   await expectReply('只有甲开启。');
-  const [live, reviewInput, followUp] = await worker.evaluate(() => fixture.requests.slice(-3).map(r => r.input));
-  assert.ok(live.includes(draft));
-  for (const input of [reviewInput, followUp]) {
-    const result = input.split('\n').find(line => line.startsWith('{') && line.includes('"page":'));
-    const { controls } = JSON.parse(result).page;
-    assert.deepEqual(controls.slice(0, 3).map(c => [c.role, c.checked]),
-      [['checkbox', true], ['radio', false], ['switch', false]]);
-    assert.equal(controls[3].pressed, 'mixed');
-    assert.deepEqual(controls[4].options.filter(o => o.selected), [{ label: '当前站点', selected: true }]);
-    assert.equal(JSON.parse(result).page.truncated, true);
-    assert.ok(!input.includes(draft));
-    assert.doesNotMatch(input, /internal-value|[rs]-[0-9a-f]{24}/);
+  const [live, reviewInput, followUp] = await worker.evaluate(() => fixture.requests.slice(-3));
+  const result = lastPage(live);
+  const { controls, truncated } = result.page;
+  assert.deepEqual(controls.slice(0, 3).map(c => [c.role, c.checked]),
+    [['checkbox', true], ['radio', false], ['switch', false]]);
+  assert.equal(controls[3].pressed, 'mixed');
+  assert.deepEqual(controls[4].options.filter(o => o.selected),
+    [{ label: '当前站点', value: 'internal-value', selected: true }]);
+  assert.equal(controls[5].value, draft);
+  assert.match(controls[5].ref, /^r-[0-9a-f]{24}$/);
+  assert.equal(truncated, true);
+  assert.equal(live.imageIds.length, 1);
+  for (const request of [reviewInput, followUp]) {
+    assert.deepEqual(lastPage(request), result);
+    assert.deepEqual(request.imageIds, live.imageIds);
   }
   const stateAudit = await records();
   const followRun = stateAudit.runs.find(r => r.input === '刚才甲乙丙都是开着的吗？');
   assert.ok(followRun);
   assert.ok(!stateAudit.actions.some(a => a.runId === followRun.id));
-  for (const file of await readdir(bridge.sessionDir)) {
-    if (file.endsWith('.jsonl'))
-      assert.ok(!(await readFile(path.join(bridge.sessionDir, file), 'utf8')).includes(draft));
-  }
-  console.log('PASS native and ARIA states reach review and follow-up without a new page read or private fields');
+  const journal = await readFile(path.join(bridge.sessionDir, followRun.conversationId + '.jsonl'), 'utf8');
+  const saved = parseSessionEntries(journal).filter(e => e.type === 'message' && e.message.role === 'toolResult')
+    .map(e => e.message);
+  assert.deepEqual(JSON.parse(saved.find(m => m.toolName === 'dom_observe').content[0].text), result);
+  const shot = saved.find(m => m.toolCallId === live.imageIds[0]);
+  assert.ok(shot.content.some(p => p.type === 'image' && p.data.length > 0));
+  console.log('PASS native Pi history retains page state, form values, refs and screenshots for review and recall');
   console.log('Chrome ' + context.browser().version() + ' · Tab Pilot ' + manifest.version);
 } catch (error) {
   console.error(await worker?.evaluate(() => ({ errors: fixture.errors, queue: fixture.queue })).catch(() => null));

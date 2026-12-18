@@ -88,8 +88,9 @@ export function ReviewSettings({ writing, setWriting }: {
         发送原始网页截图
       </label>
       <p className="subtle" id="raw-screenshot-warning">
-        默认开启，仅影响截图。网页上可见的验证码、密钥等敏感信息可能随原始画面发送给当前模型服务。关闭后，截图会自动遮挡可识别的敏感区域。
+        默认开启。网页上的验证码、密钥等可能随原图发送给模型。关闭后，新截图会遮挡可识别的敏感区域。
       </p>
+      <p className="subtle">Pi 在本机明文保存对话、工具参数和结果，包括截图和表单内容。同一对话的后续请求可能再次发送这些内容。</p>
       {error ? <p role="alert">{error}</p> : (
         <p className="subtle" role="status">
           {writing ? '正在保存…' : '以上选项自动保存在本机，下次执行时生效。'}

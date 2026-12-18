@@ -132,17 +132,60 @@ describe('agent stop, interruption and submission delivery', () => {
     expect(messages.find(m => m.role === 'assistant')?.text).toBe(partial);
     expect(messages.find(m => m.role === 'tool')?.text).toContain('候选');
     const next = await db.startRun(task.conversationId, '刚才为什么停了？');
-    const request = vi.fn(async () => answer('下载链接的按键操作被拦截了。'));
+    const request = vi.fn(async (_request: { input: { role: string; content: string }[] }) =>
+      answer('下载链接的按键操作被拦截了。'));
     const followUp = new PiTurn(next, undefined, respondWith(request), () => {});
     await followUp.step();
     const prompt = JSON.stringify(request.mock.calls);
     for (const fact of ['cdp_key', 'Enter', '下载详情', '下载链接不可激活', '执行已暂停'])
       expect(prompt).toContain(fact);
+    expect(prompt).not.toContain('工具请求失败，参数或执行状态无效');
+    expect(prompt.split(partial)).toHaveLength(2);
+    expect(request.mock.calls[0][0].input.filter(m => m.role === 'user').map(m => m.content))
+      .toEqual(['查看商品乙详情', '刚才为什么停了？']);
     expect(transport.execute).not.toHaveBeenCalled();
     expect(transport.observe).toHaveBeenCalledTimes(1);
   });
 
-  it('navigates directly to a prior observed link after restart without replaying a lookup or old handles', async () => {
+  it('advertises DOM actions for a candidate tab without binding it for a blind scroll', async () => {
+    const target = { ...binding, bind: vi.fn(async () => binding) };
+    const first = await db.startRun((await db.createConversation()).id, '继续往下查');
+    const requests: { input: { content: string }[]; tools: { name: string }[] }[] = [];
+    const model = respondWith(async request => {
+      requests.push(request);
+      return requests.length === 1
+        ? toolCall('blind', 'dom_scroll', { target: 'document', delta: 200 })
+        : answer('先核对上一轮记录');
+    });
+    await new PiTurn(first, target, model, () => {}).drive();
+    expect(requests[0].tools.map(tool => tool.name))
+      .toEqual(expect.arrayContaining(['dom_observe', 'dom_scroll', 'dom_click', 'dom_navigate']));
+    expect(JSON.parse(requests[1].input.at(-1)!.content)).toMatchObject({
+      code: 'needs_observation', error: expect.stringContaining('dom_observe'),
+    });
+    expect(target.bind).not.toHaveBeenCalled();
+    expect(transport.prepare).not.toHaveBeenCalled();
+    expect(transport.execute).not.toHaveBeenCalled();
+    const next = await db.startRun(first.conversationId, '刚才为什么没滚？');
+    await new PiTurn(next, undefined, model, () => {}).drive();
+    expect(requests[2].tools.some(tool => /^(dom|pw|cdp)_/.test(tool.name))).toBe(false);
+  });
+
+  it('rejects a scroll target absent from the latest observation before browser dispatch', async () => {
+    const old = 's-' + 'a'.repeat(24);
+    const current = 's-' + 'b'.repeat(24);
+    transport.observe.mockResolvedValue({ text: '组件', controls: [], scrollAreas: [{ target: current }] });
+    const choices = [toolCall('old', 'dom_scroll', { target: old, delta: 200 }), answer('目标已变化')];
+    const { task, run } = await start(async () => choices.shift(), '继续查看');
+    await run.drive();
+    expect(await db.listActions(task.id)).toMatchObject([
+      { tool: 'dom_scroll', status: 'failed', result: { code: 'needs_observation' } },
+    ]);
+    expect(transport.prepare).not.toHaveBeenCalled();
+    expect(transport.execute).not.toHaveBeenCalled();
+  });
+
+  it('retains the previous page after restart and navigates by verified URL with a new binding', async () => {
     const target = { ...binding, bind: async () => binding };
     const href = binding.origin + '/detail?id=3';
     const catalog = {
@@ -176,7 +219,8 @@ describe('agent stop, interruption and submission delivery', () => {
     ]);
     expect(model).toHaveBeenCalledTimes(3);
     expect(JSON.stringify(model.mock.calls[0])).toContain(href);
-    expect(JSON.stringify(model.mock.calls)).not.toMatch(/r-old-handle|old-field-value/);
+    expect(JSON.stringify(model.mock.calls[0])).toContain('r-old-handle');
+    expect(JSON.stringify(model.mock.calls[0])).toContain('old-field-value');
     expect(transport.execute.mock.calls.map(([,name]) => name)).toEqual(['dom_observe','dom_observe','dom_navigate']);
     expect(await db.hasObservedUrl(next.id, href)).toBe(false); // closed run
   });

@@ -1,7 +1,7 @@
 import type { AgentMessage as Message } from '@earendil-works/pi-agent-core';
 import { SessionManager } from '@earendil-works/pi-coding-agent';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync, writeFileSync, lstatSync, readFileSync, renameSync, rmSync } from 'node:fs';
+import { mkdirSync, writeFileSync, lstatSync } from 'node:fs';
 import path from 'node:path';
 import type {
   Run,
@@ -14,7 +14,7 @@ import type {
   NewMessage,
 } from './history-types.js';
 import { HostError } from './validation.js';
-import { cleanEvidence, cleanToolText, isSensitiveUrl } from './redaction.js';
+import { cleanEvidence, isSensitiveUrl } from './redaction.js';
 
 const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
 const digest = /^[a-f0-9]{64}$/;
@@ -25,145 +25,11 @@ function check(condition: unknown, message: string): asserts condition {
   if (!condition) throw new HostError('SESSION_STATE', message);
 }
 
-// The live Pi agent sees the actual result, including images. Only the safe
-// projection enters the file, so reopening a session cannot restore live handles.
-type AppendedMessage = Parameters<SessionManager['appendMessage']>[0];
-function durable(message: AppendedMessage): AppendedMessage {
-  if (message.role === 'assistant') {
-    return {
-      ...message,
-      errorMessage: message.errorMessage ? '模型请求未完成' : undefined,
-      content: message.content.flatMap<(typeof message.content)[number]>((part) => {
-        if (part.type === 'thinking') return [];
-        if (part.type !== 'toolCall') return [part];
-        const args = { ...part.arguments };
-        for (const key of [
-          'ref',
-          'snapshot',
-          'target',
-          'value',
-          'text',
-          'password',
-          'html',
-          'cookie',
-          'authorization',
-          'apiKey',
-        ])
-          if (key in args) args[key] = '[已省略]';
-        return [{ ...part, arguments: args }];
-      }),
-    };
-  }
-  if (message.role === 'toolResult') {
-    const runId = (message.details as { runId?: string } | undefined)?.runId;
-    const part = message.content[0];
-    // Errors produced by Pi's schema validation can echo the invalid arguments.
-    const text = runId && part?.type === 'text'
-      ? storedToolText(message.toolName, part.text)
-      : '工具请求失败，参数或执行状态无效';
-    return { ...message, content: [{ type: 'text', text }], details: runId ? { runId } : undefined };
-  }
-  return message;
-}
-
-// Chrome supplies one result. Keep the page structure intact, removing only
-// transient capabilities, geometry and editable contents before appending it.
-function storedToolText(name: string, text: string) {
-  if (!/^(dom|cdp|pw)_/.test(name)) return text;
-  try {
-    const result = JSON.parse(text);
-    // A row value is extracted from visible text. Form and option values are private.
-    const rows = new Set(Array.isArray(result.page?.rows) ? result.page.rows : []);
-    return JSON.stringify(result, function (key, value) {
-      if (/^(ref|targetRef|snapshot|rect|imageBounds|cropCss|detectedSlider|pageVisit)$/.test(key) ||
-          (key === 'target' && typeof value === 'string' && this !== result) ||
-          (key === 'value' && !rows.has(this))) return undefined;
-      if (typeof value !== 'string') return value;
-      if (value.startsWith('data:image/')) return undefined;
-      return value.replace(/\b[rs]-[a-f0-9]{24}\b/gi, '[历史引用]');
-    });
-  } catch {
-    return '工具返回格式无效';
-  }
-}
-
-// Only this prompt can resolve the live counterparts of saved messages. Pi
-// selects entries and applies edits first. Never revive omitted or edited data.
-// The journal, history tools and answer review always use the underlying manager.
-export function promptManager(manager: SessionManager, compacting: () => boolean): SessionManager {
-  const liveMessages = new WeakMap<Message, Message>();
-  return new Proxy(manager, {
-    get(target, key) {
-      if (key === 'appendMessage') return (message: AppendedMessage) => {
-        const saved = durable(message);
-        const id = target.appendMessage(saved);
-        if (saved !== message) liveMessages.set(saved, message);
-        return id;
-      };
-      if (key === 'buildSessionProjection') return () => {
-        const projection = target.buildSessionProjection();
-        if (compacting()) return projection;
-        const restore = (m: Message) => liveMessages.get(m) ?? m;
-        for (const entry of projection.entries) entry.messages = entry.messages.map(restore);
-        projection.messages = projection.messages.map(restore);
-        return projection;
-      };
-      const value = Reflect.get(target, key);
-      return typeof value === 'function' ? value.bind(target) : value;
-    },
-  });
-}
-
 type Event =
   | { kind: 'run'; run: Run }
   | { kind: 'action'; action: Action }
   | { kind: 'message'; message: HistoryMessage };
 const eventType = 'tab-pilot';
-
-// Older builds stored webpage text verbatim. Scrub before the first projection,
-// including evidence before a compaction boundary. Keep unrelated lines intact.
-function cleanArchive(file: string, manager: SessionManager) {
-  const updates = new Map<string, string>();
-  for (const entry of manager.getEntries()) {
-    if (entry.type !== 'message' && entry.type !== 'custom' && entry.type !== 'compaction') continue;
-    if (entry.type === 'message' && entry.message.role !== 'toolResult') continue;
-    const original = JSON.stringify(entry);
-    if (entry.type === 'message' && entry.message.role === 'toolResult') {
-      for (const part of entry.message.content) {
-        if (part.type === 'text') part.text = cleanToolText(part.text);
-      }
-    } else if (entry.type === 'custom' && entry.customType === eventType) {
-      const event = entry.data as Event;
-      if (event.kind === 'action' && event.action.result)
-        event.action.result = cleanEvidence(event.action.result);
-      else if (event.kind === 'message' && event.message.data)
-        event.message.data = cleanEvidence(event.message.data);
-      else continue;
-    } else if (entry.type === 'compaction') entry.summary = cleanToolText(entry.summary);
-    else continue;
-    const cleaned = JSON.stringify(entry);
-    if (original !== cleaned) updates.set(original, cleaned);
-  }
-  if (!updates.size) return;
-  const before = readFileSync(file, 'utf8');
-  const after = before.split('\n').map((line) => {
-    if (!line) return line;
-    try {
-      return updates.get(line) ?? updates.get(JSON.stringify(JSON.parse(line))) ?? line;
-    } catch {
-      return line; // Pi tolerates incomplete lines after an interruption.
-    }
-  }).join('\n');
-  if (before === after) return;
-  const tmp = file + '.' + randomUUID() + '.tmp';
-  try {
-    writeFileSync(tmp, after, { mode: 0o600, flag: 'wx', flush: true });
-    check(readFileSync(file, 'utf8') === before, '会话正在被修改，请重新打开');
-    renameSync(tmp, file);
-  } finally {
-    rmSync(tmp, { force: true });
-  }
-}
 
 class Journal {
   readonly runs = new Map<string, Run>();
@@ -248,7 +114,6 @@ export class PiHistory {
       check(lstatSync(file, { throwIfNoEntry: false })?.isFile(), '对话不存在');
       const manager = SessionManager.open(file, this.dir);
       check(manager.getSessionId() === id, '对话文件编号不一致');
-      cleanArchive(file, manager);
       journal = new Journal(manager);
       journal.recover();
       for (const run of journal.runs.values()) this.owners.set(run.id, id);
@@ -337,7 +202,17 @@ export class PiHistory {
     }
     const j = this.owner(id);
     const next = j.run({ ...run, ...patch, updatedAt: Date.now() });
-    if (!live(next) && next.detail) j.manager.appendCustomMessageEntry('status', next.detail, false);
+    if (!live(next) && next.detail) {
+      // A completed partial report already carries the pause as a tool result.
+      // Preserve distinct notices, especially uncertainty after a submission.
+      const last = next.status === 'paused'
+        ? j.manager.getEntries().findLast(e => e.type === 'message')?.message
+        : undefined;
+      const recorded = last?.role === 'toolResult' && last.toolName === 'report_partial_result' &&
+        !last.isError && (last.details as { runId?: string } | undefined)?.runId === id &&
+        last.content[0]?.type === 'text' && last.content[0].text === next.detail;
+      if (!recorded) j.manager.appendCustomMessageEntry('status', next.detail, false);
+    }
     return next;
   }
   appendMessage(id: string, message: NewMessage) {
@@ -352,8 +227,8 @@ export class PiHistory {
   finishWithReply(id: string, text: string, patch: Pick<Run, 'status' | 'detail'>, data?: unknown) {
     const j = this.owner(id);
     check(live(this.getRun(id)), '本轮未运行');
-    if (patch.status === 'paused' || patch.detail?.endsWith('执行已暂停'))
-      j.manager.appendCustomMessageEntry('partial', text, false);
+    // Pi already retains the assistant's report_partial_result arguments.
+    // A custom message would repeat that answer as user input on the next turn.
     const reply = j.display({ role: 'assistant', runId: id, text, data });
     this.updateRun(id, patch);
     return reply;

@@ -184,6 +184,16 @@ export async function pageKernel(op: string, marker: string, args: Args, approve
     const state = stateHolder.__tabPilotBrowser;
     if (!state || state.marker !== marker || root.getAttribute(docAttr) !== marker)
       return { ok: false, code: 'stale_document', message: '目标文档已变化，请重新绑定标签页' };
+    if (op === 'renew') {
+      // A Playwright connection can outlive a prompt. Rotate the handles even
+      // when the DOM nodes are unchanged and Pi still has the previous IDs.
+      state.refs.clear();
+      state.areas.clear();
+      state.byNode = new WeakMap();
+      state.areaIds = new WeakMap();
+      state.prepared = undefined;
+      return { ok: true, data: true };
+    }
     if (op === 'edit_status') {
       // Sample in the document, not the service worker: its timers can be
       // throttled between injections. Never repeat the actual insertion.

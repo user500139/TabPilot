@@ -29,7 +29,7 @@ function setup(t, sample, window) {
   return { service, create, root, profile };
 }
 
-test('real Pi SDK tool loop, isolated capabilities, durable history and restart follow-up', async (t) => {
+test('Pi preserves the same observation and image across restart while isolating tools and profiles', async (t) => {
   const requests = [];
   const { service, create, root, profile } = setup(t, async (req) => {
     requests.push(req);
@@ -46,36 +46,48 @@ test('real Pi SDK tool loop, isolated capabilities, durable history and restart 
     requests[0].tools.map((t) => t.name),
     ['dom_observe'],
   );
+  const page = {
+    url: 'https://catalog.invalid/settings',
+    text: 'SSO 配置',
+    controls: [{ ref: 'r-' + 'a'.repeat(24), checked: false, value: '草稿', rect: { x: 8, y: 16, w: 90, h: 24 } }],
+    scrollAreas: [{ target: 's-' + 'b'.repeat(24), top: 2040, max: 3111, height: 887 }],
+  };
+  const text = JSON.stringify({ page });
+  const content = [
+    { type: 'text', text },
+    { type: 'image', mimeType: 'image/png', data: 'aGVsbG8=' },
+  ];
   const answer = await service.request('pi.next', {
     runId,
     active: ['dom_observe', 'dom_click'],
     receipt: {
       id: next.id,
-      text: JSON.stringify({ page: { text: 'SSO 配置', controls: [{ ref: 'live-ref', checked: false }] } }),
+      text,
       image: 'data:image/png;base64,aGVsbG8=',
     },
   });
   assert.equal(answer.text, '已核对');
-  assert.match(JSON.stringify(requests[1].messages), /live-ref/);
+  const receipts = messages => messages.filter(m => m.role === 'toolResult').map(m => m.content);
+  assert.deepEqual(receipts(requests[1].messages), [content]);
   assert.ok(requests[1].tools.some((t) => t.name === 'dom_click'));
   db.finishWithReply(runId, answer.text, { status: 'completed' });
   service.shutdown();
   const file = path.join(root, 'sessions', profile, id + '.jsonl');
   const raw = readFileSync(file, 'utf8');
-  assert.doesNotMatch(raw, /live-ref|aGVsbG8=|test-private-key/);
+  assert.doesNotMatch(raw, /test-private-key/);
   assert.equal(statSync(file).mode & 0o777, 0o600);
   const entries = SessionManager.open(file).getEntries();
-  assert.ok(entries.some((e) => e.type === 'message' && e.message.role === 'toolResult'));
+  assert.deepEqual(receipts(entries.filter(e => e.type === 'message').map(e => e.message)), [content]);
   const other = create();
   assert.equal((await other.history.listConversations())[0].id, id);
   const nextId = other.history.startRun(id, '都只有sso配置吗？').id;
   const reply = await other.request('pi.next', { runId: nextId, options });
   assert.equal(reply.text, '只有 SSO 配置');
   assert.equal(requests.length, 3);
-  const history = JSON.stringify(requests[2].messages);
-  assert.match(history, /SSO 配置/);
-  assert.match(history, /已核对/);
-  assert.doesNotMatch(history, /live-ref|aGVsbG8=/);
+  assert.deepEqual(receipts(requests[2].messages), [content]);
+  assert.deepEqual(other.history.observation(runId, next.id), page);
+  assert.match(JSON.stringify(requests[2].messages), /已核对/);
+  assert.deepEqual(requests[2].tools.map(t => t.name), options.active);
   assert.throws(() => other.history.listMessages('../escape'));
   assert.throws(() => new PiService(root, crypto.randomUUID()).history.listMessages(id));
   other.shutdown();
@@ -107,6 +119,11 @@ test('Pi automatically compacts under context pressure and retains earlier messa
   assert.equal(entries.filter((e) => e.type === 'message' && e.message.role === 'user').length, 3);
   const fresh = create();
   assert.equal(fresh.history.searchHistory(id, 'SSO 0').length, 1);
+  const lastRun = fresh.history.listRuns(id).at(-1);
+  const projection = fresh.history.manager(lastRun.id).buildSessionProjection();
+  const summaries = projection.messages.filter(m => m.role === 'compactionSummary');
+  assert.equal(summaries.length, 1);
+  assert.equal(summaries[0].summary, entries.findLast(e => e.type === 'compaction').summary);
   fresh.shutdown();
 });
 
@@ -120,16 +137,19 @@ test('unknown schemas and unsatisfied required fields cannot execute a browser a
   const runId = db.startRun(db.createConversation().id, '读取').id;
   const answer = await service.request('pi.next', { runId, options });
   assert.equal(answer.type, 'answer');
-  assert.ok(requests[1].messages.some((m) => m.role === 'toolResult' && m.isError));
+  const error = requests[1].messages.find(m => m.role === 'toolResult' && m.isError);
+  assert.ok(error);
+  const saved = SessionManager.open(db.manager(runId).getSessionFile()).buildSessionProjection();
+  assert.deepEqual(saved.messages.find(m => m.role === 'toolResult').content, error.content);
   assert.equal(db.listActions(runId).length, 0);
 });
 
-test('resuming the same live manager drops images and form arguments while keeping the previous result', async (t) => {
+test('Pi keeps the original form arguments and field value in the same session across turns', async (t) => {
   const requests = [];
+  const args = { value: 'draft-42', ref: 'r-deadbeef' };
   const { service } = setup(t, async (req) => {
     requests.push(req);
-    if (requests.length === 1)
-      return { name: 'dom_fill', args: { value: 'secret-draft', ref: 'r-deadbeef' } };
+    if (requests.length === 1) return { name: 'dom_fill', args };
     return { text: '收到' };
   });
   const flags = {
@@ -152,29 +172,55 @@ test('resuming the same live manager drops images and form arguments while keepi
   const { id } = db.createConversation();
   const runId = db.startRun(id, '填写').id;
   const next = await service.request('pi.next', { runId, options: flags });
-  assert.equal(next.args.value, 'secret-draft');
+  assert.deepEqual(next.args, args);
+  const text = JSON.stringify({ summary: '完成填写', data: { observation: { field: { value: args.value } } } });
   const reply = await service.request('pi.next', {
     runId,
     active: flags.active,
-    receipt: {
-      id: next.id,
-      text: JSON.stringify({ summary: '完成填写', data: { observation: { field: { value: 'secret-draft' } } } }),
-      image: 'data:image/png;base64,aGVsbG8=',
-    },
+    receipt: { id: next.id, text },
   });
   db.finishWithReply(runId, reply.text, { status: 'completed' });
-  assert.doesNotMatch(
-    readFileSync(path.join(db.dir, id + '.jsonl'), 'utf8'),
-    /secret-draft|r-deadbeef|aGVsbG8=/,
-  );
+  const saved = SessionManager.open(db.manager(runId).getSessionFile()).buildSessionProjection();
   await service.request('pi.next', { runId: db.startRun(id, '上次呢').id, options });
-  const input = JSON.stringify(requests.at(-1).messages);
-  assert.doesNotMatch(input, /secret-draft|r-deadbeef|aGVsbG8=|tab-pilot-host-|tp-pi-/);
-  assert.match(input, /完成填写/);
+  for (const { messages } of [requests[1], saved, requests[2]]) {
+    const call = messages.find(m => m.role === 'assistant').content.find(p => p.type === 'toolCall');
+    assert.deepEqual(call.arguments, args);
+    const result = messages.find(m => m.role === 'toolResult' && m.toolCallId === call.id);
+    assert.deepEqual(result.content, [{ type: 'text', text }]);
+  }
+  assert.doesNotMatch(JSON.stringify(requests.at(-1).messages), /tab-pilot-host-|tp-pi-/);
   assert.deepEqual(
     requests.at(-1).tools.map((t) => t.name),
     ['dom_observe'],
   );
+});
+
+test('only a matching, accepted partial report ends with a successful tool receipt', async (t) => {
+  const { service } = setup(t, async () => ({ name: 'report_partial_result', id: 'pending', args: { answer: '尚待核实' } }));
+  const flags = {
+    ...options, active: ['report_partial_result'],
+    tools: [{
+      name: 'report_partial_result', description: '报告进度',
+      parameters: { type: 'object', properties: { answer: { type: 'string' } }, required: ['answer'], additionalProperties: false },
+    }],
+  };
+  for (const partialCallId of ['pending', 'other', undefined]) {
+    const db = service.history;
+    const runId = db.startRun(db.createConversation().id, '查一下').id;
+    const event = await service.request('pi.next', { runId, options: flags });
+    assert.equal(event.id, 'pending');
+    await service.request('pi.stop', { runId, partialCallId });
+    const messages = db.manager(runId).buildSessionProjection().messages;
+    const results = messages.filter(m => m.role === 'toolResult');
+    assert.equal(results.length, 1);
+    assert.equal(results[0].toolCallId, event.id);
+    assert.equal(results[0].isError, partialCallId !== event.id);
+    if (partialCallId === event.id) {
+      assert.equal(results[0].content[0].text, '执行已暂停');
+      assert.equal(messages.filter(m => m.role === 'assistant').length, 1);
+    }
+    db.updateRun(runId, { status: partialCallId === event.id ? 'paused' : 'stopped' });
+  }
 });
 
 test('stopping a pending Pi tool never replays it after reopening the session', async (t) => {
@@ -205,7 +251,7 @@ test('stopping a pending Pi tool never replays it after reopening the session', 
   next.shutdown();
 });
 
-test('mask decoded browser receipts before live requests, review, storage and restart', async (t) => {
+test('cleanToolText masks labelled secrets before Pi receives the tool result, including review and restart', async (t) => {
   const requests = [];
   const { service, create } = setup(t, async ({ messages }) => {
     requests.push(JSON.stringify(messages));
@@ -250,7 +296,7 @@ test('mask decoded browser receipts before live requests, review, storage and re
   }
 });
 
-test('opening legacy evidence masks only affected data and preserves IDs, links and interrupted lines', async t => {
+test('opening legacy evidence preserves original messages, links and interrupted lines without rewriting the file', async t => {
   const { service, create } = setup(t, async () => ({ text: '完成' }));
   const db = service.history;
   const { id } = db.createConversation();
@@ -267,17 +313,21 @@ test('opening legacy evidence masks only affected data and preserves IDs, links 
   db.finishWithReply(runId, '已核对', { status: 'completed' });
   service.shutdown();
   const file = path.join(db.dir, id + '.jsonl');
-  const expected = readFileSync(file, 'utf8') + '{"truncated"\n';
+  const fixture = readFileSync(file, 'utf8') + '{"truncated"\n';
   const secret = crypto.randomUUID().replaceAll('-', '');
-  const old = expected.replaceAll('[已隐藏]', secret);
-  assert.notEqual(old, expected);
+  const old = fixture.replaceAll('[已隐藏]', secret);
+  assert.notEqual(old, fixture);
   writeFileSync(file, old);
   for (let i = 0; i < 2; i++) {
     const next = create();
-    next.history.listMessages(id);
-    assert.deepEqual(next.history.observation(runId, 'previous-call'), historicalPage);
-    assert.ok(!JSON.stringify(next.history.manager(runId).buildSessionProjection()).includes(secret));
-    assert.equal(readFileSync(file, 'utf8'), expected);
+    const messages = next.history.listMessages(id);
+    assert.equal(messages.find(m => m.role === 'tool').data.label, '密码：' + secret);
+    assert.deepEqual(next.history.observation(runId, 'previous-call'), {
+      ...historicalPage, text: historicalPage.text.replace('[已隐藏]', secret),
+    });
+    const projection = next.history.manager(runId).buildSessionProjection();
+    assert.ok(JSON.stringify(projection.messages).includes(secret));
+    assert.equal(readFileSync(file, 'utf8'), old);
     assert.equal(statSync(file).mode & 0o777, 0o600);
     next.shutdown();
   }
