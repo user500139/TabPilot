@@ -47,6 +47,7 @@ export function normalizeAction(binding: Binding, name: BrowserTool, args: Args)
     relative = true;
   }
   const coords: Args = { action: relative ? 'cdp_drag' : name, stamp: shot.stamp };
+  if (name === 'cdp_wheel') Object.assign(coords, { deltaX: args.deltaX, deltaY: args.deltaY });
   if (args.externalEffect === true) coords.externalEffect = true;
   if (args.confirmBeforeAction === true) coords.confirmBeforeAction = true;
   for (const k of ['x', 'y', 'endX', 'endY']) {
@@ -63,7 +64,7 @@ export function normalizeAction(binding: Binding, name: BrowserTool, args: Args)
   return coords;
 }
 
-async function captureFrame(binding: Binding, before: Screen) {
+async function captureFrame(binding: Binding, before: Screen, detailed: boolean) {
   type View = {
     pageX: number;
     pageY: number;
@@ -77,16 +78,17 @@ async function captureFrame(binding: Binding, before: Screen) {
     cssVisualViewport: View;
   }>(binding.tabId, 'Page.getLayoutMetrics');
   const zoom = css.zoom || dip.clientWidth / css.clientWidth || 1;
+  const crop = before.crop;
   return command<{ data: string }>(binding.tabId, 'Page.captureScreenshot', {
     format: 'jpeg',
-    quality: 82,
+    quality: detailed ? 96 : 82,
     captureBeyondViewport: true,
     clip: {
-      x: dip.pageX,
-      y: dip.pageY,
-      width: before.width * zoom,
-      height: before.height * zoom,
-      scale: 1,
+      x: dip.pageX + crop.x * zoom,
+      y: dip.pageY + crop.y * zoom,
+      width: crop.w * zoom,
+      height: crop.h * zoom,
+      scale: detailed ? Math.min(2, 2400 / Math.max(crop.w * zoom, crop.h * zoom)) : 1,
     },
   });
 }
@@ -94,15 +96,22 @@ async function captureFrame(binding: Binding, before: Screen) {
 function screenChange(a: Screen, b: Screen) {
   if (a.width !== b.width || a.height !== b.height) return '浏览器视口尺寸变化';
   if (JSON.stringify(a.masks) !== JSON.stringify(b.masks)) return '敏感内容遮罩变化';
-  if (a.geometry !== b.geometry || JSON.stringify(a.crop) !== JSON.stringify(b.crop))
+  if (a.geometry !== b.geometry || JSON.stringify(a.crop) !== JSON.stringify(b.crop) ||
+      JSON.stringify(a.segment) !== JSON.stringify(b.segment))
     return '滚动位置、缩放或控件布局变化';
   if (a.stamp !== b.stamp) return '页面内容或属性变化';
 }
 
 async function captureScreen(
   binding: Binding, cropRef: string | undefined, active: () => void, rawScreenshots: boolean,
+  action: Args,
 ) {
-  const target = { cropRef, allowReadOnly: rawScreenshots };
+  const detailed = action.action === 'cdp_crop';
+  const target = {
+    cropRef, allowReadOnly: rawScreenshots,
+    ...(detailed && { rectangle: { x: action.x, y: action.y, w: action.width, h: action.height } }),
+    ...(action.action === 'cdp_segment' && { segmentTarget: action.target, overlap: action.overlap }),
+  };
   const deadline = performance.now() + 1200;
   let previous = await page<Screen>(binding, 'screen', target);
   let reason;
@@ -114,20 +123,28 @@ async function captureScreen(
     const before = await page<Screen>(binding, 'screen', { ...target, waitForSample: true });
     active();
     const priorChange = screenChange(previous, before);
-    if (priorChange && !rawScreenshots) {
+    // Attaching the debugger can reflow form widgets shortly after the first
+    // sample. Give it one fresh pair of stable frames, even in original mode.
+    if (priorChange && (!rawScreenshots || checks === 0)) {
       reason = priorChange;
       previous = before;
       continue;
     }
     captures++;
-    const raw = await captureFrame(binding, before);
+    const raw = await captureFrame(binding, before, detailed);
     active();
     const after = await page<Screen>(binding, 'screen', target);
     reason = screenChange(before, after);
+    if (rawScreenshots && reason && captures === 1 &&
+        before.geometry !== after.geometry && performance.now() + 70 < deadline) {
+      previous = after;
+      continue;
+    }
     // The capture must still depict the requested viewport or control. A
     // navigation or document replacement fails the page() checks on both sides.
     if (!reason || (rawScreenshots && before.width === after.width && before.height === after.height &&
-        (!cropRef || JSON.stringify(before.crop) === JSON.stringify(after.crop)))) {
+        JSON.stringify(before.crop) === JSON.stringify(after.crop) &&
+        JSON.stringify(before.segment) === JSON.stringify(after.segment))) {
       const readOnlyReason = before.readOnlyReason || after.readOnlyReason || previous.readOnlyReason ||
         reason || priorChange;
       return { before, raw, readOnlyReason };
@@ -139,18 +156,17 @@ async function captureScreen(
 
 export async function makeScreenshot(
   binding: Binding, cropRef: string | undefined, active: () => void, rawScreenshots: boolean,
+  action: Args = {},
 ): Promise<BrowserResult> {
   active();
   revokeSnapshot(binding);
-  const { before, raw, readOnlyReason } = await captureScreen(binding, cropRef, active, rawScreenshots);
+  const { before, raw, readOnlyReason } = await captureScreen(binding, cropRef, active, rawScreenshots, action);
   const bytes = Uint8Array.from(atob(raw.data), (c) => c.charCodeAt(0));
   const bitmap = await createImageBitmap(new Blob([bytes], { type: 'image/jpeg' }));
-  const crop = before.crop,
-    dx = bitmap.width / before.width,
-    dy = bitmap.height / before.height;
-  const w = crop.w * dx,
-    h = crop.h * dy,
-    scale = Math.min(1, 1600 / Math.max(w, h));
+  const crop = before.crop, detailed = action.action === 'cdp_crop';
+  const w = bitmap.width,
+    h = bitmap.height,
+    scale = Math.min(1, (detailed ? 2400 : 1600) / Math.max(w, h));
   const canvas = new OffscreenCanvas(Math.max(1, Math.round(w * scale)), Math.max(1, Math.round(h * scale)));
   const ctx = canvas.getContext('2d');
   if (!ctx) {
@@ -158,7 +174,7 @@ export async function makeScreenshot(
     throw new BrowserActionError('privacy', '无法处理截图');
   }
   try {
-    ctx.drawImage(bitmap, crop.x * dx, crop.y * dy, w, h, 0, 0, canvas.width, canvas.height);
+    ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
   } finally {
     bitmap.close();
   }
@@ -189,7 +205,7 @@ export async function makeScreenshot(
       );
     }
   }
-  const blob = await canvas.convertToBlob({ type: 'image/jpeg', quality: 0.78 });
+  const blob = await canvas.convertToBlob({ type: 'image/jpeg', quality: detailed ? 0.94 : 0.78 });
   const data = new Uint8Array(await blob.arrayBuffer());
   const parts: string[] = [];
   for (let i = 0; i < data.length; i += 16384)
@@ -205,7 +221,8 @@ export async function makeScreenshot(
     imageHeight: canvas.height,
   });
   const controls = readOnlyReason ? [] : before.controls
-    .filter((c) => !cropRef || c.ref === cropRef)
+    .filter(({ ref, rect }) => (!cropRef || ref === cropRef) && rect.x < crop.x + crop.w &&
+      rect.y < crop.y + crop.h && rect.x + rect.w > crop.x && rect.y + rect.h > crop.y)
     .map((c) => ({
       ref: c.ref,
       label: c.label,
@@ -219,6 +236,12 @@ export async function makeScreenshot(
   return {
     summary: readOnlyReason
       ? '截图可供阅读，' + readOnlyReason + '。请勿使用旧坐标，操作时请用 DOM 控件或重新截图。'
+      : before.segment
+      ? '分段截图，实际纵向位置 ' + before.segment.top +
+        (before.segment.atBottom ? '，已到滚动边界' : '，下次从 ' + before.segment.nextTop + ' 继续') +
+        (before.segment.clipped ? '。区域有部分被裁切，请调整外层滚动位置核对遗漏' : '')
+      : detailed
+      ? '高清区域截图，坐标从局部图像左上角起算'
       : cropRef
       ? '当前控件的局部截图，可用 cdp_drag_relative 从手柄拖至目标刻度'
       : '当前视口截图，坐标单位为图像像素',
@@ -229,6 +252,7 @@ export async function makeScreenshot(
       imageWidth: canvas.width,
       imageHeight: canvas.height,
       cropCss: crop,
+      ...(before.segment && { segment: before.segment }),
       controls,
       ...(slider ? { detectedSlider: slider } : {}),
       viewport: { width: before.width, height: before.height },

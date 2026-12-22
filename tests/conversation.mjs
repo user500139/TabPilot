@@ -66,7 +66,7 @@ function installFixture(endpoint) {
           const current = messages.slice(messages.findLastIndex(m => m.role === 'user') + 1)
             .findLast(m => m.role === 'toolResult');
           if (expectRaw !== undefined) await checkScreenshot(current, expectRaw, expectReadOnly);
-          const name = click ? 'dom_click' : tool;
+          const name = tool ?? (click ? 'dom_click' : undefined);
           if (name && !tools.includes(name)) throw Error('Unavailable tool ' + name);
           const page = (click || scrollArea) && JSON.parse(current.content[0].text).page;
           if (click) {
@@ -260,7 +260,7 @@ try {
       <div style="height:260px">组件配置</div><div style="height:220px">SSO 已启用</div>
       <div style="height:80px">短信鉴权已启用</div></main>`;
   });
-  const scroll = { tool: 'dom_scroll', scrollArea: '鉴权', delta: 160, waitForText: [] };
+  const scroll = { tool: 'dom_scroll', axis: 'y', scrollArea: '鉴权', delta: 160, waitForText: [] };
   await send('查一下是否有 SSO', [observe, scroll, { answer: '有 SSO。', expectText: 'SSO 已启用' }]);
   await expectReply('有 SSO。');
   assert.equal(await page.locator('main').evaluate(el => el.scrollTop), 160);
@@ -287,6 +287,64 @@ try {
   assert.equal(recall.tabId, undefined);
   assert.ok(!scrollAudit.actions.some(a => a.runId === recall.id));
   console.log('PASS cross-turn scroll discovery, fresh area target, bottom evidence and history-only recall');
+
+  await panel.getByRole('button', { name: '新对话' }).click();
+  await page.evaluate(() => {
+    document.body.innerHTML = `<form><input aria-label="订单密钥" value="ord-A">
+      <input type="password" value="password-never-send">
+      <input aria-label="Access Token" value="token-never-send">
+      <input readonly placeholder="选择状态"><button>查询</button></form>
+      <div aria-label="订单列表" style="width:285px;overflow:auto">
+        <table style="width:900px;table-layout:fixed">
+          <tr><th>订单密钥</th><th>数量</th><th>明细</th></tr>
+          <tr><td rowspan="3">ord-A</td><td>1</td><td>物料甲</td></tr>
+          <tr><td>2</td><td>物料乙</td></tr><tr><td>3</td><td>物料丙</td></tr>
+          <tr><td rowspan="2">ord-B</td><td>1</td><td>物料丁</td></tr><tr><td>2</td><td>物料戊</td></tr>
+        </table>
+      </div>`;
+    document.querySelector('form').onsubmit = e => e.preventDefault();
+  });
+  await send('找出明细超过两行的订单', [
+    observe, { click: '选择状态', externalEffect: false, expectText: '物料丙' },
+    { click: '查询', externalEffect: false }, { tool: 'dom_scroll', axis: 'x', delta: 1200, scrollArea: '订单列表', waitForText: [] },
+    { answer: 'ord-A 有三行。', expectText: 'ord-A' },
+  ]);
+  await expectReply('ord-A 有三行。');
+  const [orderRead, , , orderMoved] = await worker.evaluate(() => fixture.requests.slice(-4));
+  const orderTable = lastPage(orderRead).page.tables[0];
+  assert.deepEqual(orderTable.columns, ['订单密钥', '数量', '明细']);
+  assert.deepEqual(orderTable.rows.filter(row => row.cells[0] === 'ord-A').map(row => row.cells[2]),
+    ['物料甲', '物料乙', '物料丙']);
+  assert.doesNotMatch(orderMoved.input, /never-send/);
+  const moved = lastPage(orderMoved);
+  assert.equal(moved.data.action.axis, 'x');
+  assert.equal(moved.data.action.atRight, true);
+  assert.equal(moved.progress.outcome, 'progress');
+  assert.deepEqual(moved.page.tables[0].rows, orderTable.rows);
+  console.log('PASS structured order rows, unblocked form with masked credentials and horizontal progress in Pi input');
+
+  await panel.getByRole('button', { name: '新对话' }).click();
+  await page.evaluate(() => {
+    document.body.innerHTML = '<input type=file aria-label="选择文档"><output></output>';
+    document.querySelector('input').onchange = () => { document.querySelector('output').textContent = '文件已选择'; };
+  });
+  await send('上传我选择的附件', [
+    observe, { tool:'dom_upload', click:'选择文档', externalEffect:true },
+    { answer:'网页已接收选择的文件。', expectText:'文件已选择' },
+  ]);
+  const chooser = panel.locator('.approval input[type=file]');
+  await chooser.waitFor();
+  assert.equal(await page.evaluate(() => document.querySelector('input').files.length), 0);
+  await chooser.setInputFiles({name:'local-only-example.txt',mimeType:'text/plain',buffer:Buffer.from('local-bytes-71942')});
+  await panel.getByRole('button',{name:'确认执行'}).click();
+  await expectReply('网页已接收选择的文件。');
+  assert.equal(await page.evaluate(() => document.querySelector('input').files[0].text()),'local-bytes-71942');
+  const uploadAudit = await records();
+  const uploadRun = uploadAudit.runs.find(r => r.input === '上传我选择的附件');
+  const uploadLog = await readFile(path.join(bridge.sessionDir,uploadRun.conversationId+'.jsonl'),'utf8');
+  for (const text of ['local-only-example.txt','local-bytes-71942',Buffer.from('local-bytes-71942').toString('base64')])
+    assert.ok(!uploadLog.includes(text));
+  console.log('PASS user-chosen attachment delivered outside Pi arguments and history with mandatory approval');
 
   await settings.click();
   const alwaysAsk = panel.getByLabel('提交前始终确认');

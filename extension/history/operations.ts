@@ -15,11 +15,15 @@ type Result = {
 
 function operation(action: Action, index: number) {
   const result = action.result as Result | undefined;
-  const args = action.args as { delta?: number; key?: string } | undefined;
+  const args = action.args as { axis?: 'x' | 'y'; delta?: number; key?: string; direction?: string; modifiers?: string; deltaX?: number; deltaY?: number } | undefined;
   return {
     step: index + 1,
     tool: action.tool,
     key: args?.key,
+    ...(args?.modifiers && { modifiers: args.modifiers }),
+    ...(args?.direction && { direction: args.direction }),
+    ...(args?.deltaX !== undefined && { deltaX: args.deltaX, deltaY: args.deltaY }),
+    axis: args?.axis,
     delta: args?.delta,
     target: result?.target?.label?.slice(0, 100) ?? result?.scroll?.label,
     status: action.status,
@@ -62,7 +66,13 @@ export async function readOperations(db: HistoryStore, current: Run, messageId: 
     return { ...header, steps: actions.map((a) => [a.step, a.tool, a.status, a.target, a.observation]) };
   const action = actions[step - 1];
   if (!action) throw new Error('操作步骤不存在');
-  if (!action.observation) return { ...header, action };
+  if (!action.observation) {
+    if (action.status === 'succeeded' && ['dom_scan','dom_read','dom_find'].includes(action.tool)) {
+      const call = (await db.listActions(turn.id))[step - 1]!;
+      return { ...header, action, historicalData: await db.reading(turn.id, call.callId) };
+    }
+    return { ...header, action };
+  }
   const call = (await db.listActions(turn.id))[step - 1]!;
   const page = await db.observation(turn.id, call.callId);
   return { ...header, action, historicalPage: page ?? '此步骤没有可用的网页摘录' };

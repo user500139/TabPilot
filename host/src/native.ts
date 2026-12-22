@@ -32,6 +32,7 @@ async function handle(message: unknown) {
       case 'pi.history':
       case 'pi.next':
       case 'pi.steer':
+      case 'pi.confirmation':
       case 'pi.stop': {
         const key = string(params.profile, 36, 'profile');
         if (profile && profile !== key) throw new HostError('INVALID_PROFILE', '浏览器配置已变化');

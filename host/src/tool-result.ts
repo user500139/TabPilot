@@ -30,7 +30,8 @@ function excerpt(text: string, keep: number) {
 // rules apply to page, read_observation's data and read_operations' historicalPage.
 function renderResult(result: object, keep: number) {
   return JSON.stringify(result, (key, value) => {
-    if (Array.isArray(value) && key !== 'scrollAreas' && value.length > keep) {
+    if (Array.isArray(value) && !['scrollAreas', 'columns', 'columnIndexes', 'cells'].includes(key) &&
+        value.length > keep) {
       const head = Math.ceil(keep / 2), tail = value.length - Math.floor(keep / 2);
       if (key === 'options') return value.filter((item, i) => i < head || i >= tail || item?.selected);
       return [...value.slice(0, head), ...value.slice(tail)];

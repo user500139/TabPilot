@@ -37,9 +37,10 @@ function progressHint(progress?: Progress) {
 }
 
 function scrollSummary(scroll: Scroll) {
+  const direction = scroll.axis === 'x' ? '横向' : '纵向';
   return scroll.moved
-    ? `实际滚动 ${scroll.moved}px（${scroll.before} → ${scroll.after}，最大 ${scroll.max}）`
-    : `未移动（位置 ${scroll.after}，最大 ${scroll.max}），请检查滚动区域和边界`;
+    ? `实际${direction}滚动 ${scroll.moved}px（${scroll.before} → ${scroll.after}，最大 ${scroll.max}）`
+    : `${direction}未移动（位置 ${scroll.after}，最大 ${scroll.max}），请检查滚动区域和边界`;
 }
 
 // Keep only the latest page. Private refreshes inform retry decisions but never
@@ -85,6 +86,12 @@ export class PageObservations {
     const { name, args, round, notices } = call;
     const { result, after, followed } = execution;
     if (after) return this.afterWrite(call, result, after, expected, followed);
+    if (name === 'dom_wait') {
+      const { page, ...status } = result.data as { page: PageObservation; status: string };
+      this.remember(page, notices);
+      const id = ++this.count;
+      return { ...result, data: { ...status, observationId: id }, observation: { id, page } };
+    }
     if (name !== 'dom_observe' && name !== 'cdp_find_clickables') return result;
 
     const page = result.data as PageObservation;
@@ -116,7 +123,7 @@ export class PageObservations {
     this.remember(page, notices);
     const id = ++this.count;
     if (status === 'matched') notices.push('网页出现预期文字 ' + evidence.join(' ').slice(0, 400));
-    const control = name === 'dom_fill' || name === 'dom_select'
+    const control = ['dom_fill', 'dom_select', 'dom_select_options', 'cdp_type'].includes(name)
       ? page.controls.find(item => item.ref === args.ref) : undefined;
     const data = {
       observationId: id,
@@ -134,7 +141,8 @@ export class PageObservations {
       scroll = receipt;
       summary = scrollSummary(scroll);
     } else if (call.permission?.submissionKey) summary = '已派发一次，请根据后续观察判断实际结果。 ' + summary;
-    else if (name === 'dom_fill') summary = result.summary + ' ' + summary;
+    else if (['dom_fill','cdp_type','dom_history','cdp_segment'].includes(name)) summary = result.summary + ' ' + summary;
+    if (['dom_upload','cdp_download','cdp_dialog'].includes(name)) summary = result.summary + '。' + summary;
     if (followed) summary = '已切换到此操作打开的同源新标签页。' + summary;
     if (clickTarget) summary = clickSummary(name, clickTarget, result.receipt) + '。' + summary;
     summary += progressHint(progress);

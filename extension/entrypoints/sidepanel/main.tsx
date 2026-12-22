@@ -76,6 +76,7 @@ function App() {
   const drafts = useRef(new Map<string, string>());
   const [posting, setPosting] = useState(false);
   const [view, setView] = useState<TurnView>();
+  const upload = useRef<HTMLInputElement>(null);
   const { id: active, approval, confirming, stopping, progress } = view ?? {};
   const [error, setError] = useState('');
   const [ready, setReady] = useState(false);
@@ -243,15 +244,21 @@ function App() {
             {active && (
               <div className="live" role="status">
                 {progress}
+                {view?.budget && <div>{view.budget}</div>}
               </div>
             )}
             {approval && (
               <section className="approval">
                 <h2>确认操作</h2>
                 <pre>{approval.preview}</pre>
+                {approval.upload && (
+                  <label>选择上传文件（合计最多 16 MiB）
+                    <input type="file" key={approval.callId} ref={upload} multiple disabled={confirming || stopping} />
+                  </label>
+                )}
                 <div className="actions">
                   <button disabled={confirming || stopping} onClick={() => void turn.confirm(false)}>拒绝</button>
-                  <button className="primary" disabled={confirming || stopping} onClick={() => void turn.confirm(true)}>
+                  <button className="primary" disabled={confirming || stopping} onClick={() => void turn.confirm(true, upload.current?.files)}>
                     确认执行
                   </button>
                 </div>

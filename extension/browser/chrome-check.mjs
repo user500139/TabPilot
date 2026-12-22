@@ -15,9 +15,17 @@ import { checkScrollAreas } from '../../tests/scroll-areas.mjs';
 import { checkDisplayPrivacy } from '../../tests/display-privacy.mjs';
 import { checkCustomControls } from '../../tests/custom-controls.mjs';
 import { checkActionRisk } from '../../tests/action-risk.mjs';
+import { checkListScan } from '../../tests/list-scan.mjs';
+import { checkPagerControls } from '../../tests/pager-controls.mjs';
+import { checkReadingActions } from '../../tests/reading-actions.mjs';
+import { checkStructuredTables } from '../../tests/structured-tables.mjs';
+import { checkRenderedRows } from '../../tests/rendered-rows.mjs';
 import { checkTableActions } from '../../tests/table-actions.mjs';
 import { checkScreenshotStability } from '../../tests/screenshot-stability.mjs';
+import { checkNestedCapture } from '../../tests/nested-capture.mjs';
 import { checkRichText } from '../../tests/rich-text.mjs';
+import { checkInputActions } from '../../tests/input-actions.mjs';
+import { checkNativeActions } from '../../tests/native-actions.mjs';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
 const dir = await mkdtemp(join(tmpdir(), 'tabpilot-chrome-check-'));
@@ -71,7 +79,7 @@ try {
       manifest_version: 3,
       name: 'Tab Pilot adapter checks',
       version: '1.0',
-      permissions: ['debugger', 'scripting', 'tabs', 'webNavigation'],
+      permissions: ['storage', 'debugger', 'scripting', 'tabs', 'webNavigation'],
       host_permissions: ['http://127.0.0.1/*', 'http://localhost/*'],
       background: { service_worker: 'worker.js', type: 'module' },
     }),
@@ -120,6 +128,7 @@ try {
                   undefined,
                   args[4],
                   args[5],
+                  args[6],
                 )
               : await api[func](...args);
           return { data };
@@ -139,12 +148,20 @@ try {
   const execute = (name, args, approval = null) => ok(invoke('execute', binding, name, args, approval));
   const rejected = async (promise, code) => assert.equal((await promise).error, code);
   await checkDisplayPrivacy({ p, binding, invoke, ok });
+  await checkInputActions({ p, binding, invoke, ok, rejected });
+  await checkNativeActions({ p, binding, invoke, ok, rejected });
+  await checkReadingActions({ p, worker, invoke, ok, rejected });
+  await checkStructuredTables({ p, binding, invoke, ok, rejected });
+  await checkRenderedRows({ p, binding, invoke, ok });
+  await checkListScan({ p, worker, binding, invoke, ok });
+  await checkPagerControls({ p, binding, invoke, ok });
   await checkScrollAreas({ p, binding, invoke, ok, rejected });
   await checkRichText({ p, worker, binding, invoke, ok });
   await checkCustomControls({ p, binding, invoke, ok, rejected });
   await checkActionRisk({ p, worker, binding, invoke, ok, rejected });
   await checkTableActions({ p, binding, invoke, ok, rejected });
   await checkScreenshotStability({ worker, page: p });
+  await checkNestedCapture({ worker, page: p });
   const firstObservation = await obs();
   assert.deepEqual(firstObservation.rows, [{ label: '样品 Alpha', value: '￥128', url: url + 'alpha' }]);
   // Hash routes can identify different pages even though public URLs omit fragments.
@@ -159,7 +176,7 @@ try {
   const draft = controls.find((e) => e.label === '草稿').ref,
     submit = controls.find((e) => e.label === '报名').ref;
   assert.ok(!JSON.stringify(await obs()).includes('tabpilot-test-secret'));
-  assert.ok(!controls.some((e) => e.label === '密码'));
+  assert.equal(controls.find(e => e.role === 'password').value, '[已隐藏]');
   await execute('dom_fill', { ref: draft, value: '本次草稿', mode: 'replace' });
   assert.equal(await other.locator('input[name=draft]').inputValue(), '');
   const filter = controls.find((e) => e.label === '筛选').ref;
@@ -493,12 +510,12 @@ try {
   );
   await exerciseDrag(await execute('cdp_screenshot', {}));
   const oldScroll = await execute('cdp_screenshot', {});
-  await execute('dom_scroll', { target: 'document', delta: 150 });
+  await execute('dom_scroll', { axis: 'y', target: 'document', delta: 150 });
   await rejected(
     invoke('prepareAction', binding, 'cdp_click', { snapshot: oldScroll.data.snapshot, x: 20, y: 20 }),
     'needs_observation',
   );
-  await execute('dom_scroll', { target: 'document', delta: 1550 });
+  await execute('dom_scroll', { axis: 'y', target: 'document', delta: 1550 });
   assert.match((await obs()).text, /下方结果行/);
   await rejected(
     invoke('prepareAction', binding, 'dom_navigate', { url: 'https://example.org/' }),

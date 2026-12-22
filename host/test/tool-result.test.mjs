@@ -133,3 +133,16 @@ test('cloned receipts share work without reusing another call’s content or ima
   const other = receipt('不同页面');
   assert.equal(limitToolResult(other, cache), other);
 });
+
+test('large structured tables keep column positions aligned when whole rows are omitted', () => {
+  const columns = Array.from({ length: 60 }, (_, i) => 'column-' + i);
+  const rows = Array.from({ length: 75 }, (_, index) => ({ index, cells: columns.map(c => c + '-' + index) }));
+  const message = receipt(JSON.stringify({ page: { tables: [{ columns, rows }] } }));
+  const limited = limitToolResult(message);
+  const parsed = JSON.parse(limited.content[0].text);
+  assert.ok(resultTokens(limited) <= 10000 && parsed.resultTruncated);
+  const [table] = parsed.page.tables;
+  assert.deepEqual(table.columns, columns);
+  assert.ok(table.rows.length > 0 && table.rows.length < rows.length);
+  for (const row of table.rows) assert.deepEqual(row, rows[row.index]);
+});

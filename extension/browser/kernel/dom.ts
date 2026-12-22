@@ -1,16 +1,17 @@
+import { hidden } from '../../../host/src/shared/mask';
+import { inactiveNext, pagerCandidate, wrapperLabel } from './pager';
 import { isPrivate as protectedField, privateSelector, scanPrivacy } from './privacy';
 import { newHandle, type PageState } from './state';
+import { cellSelector, rowSelector, tableLayouts, tableSelector } from './table-layout';
+import { composedClosest, isElement, pageTree, receivesPointer } from './tree';
 import { viewport, visible } from './viewport';
 
 export const trim = (v: string, n: number) => v.replace(/\s+/g, ' ').trim().slice(0, n);
 export const controlsSelector =
   'a[href],button,select,textarea,input:not([type="hidden"]),[contenteditable]:not([contenteditable="false"]),[role="button"],[role="tab"],[role="link"],[role="checkbox"],[role="slider"],[role="combobox"],[role="textbox"],[role="menuitem"],[role="switch"],[role="radio"],[role="option"],summary,canvas';
 export const disabled = (el: HTMLElement) =>
-  el.matches(':disabled') || Boolean(el.closest('[inert],[aria-disabled="true"]'));
+  el.matches(':disabled') || Boolean(composedClosest(el, '[inert],[aria-disabled="true"]'));
 
-const tableSelector = 'table,[role="grid"],[role="table"]';
-const rowSelector = 'tr,[role="row"]';
-const cellSelector = 'td,th,[role="cell"],[role="gridcell"],[role="rowheader"]';
 function rowKey(row: HTMLElement) {
   return row.getAttribute('data-row-key') ?? row.getAttribute('data-row-id') ??
     row.getAttribute('data-key') ?? row.getAttribute('data-id') ?? row.getAttribute('aria-rowindex');
@@ -22,6 +23,7 @@ function describeRows(
   customControl: (el: HTMLElement) => boolean,
   safe: (text: string) => string,
   observing: boolean,
+  grid: ReturnType<typeof tableLayouts>,
 ) {
   // Only pair a pinned column with an overlapping table inside its own layout
   // container. A row number alone cannot identify a record after sorting.
@@ -58,9 +60,15 @@ function describeRows(
     const source = underlyingRow(row) ?? row;
     const cells: string[] = [];
     const names: string[] = [];
-    for (const field of source.querySelectorAll<HTMLElement>(cellSelector)) {
-      if (field === cell || field.closest(rowSelector) !== source || !inViewport(field) ||
-          !centerReceivesPointer(field) || isPrivate(field) ||
+    const table = source.closest<HTMLElement>(tableSelector);
+    const logical = table && grid(table).rows.get(source);
+    const fields = logical ? new Set(Array.from(logical.cells.values(), c => c.node))
+      : source.querySelectorAll<HTMLElement>(cellSelector);
+    // A reused action button may keep its own text while its identifying
+    // columns are clipped to the left or span multiple physical rows.
+    for (const field of fields) {
+      if (field === cell || !visible(field) ||
+          (inViewport(field) && !centerReceivesPointer(field)) || isPrivate(field) ||
           field.querySelector(privateSelector + ',input,textarea,select,[contenteditable],[aria-hidden="true"]')) continue;
       const text = safe(field.innerText).replace(/\s+/g, ' ').trim();
       if (!text) continue;
@@ -84,34 +92,36 @@ export type PageView = ReturnType<typeof pageView>;
 // guards and their cleanup in the bound document's PageState.
 export function pageView(state: PageState, observing = false) {
   const root = document.documentElement;
-  const els = Array.from(document.querySelectorAll<HTMLElement>(controlsSelector));
+  const tree = pageTree(state);
+  const els = tree.queryAll<HTMLElement>(controlsSelector);
   // A pointer inherited from a parent is not another separate action.
   function customControl(el: HTMLElement) {
-    if (!(el instanceof HTMLElement)) return false;
+    if (!isElement(el, HTMLElement)) return false;
     const explicit = el.hasAttribute('onclick') || el.tabIndex >= 0 || state.listenerNodes.has(el);
     if (!explicit && (getComputedStyle(el).cursor !== 'pointer' ||
         (el.parentElement && getComputedStyle(el.parentElement).cursor === 'pointer'))) return false;
     if (el.matches('html,body,script,style,template,iframe,object,embed,label,form,input,option') ||
-        el.closest(controlsSelector) || el.closest(privateSelector) ||
-        el.querySelector(controlsSelector + ',' + privateSelector)) return false;
+        el.closest(controlsSelector) || el.querySelector(controlsSelector)) return false;
     return !!(el.innerText?.trim() || el.getAttribute('aria-label') || el.title);
   }
   function clickControl(hit: Element): HTMLElement | undefined {
     const native = hit.closest<HTMLElement>(controlsSelector);
     if (native) return native;
     for (let node: Element | null = hit; node; node = node.parentElement)
-      if (node instanceof HTMLElement && customControl(node)) return node;
+      if (isElement(node, HTMLElement) && customControl(node)) return node;
   }
   function fieldLabel(el: HTMLElement): string {
+    if (composedClosest(el, '[data-private],[data-sensitive],[data-1p-ignore]')) return hidden;
     const labels = (el as HTMLInputElement).labels;
+    const scope = el.getRootNode() as Document | ShadowRoot;
     const publicText = (node: Element | null) =>
-      node && !node.closest(privateSelector) && !node.querySelector(privateSelector) ? node.textContent || '' : '';
+      node && !composedClosest(node, privateSelector) && !node.querySelector(privateSelector) ? node.textContent || '' : '';
     return (
       el.getAttribute('aria-label') ||
       (el.getAttribute('aria-labelledby') || '')
         .split(/\s+/)
         .filter(Boolean)
-        .map((id) => publicText(document.getElementById(id))).filter(Boolean)
+        .map((id) => publicText(scope.getElementById(id))).filter(Boolean)
         .join(' ') ||
       (labels?.length
         ? Array.from(labels)
@@ -119,37 +129,55 @@ export function pageView(state: PageState, observing = false) {
             .join(' ')
         : '') ||
       el.getAttribute('placeholder') ||
-      (el instanceof HTMLInputElement && ['button', 'submit', 'reset'].includes(el.type) && el.value) ||
+      (isElement(el, HTMLInputElement) && ['button', 'submit', 'reset'].includes(el.type) && el.value) ||
       el.getAttribute('title') ||
       ((el.matches('button,a,summary') ||
         (el.matches(controlsSelector) && el.matches('[role]:not([role="textbox"]):not([contenteditable])')) ||
-        customControl(el))
+        customControl(el) || inactiveNext(el))
         && !el.querySelector(privateSelector) ? el.innerText : '') ||
+      (el.matches('input[type="image"]') && el.getAttribute('alt')) ||
+      (!el.querySelector(privateSelector) && (el.querySelector('img[alt]')?.getAttribute('alt') ||
+        el.querySelector('svg title')?.textContent)) ||
+      wrapperLabel(el) ||
       el.getAttribute('name') ||
       el.id ||
       el.tagName.toLowerCase()
     );
   }
   const isPrivate = (el: HTMLElement) => protectedField(el, fieldLabel);
-  const privacy = scanPrivacy(els, isPrivate);
+  const grid = tableLayouts();
+  const privacy = scanPrivacy(els, isPrivate, grid, tree);
   const { safe } = privacy;
   const layout = viewport(privacy);
   const { visibleBox } = layout;
   const doc = document.scrollingElement ?? root;
   function scrollLabel(el: HTMLElement) {
+    if (isPrivate(el)) return el.localName;
     return trim(safe(el.getAttribute('aria-label') || el.getAttribute('role') || el.localName), 80);
   }
   function scrollBox(el: HTMLElement) {
-    if (el === doc || el.clientHeight <= 0 || el.scrollHeight <= el.clientHeight ||
-        !/^(auto|scroll|overlay)$/.test(getComputedStyle(el).overflowY) ||
-        el.closest('iframe,object,embed,[contenteditable],textarea,select') || isPrivate(el) || !visible(el)) return;
-    const box = visibleBox(el);
-    if (box && [0.5, 0.15, 0.85].some(f =>
-        el.contains(document.elementFromPoint(box.x + box.w / 2, box.y + box.h * f)))) return box;
+    if (el === doc || el.clientHeight <= 0 || el.clientWidth <= 0) return;
+    const horizontal = el.scrollWidth > el.clientWidth;
+    const vertical = el.scrollHeight > el.clientHeight;
+    if (!horizontal && !vertical) return;
+    const style = getComputedStyle(el);
+    const scrollable = /^(auto|scroll|overlay)$/;
+    const frameRoot = el.ownerDocument !== document && el === el.ownerDocument.scrollingElement;
+    const x = horizontal && (frameRoot || scrollable.test(style.overflowX));
+    const y = vertical && (frameRoot || scrollable.test(style.overflowY));
+    if ((!x && !y) || el.closest('iframe,object,embed,[contenteditable],textarea,select') || !visible(el)) return;
+    const rect = visibleBox(el);
+    if (rect && [0.5, 0.15, 0.85].some(f =>
+        receivesPointer(el, rect.x + rect.w / 2, rect.y + rect.h * f)))
+      return { rect, x, y };
   }
-  const rowContext = describeRows(layout, isPrivate, customControl, safe, observing);
+  const rowContext = describeRows(layout, isPrivate, customControl, safe, observing, grid);
+  function pager(el: HTMLElement, label = fieldLabel(el)) {
+    return pagerCandidate(el, trim(safe(label), 160));
+  }
   function sig(el: HTMLElement) {
     const row = el.closest('tr,[role="row"],li,article,[data-id],[data-key]');
+    const label = fieldLabel(el);
     return JSON.stringify([
       el.tagName,
       el.matches(controlsSelector) ? role(el) : customControl(el),
@@ -157,7 +185,10 @@ export function pageView(state: PageState, observing = false) {
       el.id,
       el.getAttribute('name'),
       el.getAttribute('href'),
-      fieldLabel(el),
+      label,
+      // Keep eligibility in the signature even when only the observation's
+      // projected controls can establish a complete numbered strip.
+      pager(el, label),
       row?.id,
       row?.getAttribute('data-id'),
       row?.getAttribute('data-key'),
@@ -172,7 +203,7 @@ export function pageView(state: PageState, observing = false) {
       { A: 'link', BUTTON: 'button', TEXTAREA: 'textbox', SELECT: 'combobox', CANVAS: 'canvas' }[
         el.tagName
       ] ||
-      (el instanceof HTMLInputElement
+      (isElement(el, HTMLInputElement)
         ? el.type
         : el.isContentEditable
           ? 'textbox'
@@ -190,7 +221,7 @@ export function pageView(state: PageState, observing = false) {
   }
 
   return {
-    state, root, doc, els, ...layout, ...privacy,
-    customControl, clickControl, fieldLabel, isPrivate, scrollBox, scrollLabel, rowContext, sig, role, entryFor,
+    state, root, doc, els, grid, ...tree, ...layout, ...privacy,
+    customControl, clickControl, fieldLabel, isPrivate, scrollBox, scrollLabel, rowContext, sig, role, entryFor, pager,
   };
 }

@@ -5,6 +5,7 @@ import { ToolDispatcher, schemas, errorText } from './tool-dispatcher';
 import { instructions, type Note, type ToolRequest } from './protocol';
 import type { NativeClient } from '../native';
 import type { Preferences } from '../preferences';
+import { budgetStatus, timeoutMessage, type BudgetSnapshot } from '../../host/src/shared/turn-budget';
 
 export type { Binding } from '../browser';
 type Next = ToolRequest | { type: 'answer'; text: string; round: number } | { type: 'paused'; detail: string };
@@ -16,7 +17,8 @@ type Ending =
 
 // One connection between the panel and a Pi prompt, including pauses for consent.
 export class PiTurn {
-  private readonly deadline = Date.now() + 300_000;
+  private budget?: BudgetSnapshot;
+  private budgetNotice?: string;
   private readonly browser: BrowserSession;
   private readonly tools: ToolDispatcher;
   private readonly controller = new AbortController();
@@ -35,7 +37,7 @@ export class PiTurn {
     this.browser = new BrowserSession(record, target, (method, params) => native.request(method, params),
       this.controller.signal, () => this.note({ type: 'target' }), preferences.rawScreenshots);
     this.tools = new ToolDispatcher(record, this.browser, note, !!preferences.reviewActions,
-      () => this.check(), this.finish.bind(this), this.controller.signal);
+      () => this.check(), this.finish.bind(this), this.controller.signal, this.confirmation.bind(this));
   }
   get done() {
     return this.controller.signal.aborted;
@@ -58,9 +60,22 @@ export class PiTurn {
     this.note({ type: 'refresh' });
     return true;
   }
+  private setBudget(budget?: BudgetSnapshot) {
+    this.budget = budget;
+    const detail = budget && budgetStatus(budget);
+    if (this.budgetNotice !== detail) {
+      this.budgetNotice = detail;
+      this.note({ type: 'budget', detail: detail ?? '' });
+    }
+  }
+  private async confirmation(callId: string, waiting: boolean) {
+    const budget = await this.native.request<BudgetSnapshot>('pi.confirmation', { runId: this.record.id, callId, waiting });
+    this.setBudget(waiting ? undefined : budget);
+  }
   private check() {
     if (this.done) throw new Error('本轮已停止');
-    if (Date.now() >= this.deadline) throw new Error('本轮已达到 5 分钟时限');
+    if (this.budget && Date.now() >= this.budget.deadline)
+      throw Object.assign(new Error(timeoutMessage(this.budget.timeLimitMs)), { code: 'TURN_EXPIRED' });
   }
   private finish(status: RunStatus, detail: string, partial?: PartialReply) {
     if (this.tools.outcomes.pending && ['paused', 'failed', 'stopped'].includes(status)) {
@@ -84,9 +99,14 @@ export class PiTurn {
     let error: string | undefined;
     try {
       if (ending.kind === 'answer') {
-        await db.finishWithReply(id, ending.text, this.tools.outcomes.unseen
-          ? { status: 'uncertain', detail: '操作后未取得网页观察，结果待核对。' }
-          : { status: 'completed' });
+        const gap = this.tools.incompleteScan;
+        if (this.tools.outcomes.unseen || (gap && this.tools.outcomes.pending)) {
+          await db.finishWithReply(id, ending.text, { status: 'uncertain', detail: '操作结果待核对。' });
+        } else if (gap) {
+          await db.finishWithReply(id, ending.text, { status: 'paused', detail: gap });
+        } else {
+          await db.finishWithReply(id, ending.text, { status: 'completed' });
+        }
       } else {
         const { status, detail, partial } = ending;
         if (this.started)
@@ -137,9 +157,12 @@ export class PiTurn {
       ...this.additions.splice(0).map(text => this.native.request('pi.steer', { runId, text })),
     ]);
     if (this.done) return;
-    if (choice.type === 'tool') this.check();
     if (choice.type === 'paused') return this.finish('paused', choice.detail);
-    if (choice.type === 'tool') return this.tools.handle(choice, active);
+    if (choice.type === 'tool') {
+      this.setBudget(choice.budget);
+      this.check();
+      return this.tools.handle(choice, active);
+    }
     return this.close({ kind: 'answer', text: choice.text });
   }
 
@@ -154,16 +177,17 @@ export class PiTurn {
     if (this.processing || this.tools.awaiting || this.done) return this.state();
     return this.process('model', () => this.receivePiEvent());
   }
-  async confirm(callId: string, approved: boolean) {
+  async confirm(callId: string, approved: boolean, files?: unknown) {
     if (!this.tools.matches(callId) || this.done || this.processing) throw new Error('确认已失效');
-    return this.process('confirmation', () => this.tools.confirm(callId, approved));
+    return this.process('confirmation', () => this.tools.confirm(callId, approved, files));
   }
   private async process(phase: 'model' | 'confirmation', execute: () => Promise<void>) {
     this.processing = phase;
     try {
       await execute();
     } catch (error) {
-      await this.finish('failed', errorText(error));
+      const expired = (error as { code?: string })?.code === 'TURN_EXPIRED';
+      await this.finish(expired ? 'paused' : 'failed', errorText(error));
     } finally {
       this.processing = undefined;
     }

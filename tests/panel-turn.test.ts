@@ -66,3 +66,17 @@ it('reports a finalization failure before discarding the active turn', async () 
   expect(error.mock.calls).toEqual([[''], ['写入中断']]);
   expect(turn.id).toBeUndefined();
 });
+
+it('only attaches files selected in a matching upload confirmation', async () => {
+  const { turn, client, error, decision } = panel();
+  turn.receive({type:'confirmation', runId:'first', callId:'upload', preview:'选择文件', upload:true});
+  await turn.confirm(true);
+  expect(error).toHaveBeenLastCalledWith('请先选择要上传的文件');
+  expect(client.call).toHaveBeenCalledTimes(1);
+  decision.resolve({done:true});
+  await turn.confirm(true, [new File(['content'],'example.txt',{type:'text/plain'})] as unknown as FileList);
+  expect(client.call).toHaveBeenLastCalledWith('confirm', {
+    runId:'first', callId:'upload', approved:true,
+    files:[{name:'example.txt',type:'text/plain',data:btoa('content')}],
+  });
+});

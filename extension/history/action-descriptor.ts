@@ -18,8 +18,13 @@ export async function actionDescriptor(args: unknown): Promise<Record<string, st
   const descriptor: Record<string, string | number> = {
     fingerprint: await fingerprint(canonicalJson(args) ?? 'null'),
   };
-  if (typeof source.key === 'string' && Object.hasOwn(keyCodes, source.key)) descriptor.key = source.key;
-  for (const key of ['x', 'y', 'endX', 'endY', 'delta']) {
+  if (typeof source.key === 'string' && (Object.hasOwn(keyCodes, source.key) ||
+      (Array.isArray(source.modifiers) && /^[ABIUYZ]$/.test(source.key)))) descriptor.key = source.key;
+  if (source.axis === 'x' || source.axis === 'y') descriptor.axis = source.axis;
+  if (['back','forward','reload','return'].includes(String(source.direction))) descriptor.direction = String(source.direction);
+  if (Array.isArray(source.modifiers) && source.modifiers.every(m => ['Meta','Alt','Shift','Control'].includes(m)))
+    descriptor.modifiers = source.modifiers.join('+');
+  for (const key of ['x', 'y', 'endX', 'endY', 'delta', 'deltaX', 'deltaY', 'offset', 'start', 'end', 'top', 'overlap']) {
     const coordinate = source[key];
     if (typeof coordinate === 'number' && Number.isFinite(coordinate)) descriptor[key] = coordinate;
   }

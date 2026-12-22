@@ -12,6 +12,7 @@ import type {
   NewMessage,
 } from './history-types.js';
 import { Journal, check, live, sent, unresolved } from './journal.js';
+import { publicRoute } from './shared/mask.js';
 import { isSensitiveUrl } from './redaction.js';
 
 const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
@@ -254,7 +255,7 @@ export class PiHistory {
     const run = journal.runs.get(id);
     if (run?.status !== 'running' || !run.siteKey || run.tabId === undefined) return false;
     const url = typeof raw === 'string' && URL.parse(raw);
-    if (!url || !/^https?:$/.test(url.protocol) || url.href !== raw || url.hash || isSensitiveUrl(url))
+    if (!url || !/^https?:$/.test(url.protocol) || url.href !== raw || (url.hash && !publicRoute(url.hash)) || isSensitiveUrl(url))
       return false;
     if (createHash('sha256').update(url.origin).digest('hex') !== run.siteKey) return false;
 
@@ -279,6 +280,26 @@ export class PiHistory {
     return false;
   }
   observation(id: string, callId: string) {
+    const receipt = this.receipt(id, callId);
+    if (receipt) return recordedPage(receipt);
+  }
+
+  // A batch is evidence, not a page snapshot or authority for a later URL.
+  reading(id: string, callId: string) {
+    const action = this.owner(id).findAction(id, callId);
+    if (action?.status !== 'succeeded' || !['dom_scan','dom_read','dom_find'].includes(action.tool)) return;
+    const receipt = this.receipt(id, callId);
+    if (receipt?.role !== 'toolResult' || receipt.toolName !== action.tool || receipt.isError) return;
+    const part = receipt.content[0];
+    if (part?.type !== 'text') return;
+    try {
+      return JSON.parse(part.text)?.data;
+    } catch {
+      return;
+    }
+  }
+
+  private receipt(id: string, callId: string) {
     const entry = this.owner(id)
       .manager.getEntries()
       .findLast(
@@ -288,7 +309,7 @@ export class PiHistory {
           e.message.toolCallId === callId &&
           (e.message.details as { runId?: string } | undefined)?.runId === id,
       );
-    if (entry?.type === 'message') return recordedPage(entry.message);
+    if (entry?.type === 'message') return entry.message;
   }
 }
 

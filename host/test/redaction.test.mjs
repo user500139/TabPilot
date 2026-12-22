@@ -24,3 +24,17 @@ test('standalone masks cannot expose the rest of a later labelled secret', () =>
   const result = JSON.parse(cleanToolText(JSON.stringify({ title: secret, text: '密码：' + secret })));
   assert.deepEqual(result, { title: '[已隐藏]', text: '密码：[已隐藏]' });
 });
+
+test('business labels survive the host boundary while explicit credentials and their copies stay masked', () => {
+  const input = {
+    text: '商品密钥\n商品名称\n订阅密钥：order-775\nAPI 密钥：private-item\n访问令牌：private-token',
+    columns: ['商品密钥', '商品名称'],
+    cells: ['order-775', '零件', 'private-item', 'private-token'],
+    secretary: 'office-17',
+  };
+  const result = JSON.parse(cleanToolText(JSON.stringify(input)));
+  assert.deepEqual(result.columns, input.columns);
+  assert.equal(result.text, '商品密钥\n商品名称\n订阅密钥：order-775\nAPI 密钥：[已隐藏]\n访问令牌：[已隐藏]');
+  assert.deepEqual(result.cells, ['order-775', '零件', '[已隐藏]', '[已隐藏]']);
+  assert.equal(result.secretary, 'office-17');
+});

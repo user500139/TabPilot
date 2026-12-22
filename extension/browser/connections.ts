@@ -100,8 +100,9 @@ export async function withDebugger<T>(
   hostRpc: HostRpc,
   retain: boolean,
   fn: () => Promise<T>,
+  preserveBridge = false,
 ): Promise<T> {
-  await releasePlaywright(binding, hostRpc);
+  if (!preserveBridge) await releasePlaywright(binding, hostRpc);
   if (!monitoringDetach) {
     chrome.debugger.onDetach.addListener((target) => {
       if (target.tabId !== undefined) debuggerOwners.delete(target.tabId);
@@ -114,6 +115,8 @@ export async function withDebugger<T>(
     try {
       await chrome.debugger.attach({ tabId: binding.tabId }, '1.3');
     } catch {
+      if (preserveBridge && hasPlaywright(binding))
+        throw new BrowserActionError('needs_observation', '此浏览器无法同时接入截图调试器，已保留 Playwright 连接，请用 DOM 或 Playwright 继续');
       throw new BrowserActionError(
         'unavailable',
         'CDP 无法连接当前标签页，请检查调试窗口或其他执行器是否占用',

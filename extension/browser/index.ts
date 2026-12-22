@@ -1,3 +1,5 @@
+import { moveHistory } from './navigation';
+import { waitForPage } from './write-observation';
 import { unknownResult, type BrowserResult } from './action';
 import {
   command, detachDebugger, hasPlaywright, releasePlaywright, withDebugger, type HostRpc,
@@ -5,6 +7,7 @@ import {
 import { BrowserActionError, observe, page, type Binding } from './document';
 import { fillEditor, navigate } from './dom';
 import { executeInput, executePlaywright } from './input';
+import { activateNative } from './native-action';
 import type { ClickTarget, PageObservation } from './page';
 import { makeScreenshot, normalizeAction, refreshSlider, revokeSnapshot } from './screenshots';
 import { checkArgs, type Args } from './tools';
@@ -88,6 +91,7 @@ export async function executeAction(
   signal?: AbortSignal,
   expectedRef?: string,
   rawScreenshots = true,
+  attachments?: import('./upload').Attachment[],
 ): Promise<BrowserResult> {
   const active = () => {
     if (signal?.aborted) throw new BrowserActionError('cancelled', '任务已停止');
@@ -97,6 +101,7 @@ export async function executeAction(
   const action = normalizeAction(binding, name, args);
   const confirmed = approval ?? null;
 
+  if (name === 'dom_scan') throw new Error('列表扫描需要经过会话级逐步校验');
   if (name === 'pw_read' || name === 'pw_wait' || name === 'pw_click')
     return executePlaywright(binding, name, action, hostRpc, confirmed, active);
 
@@ -107,9 +112,23 @@ export async function executeAction(
   switch (name) {
     case 'dom_observe':
       return { summary: '已观察当前文档', data: await observe(binding) };
+    case 'dom_history': return moveHistory(binding, String(action.direction), hostRpc, active);
     case 'dom_navigate':
       return navigate(binding, String(action.url), active);
+    case 'dom_read':
+    case 'dom_find':
+      return { summary: name === 'dom_read' ? '已按范围读取' : '已搜索当前文档', data: await page(binding, 'execute', action, confirmed) };
+    case 'dom_wait':
+      return waitForPage(action, () => observe(binding), active);
+    case 'dom_upload': {
+      if (!confirmed || !attachments) throw new BrowserActionError('permission', '缺少本次确认时选择的文件');
+      const data = await page(binding, 'execute', { ...action, attachments }, confirmed);
+      return { summary: '已把所选文件交给网页，请核对上传结果', data };
+    }
+    case 'dom_select_options':
+    case 'dom_reveal':
     case 'dom_fill':
+    case 'dom_selection':
     case 'dom_select':
     case 'dom_scroll':
     case 'dom_click':
@@ -124,19 +143,37 @@ export async function executeAction(
           throw unknownResult();
         throw error;
       }
+    case 'cdp_dialog':
+    case 'cdp_download':
+      return withDebugger(binding, hostRpc, false, () => activateNative(binding, action, confirmed, active));
     case 'cdp_find_clickables':
       if (hasPlaywright(binding))
         throw new BrowserActionError('needs_observation', '当前已连接 Playwright，请使用已有控件');
       return withDebugger(binding, hostRpc, false, () => findClickables(binding, active));
+    case 'cdp_crop':
+    case 'cdp_segment':
     case 'cdp_inspect_control':
     case 'cdp_screenshot': {
       const crop = name === 'cdp_inspect_control' ? String(action.ref) : undefined;
-      return withDebugger(binding, hostRpc, true, () => makeScreenshot(binding, crop, active, rawScreenshots));
+      return withDebugger(binding, hostRpc, true, async () => {
+        active();
+        if (name === 'cdp_segment') {
+          revokeSnapshot(binding);
+          await page(binding, 'execute', action, confirmed);
+        }
+        return makeScreenshot(binding, crop, active, rawScreenshots, action);
+      }, true);
     }
     case 'cdp_move_slider':
     case 'cdp_drag':
     case 'cdp_drag_relative':
     case 'cdp_click':
+    case 'cdp_double_click':
+    case 'cdp_right_click':
+    case 'cdp_hover':
+    case 'cdp_wheel':
+    case 'cdp_shortcut':
+    case 'cdp_type':
     case 'cdp_key':
       return withDebugger(binding, hostRpc, false, async () => {
         active();

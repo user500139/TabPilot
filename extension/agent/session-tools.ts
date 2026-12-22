@@ -27,6 +27,7 @@ async function verifyList(raw: unknown, { run, current, check }: Context) {
     const evidence = [
       page.text, page.title, page.url,
       ...(page.controls ?? []).flatMap(c => [c.label, c.rowHint, c.href]),
+      ...(page.tables ?? []).flatMap(t => [...t.columns, ...t.rows.flatMap(row => row.cells)]),
       ...(page.rows ?? []).flatMap(row => [row.label, row.value, row.url]),
     ];
     for (const field of missing) if (evidence.some(text => text?.includes(field))) missing.delete(field);

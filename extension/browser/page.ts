@@ -1,12 +1,22 @@
 import type { Args } from './tools';
 
+export function isFilterRole(role: string) {
+  return ['search', 'searchbox', 'combobox', 'textbox', 'text', 'checkbox', 'radio'].includes(role);
+}
+
 export interface Control {
   ref: string;
   role: string;
   label: string;
   rowHint?: string;
   disabled: boolean;
+  // 1-based among fields with the same role and label in document order,
+  // independent of viewport clipping and ephemeral action refs.
+  fieldIndex?: number;
+  pager?: { page?: number };
   blocked?: boolean;
+  focused?: boolean;
+  selection?: { start: number; end: number };
   checked?: boolean | 'mixed';
   pressed?: boolean | 'mixed';
   selected?: boolean;
@@ -15,11 +25,18 @@ export interface Control {
   richText?: boolean;
   protectedTail?: boolean;
   href?: string;
-  options?: { value: string; label: string; selected?: boolean }[];
+  options?: { value: string; label: string; selected?: boolean; disabled?: boolean }[];
+  multiple?: boolean;
+  optionCount?: number;
+  valueLength?: number;
+  truncated?: boolean;
 }
 export interface ScrollArea {
   target: string;
   label: string;
+  left: number;
+  maxLeft: number;
+  width: number;
   top: number;
   max: number;
   height: number;
@@ -34,17 +51,56 @@ export interface ScrollReceipt {
   after: number;
   moved: number;
   max: number;
-  atTop: boolean;
-  atBottom: boolean;
+  axis: 'x' | 'y';
+  atTop?: boolean;
+  atBottom?: boolean;
+  atLeft?: boolean;
+  atRight?: boolean;
+}
+export interface TableObservation {
+  label?: string;
+  scrollTarget?: string;
+  verticalTarget?: string;
+  kind?: 'list';
+  coverage?: {
+    scope: 'rendered' | 'window';
+    renderedRows: number;
+    first?: number;
+    last?: number;
+    indexed: boolean;
+    headers: number;
+    // Bounds of a stable, normally laid-out HTML table, not a declared total.
+    domRange?: { first: number; last: number; revision: string };
+    splitHeader?: boolean;
+    missingHeaders?: boolean;
+    missingColumns?: boolean;
+    busy?: boolean;
+  };
+  columns: string[];
+  columnIndexes?: number[];
+  rowCount?: number;
+  columnCount?: number;
+  rows: { index: number; cells: (string | null)[]; refs?: string[] }[];
+  spans?: { row: number; column: number; rowSpan: number; colSpan: number }[];
+  truncated: boolean;
 }
 export interface PageObservation {
+  tables?: TableObservation[];
+  // A unique numbered pager may be outside the viewport. Its position is
+  // observable, but only a visible control can have an actionable ref.
+  pagination?: { page: number; firstRef?: string };
   scrollAreas?: ScrollArea[];
   pageVisit?: number;
   scrollY?: number;
+  scrollX?: number;
   origin: string;
   url: string;
   title: string;
   text: string;
+  textTruncated?: boolean;
+  controlsTruncated?: boolean;
+  dialogCount?: number;
+  busy?: boolean;
   controls: Control[];
   rows?: { label: string; value: string; url: string }[];
   viewport: { width: number; height: number };
@@ -71,6 +127,8 @@ export interface Box {
 }
 export interface Screen {
   stamp: string;
+  segment?: { target: string; top: number; max: number; atBottom: boolean; height: number;
+    overlap: number; nextTop: number | null; clipped: boolean };
   readOnlyReason?: string;
   geometry: string;
   width: number;
@@ -90,7 +148,7 @@ export type KernelReply = { ok: true; data: unknown } | { ok: false; code: strin
 export type KernelOperation =
   | 'bind' | 'renew' | 'revision' | 'probe_revision' | 'observe' | 'screen'
   | 'prepare' | 'check' | 'execute' | 'focus'
-  | 'begin_edit' | 'edit_status' | 'end_edit'
+  | 'begin_edit' | 'edit_status' | 'type_progress' | 'end_edit'
   | 'arm_click' | 'read_click' | 'arm_gate' | 'clear_gate' | 'revoke_gate';
 
 export type KernelWorld = typeof globalThis & { __tabPilotKernelV1?: typeof pageKernel };

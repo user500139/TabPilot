@@ -23,6 +23,7 @@ it('keeps different states under identical text through Pi recall, review and re
       { label: '范围', options: [{ label: '选项', value: 'private-key', selected: true }] },
     ],
     rows: [{ label: '第一行', value: '¥123', url: binding.origin + '/detail' }],
+    tables: [{ columns: ['分类', '名称'], rows: [{ index: 2, cells: ['应用', '服务甲'] }], truncated: false }],
     scrollAreas: [{ target: 'live-area', label: '明细', top: 40, max: 100, height: 60, rect: { x: 10 } }],
   });
   execute.mockResolvedValueOnce({ data: page(true), summary: '读取一次' })

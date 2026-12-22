@@ -1,25 +1,111 @@
-import type { Control, PageObservation, ScrollArea, ScrollReceipt } from '../page';
+import { isFilterRole, type Control, type PageObservation, type ScrollArea, type ScrollReceipt } from '../page';
 import type { Args } from '../tools';
-import { disabled, trim, type PageView } from './dom';
+import { controlsSelector, disabled, trim, type PageView } from './dom';
 import { isEditor, protectedTail, readValue } from './edit';
-import { privateSelector } from './privacy';
+import { hidden } from '../../../host/src/shared/mask';
+import { textNodes } from './reading';
+import { rememberOption } from './fields';
+import { activeElement, isElement } from './tree';
 import { fail, newHandle, nodeLimit, refAttr, stateHolder, type RefEntry } from './state';
-import { maxScroll } from './viewport';
+import { collectTables } from './tables';
+import { numberedNext, pageLabel, recognizePagination } from '../pagination';
+import { firstPageTarget, inactiveNext, pagerSelector } from './pager';
+import { horizontalScroll, maxScroll, visible } from './viewport';
+import { selectionOffsets } from './selection';
+
+function fieldOrdinals({ els, safe, role, fieldLabel }: PageView) {
+  const counts = new Map<string, number>();
+  const indexes = new Map<HTMLElement, number>();
+  for (const el of els) {
+    const type = role(el);
+    if (!isFilterRole(type)) continue;
+    const key = JSON.stringify([type, trim(safe(fieldLabel(el)), 160)]);
+    const index = (counts.get(key) ?? 0) + 1;
+    counts.set(key, index);
+    indexes.set(el, index);
+  }
+  return indexes;
+}
+
+type Candidates = Map<HTMLElement, NonNullable<ReturnType<PageView['pager']>>>;
+
+// The capture prioritizes native controls and preferred refs. Reconstruct
+// document order before checking a sequence, without changing model refs.
+function observePagination(
+  nodes: HTMLElement[], controls: Control[], refs: Map<string, RefEntry>,
+  candidates: Candidates, verified: HTMLElement[], truncated: boolean,
+): PageObservation['pagination'] {
+  if (!candidates.size || verified.length > 1) return;
+  const page = verified.length ? candidates.get(verified[0]!)?.page : undefined;
+  const known = page ? { page } : undefined;
+  if (truncated || page === 1 || (verified.length && (!page || !controls.some(c => c.pager)))) return known;
+  const items = new Map(controls.map(c => [refs.get(c.ref)!.node, c]));
+  const ordered: Control[] = [];
+  for (const node of nodes) {
+    const item = items.get(node);
+    if (item) ordered.push(item);
+  }
+  const observation: Pick<PageObservation, 'url' | 'controls' | 'pagination'> = {
+    url: location.href, controls: ordered, pagination: known,
+  };
+  function eligible(control: Control, members: Control[]) {
+    const el = refs.get(control.ref)!.node;
+    // A parent URL cannot establish the page position of an embedded document.
+    if (el.ownerDocument !== document) return;
+    const strip = members.map(c => refs.get(c.ref)!.node);
+    let group = el.parentElement;
+    for (let depth = 0; group && depth < 6; depth++, group = group.parentElement) {
+      if (group.matches('html,body,form,table,[role=form],[role=grid]')) break;
+      const scope = group;
+      if (!strip.every(item => scope.contains(item))) continue;
+      if (scope.querySelector('form,table,[aria-current=step],[role=tablist],[role=progressbar]')) return;
+      return candidates.get(el);
+    }
+  }
+  if (!verified.length) recognizePagination(observation, eligible);
+  const pagination = observation.pagination;
+  if (!pagination || pagination.page === 1) return pagination;
+  const strip = numberedNext(observation);
+  if (!strip?.control.pager || !eligible(strip.control, strip.members)) return pagination;
+  const first = strip.members.find(c => pageLabel(c.label.trim()) === 1);
+  if (first && !first.blocked && !first.disabled && firstPageTarget(refs.get(first.ref)!.node))
+    pagination.firstRef = first.ref;
+  return pagination;
+}
 
 function collectControls(view: PageView) {
   const {
-    root, state, doc, els, width, height, safe, role, fieldLabel, rowContext, centerReceivesPointer, publicUrl,
+    state, doc, els, width, height, safe, role, fieldLabel, rowContext, centerReceivesPointer, publicUrl,
     inViewport, customControl, isPrivate, scrollBox, scrollLabel, entryFor,
   } = view;
   // Bound option lists at capture, so a dense form cannot crowd out the page.
   let optionBudget = 12000;
+  const focused = activeElement();
+  const ordinals = fieldOrdinals(view);
+  const pagers: Candidates = new Map();
+  function inspectPager(el: HTMLElement) {
+    const pager = view.pager(el);
+    if (!pager || !visible(el)) return;
+    pagers.set(el, pager);
+    return pager;
+  }
+
   function control(el: HTMLElement, ref: string): Control {
+    const label = safe(fieldLabel(el)).replace(/\s+/g, ' ').trim();
     const item: Control = {
       ref,
       role: safe(role(el)),
-      label: trim(safe(fieldLabel(el)), 160),
+      label: label.slice(0, 160),
+      ...(label.length > 160 && { truncated: true }),
       disabled: disabled(el),
     };
+    if (ordinals.has(el)) item.fieldIndex = ordinals.get(el);
+    const pager = pagers.get(el);
+    if (pager) {
+      if (pager.verified) item.pager = { page: pager.page };
+      item.disabled ||= pager.disabled;
+      if (!el.matches(controlsSelector)) item.role = 'clickable';
+    }
     const hint = rowContext(el)?.hint;
     if (hint) item.rowHint = hint;
     for (const state of ['checked', 'pressed'] as const) {
@@ -27,28 +113,48 @@ function collectControls(view: PageView) {
       if (value === 'true' || value === 'false' || value === 'mixed')
         item[state] = value === 'mixed' ? value : value === 'true';
     }
-    if (el instanceof HTMLInputElement && (el.type === 'checkbox' || el.type === 'radio'))
+    if (isElement(el, HTMLInputElement) && (el.type === 'checkbox' || el.type === 'radio'))
       item.checked = el.type === 'checkbox' && el.indeterminate ? 'mixed' : el.checked;
     if (el.hasAttribute('aria-selected')) item.selected = el.getAttribute('aria-selected') === 'true';
     if (el.hasAttribute('aria-expanded')) item.expanded = el.getAttribute('aria-expanded') === 'true';
     if (!centerReceivesPointer(el)) item.blocked = true;
     const val = readValue(el);
+    if (focused === el) item.focused = true;
+    if (isPrivate(el)) {
+      if (val !== undefined) item.value = hidden;
+      return item;
+    }
+    if (item.focused && val !== undefined && safe(val) === val) item.selection = selectionOffsets(el);
     if (isEditor(el)) {
       item.richText = true;
       if (protectedTail(el)) item.protectedTail = true;
-      item.value = safe(val ?? '').slice(0, 320);
-    } else if (val !== undefined) item.value = trim(safe(val), 320);
-    if (el instanceof HTMLAnchorElement && el.hasAttribute('href')) item.href = publicUrl(el.href);
-    if (el instanceof HTMLSelectElement) {
+    }
+    if (val !== undefined) {
+      const full = safe(val);
+      item.value = full.slice(0, 320);
+      if (full.length > 320) {
+        item.valueLength = full.length;
+        item.truncated = true;
+      }
+    }
+    if (isElement(el, HTMLAnchorElement) && el.hasAttribute('href')) item.href = publicUrl(el.href);
+    if (isElement(el, HTMLSelectElement)) {
       // A selection outside the first 40 options is still visible in the collapsed control.
       item.options = [];
+      item.multiple = el.multiple;
+      item.optionCount = el.options.length;
+      const entry = entryFor(el);
+      entry.options = new Map();
       const selected = Array.from(el.selectedOptions).slice(0, 40);
       const options = new Set([...Array.from(el.options).slice(0, 40), ...selected]);
       for (const o of options) {
         if (!o.selected && optionBudget <= 0) continue;
-        const value = trim(safe(o.value), 120), label = trim(safe(o.text), 120);
+        rememberOption(entry, o);
+        const v = safe(o.value), l = safe(o.label);
+        const value = trim(v, 120), label = trim(l, 120);
+        if (v.length > 120 || l.length > 120) item.truncated = true;
         optionBudget -= value.length + label.length + 30;
-        item.options.push({ value, label, ...(o.selected && { selected: true }) });
+        item.options.push({ value, label, ...(disabled(o) && { disabled: true }), ...(o.selected && { selected: true }) });
       }
     }
     return item;
@@ -56,20 +162,26 @@ function collectControls(view: PageView) {
 
   const controls: Control[] = [],
     next = new Map<string, RefEntry>();
-  let truncated = false;
+  let truncated = false, controlsTruncated = false;
   const areas = new Map<string, HTMLElement>();
   const areaByNode = new Map<HTMLElement, ScrollArea>();
   const scrollAreas: ScrollArea[] = [{
-    target: 'document', label: '整页', top: scrollY, max: maxScroll(doc), height: doc.clientHeight,
+    target: 'document', label: '整页', ...horizontalScroll(doc), top: scrollY, max: maxScroll(doc), height: doc.clientHeight,
     rect: { x: 0, y: 0, w: width, h: height },
   }];
-  // Native controls have priority. Bound the extra work on dense, virtualized pages.
-  const candidates = [...els];
-  const nodes = (document.body || root).getElementsByTagName('*');
+  // Inspect pagination before viewport clipping, but never assign a handle
+  // to an offscreen control. Retain the visible pager on dense pages.
+  for (const el of els) if (isElement(el, HTMLElement) && el.matches(pagerSelector)) inspectPager(el);
+  const custom: HTMLElement[] = [];
+  const nodes = view.queryAll<HTMLElement>('*');
   for (let i = 0; i < Math.min(nodes.length, nodeLimit); i++) {
     const el = nodes[i];
-    if (!(el instanceof HTMLElement)) continue;
-    if (customControl(el) && inViewport(el) && centerReceivesPointer(el)) candidates.push(el);
+    if (!isElement(el, HTMLElement)) continue;
+    const interactive = customControl(el);
+    if (interactive || (!el.matches(controlsSelector) && inactiveNext(el))) {
+      const pager = inspectPager(el);
+      if (inViewport(el) && (pager?.disabled || (interactive && centerReceivesPointer(el)))) custom.push(el);
+    }
     const box = scrollBox(el);
     if (!box) continue;
     if (areas.size >= 20) { truncated = true; continue; }
@@ -79,35 +191,43 @@ function collectControls(view: PageView) {
       state.areaIds.set(el, target);
     }
     const area: ScrollArea = {
-      target, label: scrollLabel(el),
-      top: el.scrollTop, max: maxScroll(el), height: el.clientHeight, rect: box,
+      target, label: scrollLabel(el), rect: box.rect,
+      ...(box.x ? horizontalScroll(el) : { left: 0, maxLeft: 0, width: el.clientWidth }),
+      top: box.y ? el.scrollTop : 0, max: box.y ? maxScroll(el) : 0, height: el.clientHeight,
     };
     areas.set(target, el);
     areaByNode.set(el, area);
     scrollAreas.push(area);
   }
-  if (nodes.length > nodeLimit) truncated = true;
-  for (const el of candidates) {
-    if (!inViewport(el) || isPrivate(el)) continue;
+  if (nodes.length > nodeLimit) controlsTruncated = truncated = true;
+  const verified = [...pagers.keys()].filter(el => pagers.get(el)!.verified);
+  const candidates = [...verified, ...els, ...custom];
+  const preferred = state.preferred;
+  if (preferred && preferred.isConnected && view.inViewport(preferred) && view.roots.includes(preferred.getRootNode() as Document | ShadowRoot))
+    candidates.unshift(preferred);
+  else state.preferred = undefined;
+  for (const el of new Set(candidates)) {
+    if (!inViewport(el)) continue;
     if (controls.length >= 110) {
-      truncated = true;
+      controlsTruncated = truncated = true;
       break;
     }
     const entry = entryFor(el);
     if (el.getAttribute(refAttr) !== entry.ref) el.setAttribute(refAttr, entry.ref);
     next.set(entry.ref, entry);
     const item = control(el, entry.ref);
-    if (el instanceof HTMLSelectElement && el.options.length > (item.options?.length ?? 0)) truncated = true;
+    if (isElement(el, HTMLSelectElement) && el.options.length > (item.options?.length ?? 0)) item.truncated = true;
+    if (item.truncated) truncated = true;
     controls.push(item);
   }
   // Keep the pre-edit snapshot in the isolated world only, after assigning child refs.
   for (const entry of next.values())
     if (isEditor(entry.node)) entry.editorHtml = entry.node.innerHTML;
-  return { controls, next, areas, scrollAreas, areaByNode, truncated };
+  const pagination = observePagination(nodes, controls, next, pagers, verified, controlsTruncated);
+  return { controls, next, areas, scrollAreas, areaByNode, truncated, controlsTruncated, pagination };
 }
 
 function collectText(view: PageView, { controls, next, areaByNode }: ReturnType<typeof collectControls>) {
-  const { root, width, height, visibleText, inViewport } = view;
   let truncated = false;
   const lines: string[] = [];
   const rowSelector = 'li,tr,article,[role="row"],[role="listitem"]';
@@ -118,48 +238,11 @@ function collectText(view: PageView, { controls, next, areaByNode }: ReturnType<
     const row = next.get(c.ref)?.node.closest(rowSelector);
     if (row && !links.has(row)) links.set(row, c);
   }
-  const walker = document.createTreeWalker(
-    document.body || root,
-    NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT,
-    {
-      acceptNode(node) {
-        if (node.nodeType === Node.TEXT_NODE) return NodeFilter.FILTER_ACCEPT;
-        const el = node as HTMLElement;
-        if (
-          el.matches(
-            'script,style,noscript,template,textarea,[contenteditable],select,option,[hidden],[aria-hidden="true"]',
-          ) ||
-          el.matches(privateSelector)
-        )
-          return NodeFilter.FILTER_REJECT;
-        const rect = el.getBoundingClientRect();
-        if (
-          rect.height &&
-          rect.width &&
-          (rect.bottom <= 0 || rect.top >= height || rect.left >= width || rect.right <= 0)
-        )
-          return NodeFilter.FILTER_REJECT;
-        return NodeFilter.FILTER_SKIP;
-      },
-    },
-  );
   let units = 0;
-  while (walker.nextNode()) {
-    if (units >= 6000) {
-      truncated = true;
-      break;
-    }
-    const node = walker.currentNode,
-      p = node.parentElement;
-    if (
-      !p ||
-      !node.textContent?.trim() ||
-      p.closest('script,style,noscript,template,textarea,[contenteditable],select,option') ||
-      p.closest(privateSelector) ||
-      !inViewport(p)
-    )
-      continue;
-    const text = trim(visibleText(node as Text), Math.min(500, 6000 - units));
+  for (const { p, value } of textNodes(view, true)) {
+    if (units >= 6000) { truncated = true; break; }
+    const text = value.slice(0, Math.min(500, 6000 - units));
+    if (value.length !== text.length) truncated = true;
     if (text) {
       if (areaByNode.size) {
         for (let el: HTMLElement | null = p; el; el = el.parentElement) {
@@ -196,26 +279,36 @@ export function observePage(view: PageView): PageObservation {
   const { state, width, height, safe, publicUrl } = view;
   const result = collectControls(view);
   const content = collectText(view, result);
+  const { tables, truncated } = collectTables(view, result.areaByNode, result.next);
   // Publish a matching set of controls and scroll areas only after the full read succeeds.
   state.refs = result.next;
   state.areas = result.areas;
-  // Include same-document routes without exposing URL fragments or private query parameters.
+  const dialogCount = view.queryAll<HTMLElement>('dialog[open],[role=dialog],[role=alertdialog]').filter(view.inViewport).length;
+  const busy = view.queryAll<HTMLElement>('[aria-busy="true"],progress:not([value]),[role=progressbar]:not([aria-valuenow])').some(view.inViewport);
+  // Visit IDs distinguish same-document routes even when URL data must be hidden.
   if (state.observedUrl !== location.href) {
     state.observedUrl = location.href;
     state.pageVisit++;
   }
   return {
     pageVisit: state.pageVisit,
+    ...(result.pagination && { pagination: result.pagination }),
+    scrollX: result.scrollAreas[0]!.left,
     scrollY,
     scrollAreas: result.scrollAreas,
     origin: location.origin,
     url: publicUrl(location.href),
     title: trim(safe(document.title), 180),
     text: content.text,
+    ...((result.truncated || content.truncated || truncated) &&
+      { textTruncated: content.truncated, controlsTruncated: result.controlsTruncated }),
+    ...(dialogCount && { dialogCount }),
+    ...(busy && { busy }),
     controls: result.controls,
     rows: content.rows,
+    ...(tables.length && { tables }),
     viewport: { width, height },
-    truncated: result.truncated || content.truncated,
+    truncated: result.truncated || content.truncated || truncated,
   };
 }
 
@@ -223,13 +316,16 @@ export async function scrollPage(view: PageView, args: Args, execute: boolean) {
   const { state, doc, scrollBox, scrollLabel } = view;
   const target = String(args.target);
   const area = target === 'document' ? undefined : state.areas.get(target);
-  if (target !== 'document' && (!area?.isConnected || !scrollBox(area)))
+  const axis = args.axis === 'x' ? 'x' : 'y';
+  if (target !== 'document' && (!area?.isConnected || !scrollBox(area)?.[axis]))
     return fail('needs_observation', '滚动区域已变化、被遮挡或不可用，请重新观察 scrollAreas');
   if (!execute) return { confirmation: null };
-  const position = () => area ? area.scrollTop : window.scrollY;
+  const horizontal = axis === 'x';
+  const element = area ?? doc;
+  const position = () => horizontal ? horizontalScroll(element).left : element.scrollTop;
   const label = area ? scrollLabel(area) : '整页';
   const before = position();
-  (area ?? window).scrollBy({ top: Number(args.delta), behavior: 'instant' });
+  (area ?? window).scrollBy({ [horizontal ? 'left' : 'top']: Number(args.delta), behavior: 'instant' });
   // Virtual lists commonly render in the scroll listener or the next frame.
   // A background tab can suspend animation frames entirely.
   await new Promise<void>(resolve => {
@@ -238,8 +334,12 @@ export async function scrollPage(view: PageView, args: Args, execute: boolean) {
   });
   if (stateHolder.__tabPilotBrowser !== state || (area && !area.isConnected))
     return fail('needs_observation', '滚动后区域已替换，请重新观察');
-  const after = position(), max = maxScroll(area ?? doc);
-  const data: ScrollReceipt = { target, label, kind: area ? 'element' : 'document', before, after, moved: after - before, max,
-    atTop: after <= 0, atBottom: after >= max - 0.5 };
+  const after = position(), max = horizontal ? horizontalScroll(element).maxLeft : maxScroll(element);
+  const data: ScrollReceipt = {
+    target, label, kind: area ? 'element' : 'document', before, after, moved: after - before, max,
+    ...(horizontal
+      ? { axis: 'x', atLeft: after <= 0.5, atRight: after >= max - 0.5 }
+      : { axis: 'y', atTop: after <= 0.5, atBottom: after >= max - 0.5 }),
+  };
   return data;
 }

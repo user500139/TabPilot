@@ -11,7 +11,7 @@ beforeEach(async () => {
 
 it('recovers historical failures after reopening Pi without a final answer', async () => {
   const first = await db.startRun(cid, '查前两项');
-  await db.reserveAction(first.id, 'a', 'dom_scroll', {delta:702});
+  await db.reserveAction(first.id, 'a', 'dom_scroll', {axis:'x',delta:702});
   await db.beginDispatched(first.id, 'a');
   await db.markAction(first.id, 'a', 'succeeded', {summary:'已读取操作后的页面',progress:{outcome:'unchanged'}});
   await db.reserveAction(first.id, 'b', 'cdp_key', {ref:'old-ref', key:'End'});
@@ -21,7 +21,7 @@ it('recovers historical failures after reopening Pi without a final answer', asy
   reopen();
   const current = await db.startRun(cid, '这是啥意思');
   const [message] = await db.listMessages(cid);
-  expect(await readOperations(db,current,message.id,1)).toMatchObject({action:{delta:702,change:'unchanged'}});
+  expect(await readOperations(db,current,message.id,1)).toMatchObject({action:{axis:'x',delta:702,change:'unchanged'}});
   const error = await readOperations(db,current,message.id,2);
   expect(error).toMatchObject({status:'paused',detail,action:{tool:'cdp_key',status:'failed',key:'End'}});
   expect(JSON.stringify(error)).not.toMatch(/old-ref|fingerprint|runId/);
@@ -47,7 +47,28 @@ it('retains model notes and the interrupted delivery state without persisting dr
 
 it('rejects arbitrary selectors, stale control handles and invalid deltas as scroll arguments', () => {
   expect(()=>checkArgs('dom_scroll', {waitForText:[], delta:50})).toThrow(/target/);
-  for (const target of ['document','s-'+'a'.repeat(24)]) expect(()=>checkArgs('dom_scroll',{waitForText:[],delta:-55,target})).not.toThrow();
-  for (const target of ['body','r-abc123456','',null]) expect(()=>checkArgs('dom_scroll',{waitForText:[],delta:55,target})).toThrow();
-  for (const delta of [Infinity,-5000,NaN]) expect(()=>checkArgs('dom_scroll',{waitForText:[],delta,target:'document'})).toThrow();
+  for (const target of ['document','s-'+'a'.repeat(24)]) expect(()=>checkArgs('dom_scroll',{axis:'y',waitForText:[],delta:-55,target})).not.toThrow();
+  for (const target of ['body','r-abc123456','',null]) expect(()=>checkArgs('dom_scroll',{axis:'y',waitForText:[],delta:55,target})).toThrow();
+  expect(()=>checkArgs('dom_scroll',{axis:'x',target:'document',delta:40,waitForText:[]})).not.toThrow();
+  expect(()=>checkArgs('dom_scroll',{axis:'z',target:'document',delta:40,waitForText:[]})).toThrow(/axis/);
+  for (const delta of [Infinity,-5000,NaN]) expect(()=>checkArgs('dom_scroll',{axis:'y',waitForText:[],delta,target:'document'})).toThrow();
+});
+
+it('can recover a prior batch after compaction without treating rows as navigable sources', async () => {
+  const history = reopen();
+  const run = await db.startRun(cid, '检查列表');
+  const data = { rows: [{page: 2, index: 8, cells: ['sample']}], complete: false };
+  await db.reserveAction(run.id, 'batch', 'dom_scan', {});
+  await db.beginDispatched(run.id, 'batch');
+  await db.markAction(run.id, 'batch', 'succeeded', {summary: '读取一批'});
+  history.manager(run.id).appendMessage({
+    role:'toolResult', toolName:'dom_scan', toolCallId:'batch', timestamp:Date.now(), isError:false,
+    content:[{type:'text',text:JSON.stringify({data})}],details:{runId:run.id},
+  });
+  await db.updateRun(run.id, {status:'paused',detail:'已中断'});
+  reopen();
+  const current = await db.startRun(cid, '继续');
+  const [message] = await db.listMessages(cid);
+  expect(await readOperations(db,current,message.id,1)).toMatchObject({historicalData:data});
+  expect(await db.observation(run.id,'batch')).toBeUndefined();
 });

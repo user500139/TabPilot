@@ -9,12 +9,15 @@ import {
   type Extension,
   type ResourceLoader,
   type ToolDefinition,
+  type TurnEndEvent,
 } from '@earendil-works/pi-coding-agent';
-import { contentText, type Model, type Provider } from '@earendil-works/pi-ai';
+import { contentText, getCurrentTools, type Model, type Provider } from '@earendil-works/pi-ai';
 import path from 'node:path';
 import { toolCompaction } from './tool-compaction.js';
 import { limitToolResult, type ResultCache } from './tool-result.js';
 import { localProvider } from './local-llm.js';
+import type { TurnBudget } from './turn-budget.js';
+import type { ScopeReview } from './scope-review.js';
 
 export type Route = {
   model: Model<string>;
@@ -24,10 +27,10 @@ export type Route = {
   provider?: Provider;
 };
 
-function resources(prompt: string, compaction: Extension): ResourceLoader {
+function resources(prompt: string, extension: Extension): ResourceLoader {
   const runtime = createExtensionRuntime();
   return {
-    getExtensions: () => ({ extensions: [compaction], errors: [], runtime }),
+    getExtensions: () => ({ extensions: [extension], errors: [], runtime }),
     getSkills: () => ({ skills: [], diagnostics: [] }),
     getPrompts: () => ({ prompts: [], diagnostics: [] }),
     getThemes: () => ({ themes: [], diagnostics: [] }),
@@ -44,7 +47,7 @@ function resources(prompt: string, compaction: Extension): ResourceLoader {
 // All Pi traffic (normal messages, both halves of a compaction and answer
 // review) goes through this prompt's runtime. completeSimple delegates to
 // streamSimple, so limits and provider settings apply once at this boundary.
-function configureRequests(session: AgentSession, route: Route) {
+function configureRequests(session: AgentSession, route: Route, budget: TurnBudget, scope: ScopeReview) {
   const runtime = session.modelRuntime;
   const stream = runtime.streamSimple.bind(runtime);
   // Pi stores the complete receipt. Bound only model input, including answer
@@ -55,6 +58,17 @@ function configureRequests(session: AgentSession, route: Route) {
     const model = session.isCompacting && route.compactionModel ? route.compactionModel : requested;
     const messages = context.messages.map(message =>
       message.role === 'toolResult' ? limitToolResult(message, receipts) : message);
+    // A transient system delta reaches the provider without modifying Pi's
+    // journal, real tool receipts, summary requests or the optional reviewer.
+    const tools = session.isCompacting ? [] : getCurrentTools(messages);
+    if (tools.length) {
+      const hint = budget.snapshot.phase !== 'closing' && scope.takeGuidance();
+      const guidance = [budget.guidance, hint].filter(Boolean).join('\n');
+      if (guidance) messages.push({
+        role: 'system', content: guidance, timestamp: Date.now(),
+        toolsRemoved: tools.filter(tool => !budget.allows(tool.name)).map(({ name }) => ({ name })),
+      });
+    }
     return stream(model, { ...context, messages }, {
       ...opts,
       maxRetries: 0,
@@ -88,6 +102,8 @@ export async function createPiSession(
   instructions: string,
   tools: ToolDefinition[],
   signal: AbortSignal,
+  budget: TurnBudget,
+  scope: ScopeReview,
 ) {
   const runtime = await ModelRuntime.create({
     signal,
@@ -103,13 +119,17 @@ export async function createPiSession(
   const window = route.model.contextWindow || 32000;
   const model = { ...route.model, contextWindow: window };
   signal.throwIfAborted();
+  const extension = toolCompaction(model, runtime);
+  extension.handlers.set('turn_end', [async event => {
+    if (!signal.aborted && budget.canContinue) return scope.reconsider(event as TurnEndEvent);
+  }]);
   const { session } = await createAgentSession({
     cwd: path.parse(dir).root,
     agentDir: dir,
     modelRuntime: runtime,
     model,
     sessionManager: manager,
-    resourceLoader: resources(instructions, toolCompaction(model, runtime)),
+    resourceLoader: resources(instructions, extension),
     noTools: 'builtin',
     customTools: tools,
     settingsManager: SettingsManager.inMemory({
@@ -123,7 +143,7 @@ export async function createPiSession(
       cacheWarming: 'off',
     }),
   });
-  configureRequests(session, route);
+  configureRequests(session, route, budget, scope);
   return session;
 }
 

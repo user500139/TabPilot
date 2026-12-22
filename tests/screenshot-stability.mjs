@@ -106,9 +106,9 @@ export async function checkScreenshotStability({ worker, page }) {
         const failures = {};
         for (const kind of ['text', 'transient', 'layout', 'mask']) failures[kind] = await capture(kind, false);
         await mutate('embed');
-        dynamic.push(await capture('noise'));
+        const embedded = await capture('noise');
         const embeddedMasked = await capture('noise', false);
-        return { noise, woke, valid, stale, resize, revoked, dynamic, failures, embeddedMasked };
+        return { noise, woke, valid, stale, resize, revoked, dynamic, failures, embedded, embeddedMasked };
       } finally {
         chrome.debugger.sendCommand = original;
         await api.releaseBrowser(binding, rpc);
@@ -130,8 +130,9 @@ export async function checkScreenshotStability({ worker, page }) {
       assert.equal(frame.snapshot, undefined);
     }
     assert.equal(results.dynamic[3].cropped, true);
-    assert.equal(results.embeddedMasked.code, 'privacy');
-    assert.equal(results.embeddedMasked.hasImage, undefined);
+    assert.ok(results.embedded.snapshot);
+    assert.ok(results.embeddedMasked.snapshot);
+    assert.equal(results.embeddedMasked.mode, 'masked');
     for (const failure of Object.values(results.failures)) {
       assert.equal(failure.code, 'needs_observation', JSON.stringify(failure));
       assert.ok(failure.captures > 0 && failure.captures <= 4);

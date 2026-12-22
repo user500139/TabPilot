@@ -1,7 +1,11 @@
-import { displayMasked as display, field, hide, maskMirrors, placeholder, privateQueryKey, standalone } from '../../../host/src/shared/mask';
+import { displayMasked as display, field, hide, maskMirrors, placeholder, privateQueryKey, publicRoute, standalone } from '../../../host/src/shared/mask';
+import { composedClosest, isElement, type pageTree } from './tree';
+import { rowSelector, tableSelector, tableLayouts } from './table-layout';
 
-const obviousSecrets =
-  /密码|验证码|密钥|秘钥|私钥|令牌|口令|证件号|银行卡|身份证|安全码|(?:api|private)[\s_-]?key|(?:access|refresh|auth)[\s_-]?token|authorization|secret|pass(word|code)?\b|one[\s-]?time|credit[\s_-]?card|card[\s_-]?(number|no)|cc[\s_-]?(num|csc)|cvv|otp|cvc/i;
+const credentialLabel = new RegExp(field.source + String.raw`\s*[:：*]?\s*$`, 'i');
+const otherCredentials =
+  /(?:安全码|(?:new|current|old|confirm)password|one[\s-]?time(?:[\s-]?(?:code|password))?|credit[\s_-]?card|card[\s_-]?(number|no)|cc[\s_-]?(num|csc)|\b(?:cvv|otp|cvc))$/i;
+const credential = (name: string) => credentialLabel.test(name) || otherCredentials.test(name);
 export const privateSelector =
   '[data-private],[data-sensitive],[data-1p-ignore],[autocomplete^="cc-"],[autocomplete="one-time-code"],input[type="password"],input[type="file"]';
 
@@ -11,19 +15,21 @@ const inlineField = new RegExp('(' + field.source +
 
 export function isPrivate(el: HTMLElement, fieldLabel: (el: HTMLElement) => string) {
   return (
-    Boolean(el.closest(privateSelector)) ||
+    Boolean(composedClosest(el, privateSelector)) ||
     (el.matches('input,textarea,select,[contenteditable],[role="textbox"]') &&
-      obviousSecrets.test(
-        [el.id, el.getAttribute('name'), el.getAttribute('autocomplete'), fieldLabel(el)].join(' '),
-      ))
+      [el.id, el.getAttribute('name'), el.getAttribute('autocomplete'), fieldLabel(el)]
+        .some(name => name && credential(name)))
   );
 }
 
 // Compute the complete set of protected values before rendering anything. Never
 // retain it across page operations, even if the DOM mutation count is unchanged.
-export function scanPrivacy(els: HTMLElement[], isPrivate: (el: HTMLElement) => boolean) {
+export function scanPrivacy(
+  els: HTMLElement[], isPrivate: (el: HTMLElement) => boolean, grid: ReturnType<typeof tableLayouts>,
+  { roots, queryAll }: ReturnType<typeof pageTree>,
+) {
   const privateNodes = [
-    ...new Set([...document.querySelectorAll<HTMLElement>(privateSelector), ...els.filter(isPrivate)]),
+    ...new Set([...queryAll<HTMLElement>(privateSelector), ...els.filter(isPrivate)]),
   ];
   const values = new Set(privateNodes.flatMap((el) => {
     const value = (el as HTMLInputElement).value;
@@ -37,32 +43,51 @@ export function scanPrivacy(els: HTMLElement[], isPrivate: (el: HTMLElement) => 
     if (value && !placeholder.test(value)) values.add(value);
   }
   function rememberCell(cell: Node) {
-    if (cell instanceof Element) {
+    if (isElement(cell, Element)) {
+      rememberValue(cell.getAttribute('aria-label') ?? '');
       const walker = document.createTreeWalker(cell, NodeFilter.SHOW_TEXT);
       while (walker.nextNode()) rememberValue(walker.currentNode.textContent || '');
+      for (const input of cell.querySelectorAll<HTMLInputElement>('input,textarea,select'))
+        rememberValue(input.value);
     } else rememberValue(cell.textContent || '');
   }
-  function rememberAfter(label: Node) {
-    const header = label.parentElement?.closest('th');
-    const row = header?.closest('tr');
-    if (header && row && !row.querySelector('td')) {
-      for (const entry of header.closest('table')?.rows ?? []) {
-        const cell = entry.cells[header.cellIndex];
-        if (cell?.tagName === 'TD') rememberCell(cell);
+  // Header text may be split among spans or supplied only by ARIA. Logical
+  // indices account for both preceding colspans and inherited rowspans.
+  const protectedHeaders = new Set<HTMLElement>();
+  for (const header of queryAll<HTMLElement>('th,[role="columnheader"]')) {
+    if (!credential(header.getAttribute('aria-label') ?? '') && !credential(header.textContent ?? '')) continue;
+    const row = header.closest<HTMLElement>(rowSelector);
+    const table = row?.closest<HTMLElement>(tableSelector);
+    if (!table || !row) continue;
+    const { rows } = grid(table);
+    const head = rows.get(row);
+    if (!head?.header) continue;
+    protectedHeaders.add(header);
+    const columns = [...head.cells].filter(([, cell]) => cell.node === header);
+    const protectedCells = new Set<HTMLElement>();
+    for (const entry of rows.values()) {
+      if (entry.header) continue;
+      for (const [column] of columns) {
+        const field = entry.cells.get(column);
+        if (field) protectedCells.add(field.node);
       }
-      return;
     }
+    for (const cell of protectedCells) rememberCell(cell);
+  }
+  function rememberAfter(label: Node) {
+    const header = label.parentElement?.closest<HTMLElement>('th,[role="columnheader"]');
+    if (header && protectedHeaders.has(header)) return;
     // Walk past wrappers and separators, but never cross a row boundary.
     const boundary = label.parentElement?.closest('tr,[role=row],li,section,form,body');
     for (let node: Node | null = label; node && node !== boundary; node = node.parentElement) {
       for (let next = node.nextSibling; next; next = next.nextSibling) {
         if (next.nodeType === Node.COMMENT_NODE) continue;
-        if (next instanceof Element && next.matches('section,form,main,article,nav,table,script,style')) return;
+        if (isElement(next, Element) && next.matches('section,form,main,article,nav,table,script,style')) return;
         // A detached form label with no field must not hide the next paragraph.
-        if (node instanceof HTMLLabelElement && next instanceof HTMLParagraphElement &&
+        if (isElement(node, HTMLLabelElement) && isElement(next, HTMLParagraphElement) &&
             !/[:：=]\s*$/.test(node.textContent || '')) return;
-        if (next instanceof HTMLInputElement || next instanceof HTMLTextAreaElement ||
-            next instanceof HTMLSelectElement) {
+        if (isElement(next, HTMLInputElement) || isElement(next, HTMLTextAreaElement) ||
+            isElement(next, HTMLSelectElement)) {
           rememberValue(next.value);
           return;
         }
@@ -72,13 +97,19 @@ export function scanPrivacy(els: HTMLElement[], isPrivate: (el: HTMLElement) => 
       }
     }
   }
-  const credentials = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
-  while (credentials.nextNode()) {
-    const node = credentials.currentNode;
-    const raw = node.textContent || '';
-    if (!field.test(raw) || node.parentElement?.closest('script,style,noscript,template')) continue;
-    if (labelOnly.test(raw)) rememberAfter(node);
-    for (const match of raw.matchAll(inlineField)) rememberValue(match[2] || match[3] || match[4]!);
+  for (const root of roots) {
+    const host = 'host' in root ? root.host : root.defaultView?.frameElement;
+    const protectedScope = host && composedClosest(host, privateSelector);
+    const credentials = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    while (credentials.nextNode()) {
+      const node = credentials.currentNode;
+      const raw = node.textContent || '';
+      if (node.parentElement?.closest('script,style,noscript,template')) continue;
+      if (protectedScope) rememberValue(raw);
+      if (!field.test(raw)) continue;
+      if (labelOnly.test(raw)) rememberAfter(node);
+      for (const match of raw.matchAll(inlineField)) rememberValue(match[2] || match[3] || match[4]!);
+    }
   }
 
   return { privateNodes, ...redactValues(values) };
@@ -86,8 +117,7 @@ export function scanPrivacy(els: HTMLElement[], isPrivate: (el: HTMLElement) => 
 
 export function redactValues(values: ReadonlySet<string>) {
   // Keep original DOM offsets until after clipping the visible part of a line.
-  const privateParam = (key: string) => obviousSecrets.test(key) || field.test(key) ||
-    privateQueryKey.test(key);
+  const privateParam = (key: string) => credential(key) || privateQueryKey.test(key);
   function masked(text: string) {
     let value = text.replace(inlineField, (full, prefix, quoted, single, bare) =>
       placeholder.test(quoted || single || bare) ? full : prefix + hide(full.slice(prefix.length)));
@@ -101,7 +131,11 @@ export function redactValues(values: ReadonlySet<string>) {
     try {
       const url = new URL(raw, location.href);
       if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return '';
-      url.hash = '';
+      // Keep simple SPA route names distinct. Fragments can also contain
+      // authorization responses, encoded payloads or opaque identifiers.
+      const hash = url.hash;
+      if (!publicRoute(hash) || hash.slice(2).split('/').some(privateParam) || safe(hash) !== hash)
+        url.hash = '';
       // Do not turn a credential-bearing link into a different navigable URL.
       for (const [key, value] of url.searchParams)
         if (privateParam(key) || safe(value) !== value) return '';

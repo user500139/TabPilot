@@ -75,6 +75,16 @@ it('masks overlapping values on original UTF-16 offsets before clipping visible 
   expect(publicUrl('/lookup?q=sample#tab')).toBe(origin + '/lookup?q=sample');
 });
 
+it('retains simple hash routes without publishing private fragments', () => {
+  vi.stubGlobal('location', new URL(origin));
+  const { publicUrl } = redactValues(new Set(['mirrored']));
+  for (const path of ['#/orders', '#/account/settings', '#/order-list/'])
+    expect(publicUrl('/' + path)).toBe(origin + '/' + path);
+  for (const path of ['#tab', '#/auth/code', '#/token/secret', '#/mirrored', '#/orders?q=yes',
+    '#/orders/1234', '#/login#code', '#/foo%2Fbar', '#/sk-abcdefghijkl'])
+    expect(publicUrl('/' + path)).toBe(origin + '/');
+});
+
 it.each([
   ['Client_Secret = fake-inline-789', 'Client_Secret = [已隐藏]'],
   ['API key:\nfake-clipped-123\n后续结果', 'API key:\n[已隐藏]\n后续结果'],

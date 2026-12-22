@@ -5,13 +5,17 @@ import { createPiSession, reviewAnswer, type Route } from './pi-runtime.js';
 import { cleanToolText } from './redaction.js';
 import { resolveModel } from './pi.js';
 import { HostError, string } from './validation.js';
+import { TurnBudget } from './turn-budget.js';
+import type { BudgetSnapshot } from './shared/turn-budget.js';
+import { ScopeReview, type ScopeHint } from './scope-review.js';
 
 export type { Route } from './pi-runtime.js';
 type Resolve = () => Promise<Route>;
 type Schema = Pick<ToolDefinition, 'name' | 'parameters' | 'description'>;
-type ToolReply = { id: string; text: string; image?: string; error?: boolean };
+type ToolReply = { id: string; text: string; image?: string; error?: boolean; progress?: true; review?: ScopeHint };
 type Event =
-  | { type: 'tool'; round: number; id: string; name: string; args: unknown; revision: number }
+  | { type: 'tool'; round: number; id: string; name: string; args: unknown; revision: number;
+      budget: BudgetSnapshot; reviewed?: true }
   | { type: 'answer'; text: string; round: number }
   | { type: 'paused'; detail: string };
 type Options = { instructions: string; tools: Schema[]; active: string[]; review?: boolean };
@@ -23,8 +27,6 @@ type Exchange =
   | { type: 'tool'; id: string; name: string; reply: PromiseWithResolvers<ToolReply> }
   | { type: 'paused'; event: Promise<Event> };
 
-const turnLimitMs = 300_000;
-const maxRounds = 50;
 const stopped = () => new HostError('SESSION_STOPPED', '本轮已停止');
 const incomplete = () =>
   new HostError('MODEL_REQUEST', '模型未完成本轮请求，请检查模型权限、连接和上下文容量。');
@@ -34,14 +36,14 @@ const incomplete = () =>
 class Prompt {
   private session?: AgentSession;
   private readonly controller = new AbortController();
-  private round = 0;
+  private readonly budget = new TurnBudget();
+  private readonly scope = new ScopeReview();
   private revision = 0;
   private sampled = 0;
   private browserUsed = false;
   private state: Exchange = { type: 'model', event: Promise.withResolvers<Event>() };
   private readonly names = new Set<string>();
-  private readonly deadline = Date.now() + turnLimitMs;
-  private readonly timer = setTimeout(() => this.stop('本轮已达到 5 分钟时限'), turnLimitMs);
+  private timer?: ReturnType<typeof setTimeout>;
   private readonly queued: string[] = [];
 
   constructor(
@@ -49,10 +51,32 @@ class Prompt {
     private id: string,
     private resolve: Resolve,
   ) {}
+  private scheduleTimeout() {
+    clearTimeout(this.timer);
+    if (!this.budget.waiting)
+      this.timer = setTimeout(() => this.stop(this.budget.timeoutMessage), this.budget.deadline - Date.now());
+  }
+
+  // Journal and clock transition together, only for the call currently held
+  // by Chrome. A stale card cannot suspend or resume another tool's budget.
+  confirmation(callId: unknown, waiting: unknown) {
+    if (this.state.type !== 'tool' || this.state.id !== callId || typeof waiting !== 'boolean' ||
+        waiting === this.budget.waiting)
+      throw new HostError('INVALID_RECEIPT', '确认已失效');
+    if (this.budget.expired) throw new HostError('TURN_EXPIRED', this.budget.timeoutMessage);
+    this.history.updateRun(this.id, waiting
+      ? { status: 'awaiting_confirmation', detail: '等待用户确认操作' }
+      : { status: 'running', detail: '' }, waiting ? 'running' : 'awaiting_confirmation');
+    this.budget.setWaiting(waiting);
+    this.scheduleTimeout();
+    return this.budget.snapshot;
+  }
+
   private active(names: string[]) {
     // Never accept a coding-agent built-in via a dynamic allowlist.
     if (!this.session) throw stopped();
     this.session.setActiveToolsByName(names.filter((name) => this.names.has(name)));
+    return this.session.getActiveToolNames();
   }
   private definition(schema: Schema): ToolDefinition {
     const { name, description, parameters } = schema;
@@ -70,13 +94,15 @@ class Prompt {
       parameters,
       executionMode: 'sequential',
       execute: async (id, args) => {
-        if (this.state.type !== 'model' || this.round > maxRounds) throw stopped();
+        if (this.state.type !== 'model') throw stopped();
+        if (!this.budget.allows(name)) throw new Error('已进入收尾阶段，请直接答复或报告部分结果。');
         if (this.sampled !== this.revision) throw new Error('用户已追加说明，旧操作未执行。');
         if (/^(dom|pw|cdp)_/.test(name)) this.browserUsed = true;
         const reply = Promise.withResolvers<ToolReply>();
         const { event } = this.state;
         this.state = { type: 'tool', id, name, reply };
-        event.resolve({ type: 'tool', round: this.round, id, name, args, revision: this.sampled });
+        event.resolve({ type: 'tool', round: this.budget.round, id, name, args, revision: this.sampled,
+          budget: this.budget.snapshot, ...(this.scope.takeReviewed() && { reviewed: true }) });
         const result = await reply.promise;
         const content: ({ type: 'text'; text: string } | ImageContent)[] = [
           { type: 'text', text: cleanToolText(result.text) },
@@ -104,6 +130,8 @@ class Prompt {
       string(options.instructions, 64000, 'instructions'),
       options.tools.map(s => this.definition(s)),
       signal,
+      this.budget,
+      this.scope,
     );
     this.session = session;
     try {
@@ -112,7 +140,8 @@ class Prompt {
       session.subscribe((event) => {
         if (event.type === 'turn_start') {
           this.sampled = this.revision;
-          if (++this.round > maxRounds) void this.stop(`已达到 ${maxRounds} 次模型调用上限`);
+          const reason = this.budget.startRound();
+          if (reason) void this.stop(reason);
         }
       });
       const input = this.history.getRun(this.id).input;
@@ -125,13 +154,13 @@ class Prompt {
       if (!last || last.stopReason !== 'stop') throw incomplete();
       let answer = contentText(last.content, '\n').trim();
       if (!answer) throw incomplete();
-      if (options.review && this.browserUsed) {
+      if (options.review && this.browserUsed && this.budget.snapshot.phase !== 'closing') {
         // An expired optional review keeps the original answer.
         clearTimeout(this.timer);
-        answer = await reviewAnswer(session, answer, this.deadline, signal);
+        answer = await reviewAnswer(session, answer, this.budget.deadline, signal);
       }
       signal.throwIfAborted();
-      return { type: 'answer', text: answer, round: this.round };
+      return { type: 'answer', text: answer, round: this.budget.round };
     } finally {
       session.dispose();
     }
@@ -139,6 +168,7 @@ class Prompt {
   async steer(text: string) {
     if (this.controller.signal.aborted) throw stopped();
     this.revision++;
+    this.scope.clear();
     if (this.session) await this.session.steer(text);
     else this.queued.push(text);
   }
@@ -146,6 +176,7 @@ class Prompt {
     const pending = this.state;
     if (pending.type === 'paused') return pending.event;
     clearTimeout(this.timer);
+    this.scope.clear();
     const paused = { type: 'paused', detail } as const;
     this.controller.abort();
     if (pending.type === 'model') pending.event.resolve(paused);
@@ -165,6 +196,7 @@ class Prompt {
   start(options: Options): Promise<Event> {
     if (this.state.type !== 'model') throw stopped();
     const initial = this.state.event.promise;
+    this.scheduleTimeout();
     void this.run(options)
       .then(
         value => {
@@ -183,7 +215,15 @@ class Prompt {
     if (pending.type === 'paused') return pending.event;
     if (pending.type === 'model') throw new HostError('SESSION_BUSY', '当前请求仍在处理');
     if (!receipt || pending.id !== receipt.id) throw new HostError('INVALID_RECEIPT', '工具回执已失效');
-    this.active(active);
+    if (this.budget.waiting) throw new HostError('SESSION_BUSY', '等待用户确认操作');
+    if (this.budget.expired) return this.stop(this.budget.timeoutMessage);
+    if (receipt.progress === true && !receipt.error && /^(dom|pw|cdp)_/.test(pending.name)) {
+      const deadline = this.budget.deadline;
+      this.budget.progress();
+      if (this.budget.deadline !== deadline) this.scheduleTimeout();
+    }
+    const available = this.active(active);
+    this.scope.offer(this.sampled === this.revision ? receipt.review : undefined, available);
     const event = Promise.withResolvers<Event>();
     this.state = { type: 'model', event };
     pending.reply.resolve(receipt);
@@ -212,6 +252,7 @@ const methods = [
   'recentSubmissions',
   'recordAssessment',
   'observation',
+  'reading',
 ] as const;
 export class PiService {
   private prompts = new Map<string, Prompt>();
@@ -235,6 +276,10 @@ export class PiService {
       await prompt?.stop(undefined, params.partialCallId);
       this.prompts.delete(id);
       return true;
+    }
+    if (method === 'pi.confirmation') {
+      if (!prompt) throw stopped();
+      return prompt.confirmation(params.callId, params.waiting);
     }
     if (this.history.getRun(id).status !== 'running') throw stopped();
     if (method === 'pi.steer') {

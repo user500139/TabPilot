@@ -27,6 +27,7 @@ async function dispatch(op: KernelOperation, marker: string, args: Args, approve
   switch (op) {
     case 'renew': return renewHandles(state);
     case 'edit_status': return editStatus(state);
+    case 'type_progress': return state.edit?.progress?.() ?? null;
     case 'end_edit':
       state.edit?.close();
       return null;

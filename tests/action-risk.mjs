@@ -101,7 +101,13 @@ export async function checkActionRisk({ p, worker, binding, invoke, ok, rejected
     assert.notEqual((await click('发送消息')).submissionKeyMaterial, free.submissionKeyMaterial);
     const custom = await point('fieldset > button');
     assert.ok((await prepare('cdp_click', { ...custom, externalEffect: true })).submissionKeyMaterial);
-    await rejected(invoke('prepareAction', binding, 'dom_click', { ref: ref('保存'), externalEffect: false }), 'privacy');
+    const save = await click('保存');
+    assert.ok(save.submissionKeyMaterial);
+    assert.match(save.confirmation, /已隐藏/);
+    assert.doesNotMatch(JSON.stringify(save), /private-fixture/);
+    await root.locator('input[type=password]').evaluate(input => input.value = 'changed-private-fixture');
+    await rejected(invoke('execute', binding, 'dom_click', { ref: ref('保存') }, save.confirmation), 'confirmation');
+    assert.equal(await root.getAttribute('data-sent'), null);
     const send = await click('发送');
     const same = { ref: ref('发送'), externalEffect: false, confirmBeforeAction: true };
     const enter = { ref: ref('地址'), key: 'Enter', externalEffect: false };

@@ -1,12 +1,13 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { NativeClient } from '../extension/native';
+import { maxTime } from '../host/src/shared/turn-budget';
 
 afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
-it('allows 310 seconds for a Pi request and preserves the 47-second RPC default', async () => {
+it('waits for the full Pi budget and preserves the 47-second RPC default', async () => {
   vi.useFakeTimers();
   const port = {
     onMessage: { addListener: vi.fn() },
@@ -24,12 +25,12 @@ it('allows 310 seconds for a Pi request and preserves the 47-second RPC default'
   await configTimeout;
   expect(vi.getTimerCount()).toBe(2);
 
-  vi.advanceTimersByTime(261_000);
+  vi.advanceTimersByTime(maxTime - 47_000);
   const reply = port.onMessage.addListener.mock.calls[0]![0];
   reply({ id: port.postMessage.mock.calls[0]![0].id, ok: true, result: 'completed' });
   await expect(turn).resolves.toBe('completed');
   expect(vi.getTimerCount()).toBe(1);
-  vi.advanceTimersByTime(1_999);
+  vi.advanceTimersByTime(9_999);
   expect(vi.getTimerCount()).toBe(1);
   vi.advanceTimersByTime(1);
   await summaryTimeout;

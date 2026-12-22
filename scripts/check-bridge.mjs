@@ -150,7 +150,8 @@ try {
   assert.equal(await other.locator('#draft').inputValue(), docs[1].draft);
   assert.equal(await other.locator('output').innerText(), '0');
   // Exercise the shipped adapters' connection handover in both directions. The CDP
-  // screenshot retains its debugger until Playwright takes over; switching back must release MCP.
+  // A screenshot must preserve an existing Playwright session. CDP input
+  // still takes exclusive control when it dispatches events.
   const worker =
     browser.serviceWorkers().find((w) => new URL(w.url()).host === 'loleaijdngmfpnaidlhlahnlajbepomf') ||
     (await browser.waitForEvent('serviceworker', {
@@ -182,6 +183,8 @@ try {
   assert.ok((await act('cdp_screenshot', {})).hasImage);
   assert.equal(await worker.evaluate((b) => adapter.playwrightReady(b, rpc), binding), false);
   await Promise.all([worker.evaluate((b) => adapter.connectPlaywright(b, rpc), binding), selectTab(0)]);
+  assert.ok((await act('cdp_screenshot', {})).hasImage);
+  assert.equal(await worker.evaluate((b) => adapter.playwrightReady(b, rpc), binding), true);
   const read = await act('pw_read', { ref: button });
   await worker.evaluate((b) => adapter.releaseBrowser(b, rpc, true), binding);
   assert.equal(await worker.evaluate((b) => adapter.playwrightReady(b, rpc), binding), true);

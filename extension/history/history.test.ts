@@ -187,7 +187,8 @@ describe('Pi JSONL history', () => {
     const target = origin + '/detail?item=1';
     const outside = 'https://other.invalid/related';
     const note = origin + '/note';
-    const denied = [outside, origin + '/?token=fixture', origin + '/#fragment', 'javascript:void(0)'];
+    const route = origin + '/#/orders';
+    const denied = [outside, origin + '/#/token', origin + '/#/login?code=demo', origin + '/?token=fixture', origin + '/#fragment', 'javascript:void(0)'];
     const receipt = async (id: string, tool: string, urls: string[], failed = false) => {
       await db.reserveAction(source.id, id, tool, {});
       await db.beginDispatched(source.id, id);
@@ -199,13 +200,14 @@ describe('Pi JSONL history', () => {
         details: { runId: source.id },
       });
     };
-    await receipt('ok', 'dom_observe', [target, ...denied]);
+    await receipt('ok', 'dom_observe', [target, route, ...denied]);
     await receipt('bad', 'dom_click', [origin + '/failed'], true);
     await receipt('generated', 'update_plan', [origin + '/generated']);
     await db.finishWithReply(source.id, note, {status:'completed'});
     const next = await db.startRun(conv, '继续');
     await db.updateRun(next.id, { tabId: 8, siteKey });
     expect(await db.hasObservedUrl(next.id, target)).toBe(true);
+    expect(await db.hasObservedUrl(next.id, route)).toBe(true);
     for (const url of [...denied, target + '2', note, origin + '/failed', origin + '/generated'])
       expect(await db.hasObservedUrl(next.id, url)).toBe(false);
     const foreign = await db.startRun((await db.createConversation()).id, '其他对话');

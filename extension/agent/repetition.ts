@@ -1,5 +1,5 @@
 import { isClickTool } from '../browser/effects';
-import type { WriteObservationStatus } from '../browser/write-observation';
+import { observedLines, type WriteObservationStatus } from '../browser/write-observation';
 import type { ClickTarget, PageObservation } from '../browser/page';
 import { canonicalJson } from '../history/action-descriptor';
 
@@ -23,7 +23,7 @@ export function eventKey(page: string, name: string, args: Args) {
 }
 
 function matchingLines(page: PageObservation, text: string) {
-  return page.text.split('\n').filter(line => line.includes(text)).length;
+  return observedLines(page).filter(line => line.includes(text)).length;
 }
 
 function controlState(page: PageObservation, ref?: string) {
@@ -33,8 +33,8 @@ function controlState(page: PageObservation, ref?: string) {
 
 function observedProgress(op: Operation, before: PageObservation, after: PageObservation) {
   if (op.name === 'dom_scroll') {
-    if (before.scrollY !== after.scrollY) return '页面滚动位置已变化';
-    if (before.scrollAreas?.some(a => after.scrollAreas?.some(b => a.target === b.target && a.top !== b.top)))
+    if (before.scrollY !== after.scrollY || before.scrollX !== after.scrollX) return '页面滚动位置已变化';
+    if (before.scrollAreas?.some(a => after.scrollAreas?.some(b => a.target === b.target && (a.top !== b.top || a.left !== b.left))))
       return '区域滚动位置已变化';
   }
   const a = controlState(before, op.ref);
@@ -58,7 +58,7 @@ export class RepetitionDetector {
   // records, tabs, form values and changing results even on the same SPA route.
   navigation(before: PageObservation, after: PageObservation, target?: ClickTarget) {
     const identity = (page: PageObservation) => [
-      page.url, page.title, page.text, page.scrollY, page.scrollAreas?.map(a => [a.label, a.top, a.max]),
+      page.url, page.title, page.text, page.tables?.map(t => t.rows.map(r => r.cells)), page.scrollX, page.scrollY, page.scrollAreas?.map(a => [a.label, a.left, a.maxLeft, a.top, a.max]),
       page.controls.map(c => [c.label, c.rowHint, c.href, c.checked, c.pressed, c.selected, c.expanded, c.value]),
     ];
     this.routes.push(JSON.stringify([identity(before), target?.label, target?.rowHint, identity(after)]));
@@ -120,7 +120,7 @@ export class RepetitionDetector {
       if (region < 0) region = anchors.push(point) - 1;
       this.points.set(object, anchors);
     }
-    return { page, name, ref, label: target?.label, uncertain: target?.uncertain, key: canonicalJson(['click', object, region]) };
+    return { page, name, ref, label: target?.label, uncertain: target?.uncertain, key: canonicalJson([['cdp_double_click','cdp_right_click'].includes(name) ? name : 'click', object, region]) };
   }
 
   expectations(operation: Operation | undefined, requested: string[]) {

@@ -29,6 +29,184 @@ function setup(t, sample, window) {
   return { service, create, root, profile };
 }
 
+const review = { tool: 'dom_observe', hint: '核对用户指定范围，尚未覆盖时继续观察。' };
+
+test('Pi rechecks scope in the existing tool loop and exposes only the finished answer after restart', async t => {
+  const requests = [];
+  const { service, create } = setup(t, async request => {
+    requests.push(request);
+    return [
+      { name: 'dom_click' },
+      { text: '尚未查完的草稿' },
+      { name: 'dom_observe' },
+      { name: 'dom_observe' },
+      { text: '共三项' },
+      { text: '已核对，共三项' }, // optional tool-free reviewer
+      { text: '上次已核对' },
+    ][requests.length - 1];
+  });
+  const db = service.history;
+  const { id } = db.createConversation();
+  const runId = db.startRun(id, '核实列表').id;
+  const next = (call, text, review) => service.request('pi.next', {
+    runId, active: options.active, receipt: { id: call.id, text, review },
+  });
+  const first = await service.request('pi.next', {
+    runId, options: { ...options, active: ['dom_click'], review: true },
+  });
+  const second = await next(first, '第一项', review);
+  assert.equal(second.type, 'tool');
+  assert.equal(second.reviewed, true);
+  assert.equal(second.budget.round, 3);
+  const third = await next(second, '第二项');
+  assert.equal(third.reviewed, undefined);
+  const answer = await next(third, '第三项');
+  assert.deepEqual(answer, { type: 'answer', text: '已核对，共三项', round: 5 });
+  db.finishWithReply(runId, answer.text, { status: 'completed' });
+  const entries = db.manager(runId).getEntries();
+  const draft = entries.find(e => e.type === 'message' && e.message.content[0]?.text === '尚未查完的草稿');
+  assert.ok(draft && entries.some(e => e.type === 'context_edit' && e.targetId === draft.id && e.replacement === null));
+  assert.ok(!JSON.stringify(entries).includes(review.hint));
+  const restored = create();
+  t.after(() => restored.shutdown());
+  assert.deepEqual(restored.history.listMessages(id).map(m => m.text), ['核实列表', answer.text]);
+  assert.deepEqual(restored.history.searchHistory(id, '草稿'), []);
+  const again = restored.history.startRun(id, '上次呢').id;
+  await restored.request('pi.next', { runId: again, options });
+  assert.equal(requests.length, 7);
+  assert.equal(requests[5].tools.length, 0);
+  assert.ok(requests[2].tools.some(t => t.name === review.tool));
+  assert.deepEqual(requests[2].messages.filter(m => m.role !== 'system').map(m => m.role),
+    ['user', 'assistant', 'toolResult']);
+  for (const [index, { messages }] of requests.entries()) {
+    assert.equal(messages.some(m => m.role === 'system' && m.content.includes(review.hint)), index === 2);
+    assert.doesNotMatch(JSON.stringify(messages), /尚未查完的草稿/);
+  }
+  assert.match(JSON.stringify(requests.at(-1).messages), /已核对，共三项/);
+});
+
+test('a scope check can confirm an answer without tools and cannot recur without another receipt', async t => {
+  const { service } = setup(t, async ({ messages }) => {
+    if (!messages.some(m => m.role === 'toolResult')) return { name: 'dom_observe' };
+    return { text: messages.at(-1).content === review.hint ? '已满足指定范围' : '仅核对一项' };
+  });
+  const db = service.history;
+  for (const offered of [review, undefined, { ...review, tool: 'dom_click' }]) {
+    const runId = db.startRun(db.createConversation().id, '只查看首项').id;
+    const first = await service.request('pi.next', { runId, options });
+    const answer = await service.request('pi.next', {
+      runId, active: options.active, receipt: { id: first.id, text: JSON.stringify({ review }), review: offered },
+    });
+    assert.deepEqual(answer, offered === review
+      ? { type: 'answer', text: '已满足指定范围', round: 3 }
+      : { type: 'answer', text: '仅核对一项', round: 2 });
+  }
+});
+
+test('a later automatic compaction excludes rejected text and the transient scope check', async t => {
+  const summaries = [];
+  let round = 0;
+  const { service } = setup(t, async ({ tools, messages }) => {
+    if (!tools.length) {
+      summaries.push(messages);
+      return { text: '早期数据摘要' };
+    }
+    return [{ name: 'dom_observe' }, { text: '草稿' }, { name: 'dom_observe', tokens: 22000 },
+      { text: '查完' }][round++];
+  }, 48000);
+  const db = service.history;
+  const runId = db.startRun(db.createConversation().id, '查全部').id;
+  const first = await service.request('pi.next', { runId, options });
+  const second = await service.request('pi.next', {
+    runId, active: options.active, receipt: { id: first.id, text: '首项', review },
+  });
+  const answer = await service.request('pi.next', {
+    runId, active: options.active, receipt: { id: second.id, text: ' context'.repeat(8500) },
+  });
+  assert.deepEqual(answer, { type: 'answer', text: '查完', round: 4 });
+  assert.ok(summaries.length);
+  assert.doesNotMatch(JSON.stringify(summaries), /草稿|核对用户指定范围/);
+});
+
+test('an ordinary tool continuation replaces the previous review offer', async t => {
+  let calls = 0;
+  const { service } = setup(t, async () => ++calls <= 2 ? { name: 'dom_observe' } : { text: '已查完' });
+  const db = service.history;
+  const runId = db.startRun(db.createConversation().id, '查全部').id;
+  const first = await service.request('pi.next', { runId, options });
+  const second = await service.request('pi.next', {
+    runId, active: options.active, receipt: { id: first.id, text: '还有', review },
+  });
+  assert.equal(second.reviewed, undefined);
+  const answer = await service.request('pi.next', {
+    runId, active: options.active, receipt: { id: second.id, text: '末尾' },
+  });
+  assert.deepEqual(answer, { type: 'answer', text: '已查完', round: 3 });
+});
+
+test('steering supersedes both a late receipt and a pending scope review', async t => {
+  for (const duringAnswer of [false, true]) {
+    const requests = [];
+    const { service } = setup(t, async request => {
+      requests.push(request);
+      if (requests.length === 1) return { name: 'dom_observe' };
+      if (duringAnswer && requests.length === 2) await steer();
+      return { text: '按最新说明答复' };
+    });
+    const db = service.history;
+    const runId = db.startRun(db.createConversation().id, '查全部').id;
+    const steer = () => service.request('pi.steer', { runId, text: '改为只看第一项' });
+    const first = await service.request('pi.next', { runId, options });
+    if (!duringAnswer) await steer();
+    const answer = await service.request('pi.next', {
+      runId, active: options.active, receipt: { id: first.id, text: '首项', review },
+    });
+    assert.equal(answer.round, duringAnswer ? 3 : 2);
+    assert.match(JSON.stringify(requests.at(-1).messages), /改为只看第一项/);
+    assert.ok(!JSON.stringify(requests).includes(review.hint));
+  }
+});
+
+test('stopping during the scope check wins over a late action', async t => {
+  const checking = Promise.withResolvers();
+  const { service } = setup(t, async ({ messages, signal }) => {
+    if (!messages.some(m => m.role === 'toolResult')) return { name: 'dom_observe' };
+    if (messages.at(-1).content !== review.hint) return { text: '候选结果' };
+    checking.resolve();
+    await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+    return { name: 'dom_observe', id: 'late' };
+  });
+  const db = service.history;
+  const { id } = db.createConversation();
+  const runId = db.startRun(id, '查全部').id;
+  const first = await service.request('pi.next', { runId, options });
+  const pending = service.request('pi.next', {
+    runId, active: options.active, receipt: { id: first.id, text: '首项', review },
+  });
+  assert.equal(await Promise.race([checking.promise, pending]), undefined);
+  await service.request('pi.stop', { runId });
+  assert.equal((await pending).type, 'paused');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(db.listMessages(id).map(m => m.role), ['user']);
+  assert.doesNotMatch(JSON.stringify(db.manager(runId).buildSessionProjection().messages), /候选结果/);
+});
+
+test('Pi preserves the last answer when the next round would enter closing', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  const { service } = setup(t, async ({ messages }) => {
+    if (!messages.some(m => m.role === 'toolResult')) return { name: 'dom_observe' };
+    t.mock.timers.tick(840_000);
+    return { text: '保留这一轮答复' };
+  });
+  const db = service.history;
+  const runId = db.startRun(db.createConversation().id, '查全部').id;
+  const first = await service.request('pi.next', { runId, options });
+  const answer = await service.request('pi.next', {
+    runId, active: options.active, receipt: { id: first.id, text: '首项', review },
+  });
+  assert.deepEqual(answer, { type: 'answer', text: '保留这一轮答复', round: 2 });
+});
+
 test('Pi preserves the same observation and image across restart while isolating tools and profiles', async (t) => {
   const requests = [];
   const { service, create, root, profile } = setup(t, async (req) => {
@@ -360,12 +538,63 @@ test('timeout while Chrome holds a tool returns a pause instead of replaying the
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const call = await service.request('pi.next', { runId, options });
   assert.equal(call.type, 'tool');
-  t.mock.timers.tick(300_000);
+  t.mock.timers.tick(900_000);
   const next = await service.request('pi.next', {
     runId, active: options.active, receipt: { id: call.id, text: '迟到的确认' },
   });
   assert.equal(next.type, 'paused');
-  assert.match(next.detail, /5 分钟/);
+  assert.match(next.detail, /15 分钟/);
   const results = db.manager(runId).buildSessionProjection().messages.filter(m => m.role === 'toolResult');
   assert.deepEqual(results.map(m => [m.toolCallId, m.isError]), [[call.id, true]]);
+});
+
+test('only the current review card suspends active time and resuming restores the remaining allowance', async t => {
+  const { service } = setup(t, async () => ({ name: 'dom_click', id: 'review' }));
+  const db = service.history;
+  const runId = db.startRun(db.createConversation().id, '等我确认').id;
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  const call = await service.request('pi.next', { runId, options: { ...options, active: ['dom_click'] } });
+  const wait = (waiting, callId = call.id) => service.request('pi.confirmation', { runId, callId, waiting });
+  await assert.rejects(wait(true, 'stale'), { code: 'INVALID_RECEIPT' });
+  t.mock.timers.tick(120_000);
+  await wait(true);
+  assert.equal(db.getRun(runId).status, 'awaiting_confirmation');
+  await assert.rejects(wait(true), { code: 'INVALID_RECEIPT' });
+  t.mock.timers.tick(3_600_000);
+  const resumed = await wait(false);
+  assert.equal(resumed.deadline, call.budget.deadline + 3_600_000);
+  assert.equal(db.getRun(runId).status, 'running');
+  await assert.rejects(wait(false), { code: 'INVALID_RECEIPT' });
+  t.mock.timers.tick(780_000);
+  const next = await service.request('pi.next', { runId, active: options.active, receipt: { id: call.id, text: '过期' } });
+  assert.equal(next.type, 'paused');
+  assert.match(next.detail, /15 分钟/);
+});
+
+test('progress from the browser extends a live timer and the model sees a non-persistent warning', async t => {
+  let rounds = 0;
+  const notices = [];
+  const { service } = setup(t, async ({ messages }) => {
+    notices.push(messages.filter(m => m.role === 'system').map(m => m.content).join('\n'));
+    return ++rounds === 5 ? { text: '完成' } : { name: 'dom_observe', id: 'page-' + rounds };
+  });
+  const db = service.history;
+  const runId = db.startRun(db.createConversation().id, '读完列表').id;
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  let call = await service.request('pi.next', { runId, options });
+  const advance = () => service.request('pi.next', {
+    runId, active: options.active, receipt: { id: call.id, text: '页面已更新', progress: true },
+  });
+  t.mock.timers.tick(720_000);
+  call = await advance();
+  assert.equal(call.budget.phase, 'warning');
+  assert.match(notices.at(-1), /80%/);
+  call = await advance();
+  t.mock.timers.tick(90_000);
+  call = await advance();
+  assert.equal(call.budget.timeLimitMs, 1_200_000);
+  assert.match(notices.at(-1), /20 分钟/);
+  t.mock.timers.tick(100_000);
+  assert.equal((await advance()).text, '完成');
+  assert.doesNotMatch(JSON.stringify(db.manager(runId).getEntries()), /80%|预算已延长/);
 });

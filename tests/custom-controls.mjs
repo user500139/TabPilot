@@ -62,7 +62,8 @@ export async function checkCustomControls({ p, binding, invoke, ok, rejected }) 
         y: Math.round((box.y + box.height / 2) * shot.imageHeight / shot.viewport.height),
       };
     };
-    await rejected(invoke('prepareAction', binding, 'cdp_click', await point(':scope > [data-private]')), 'privacy');
+    const privateClick = await ok(invoke('prepareAction', binding, 'cdp_click', await point(':scope > [data-private]')));
+    assert.doesNotMatch(JSON.stringify(privateClick), /保护内容/);
     const coords = await point('#name > span');
     const { clickTarget, confirmation } = await ok(invoke('prepareAction', binding, 'cdp_click', coords));
     assert.equal(clickTarget.ref, name.ref);

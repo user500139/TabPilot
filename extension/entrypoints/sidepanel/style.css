@@ -227,3 +227,5 @@ nav select {
 .review-settings [role="alert"] {
   color: #98311f;
 }
+
+.approval input[type=file] { display: block; max-width: 100%; margin: 8px 0 12px; }

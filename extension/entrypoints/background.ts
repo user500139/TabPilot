@@ -135,7 +135,7 @@ export default defineBackground(() => {
           if (!run || params.runId !== run.record.id) throw new Error('当前侧栏未绑定此轮对话');
           if (method === 'steer') return run.steer(messageText(params.input));
           if (method === 'drive') return run.drive();
-          if (method === 'confirm') return run.confirm(params.callId, params.approved === true);
+          if (method === 'confirm') return run.confirm(params.callId, params.approved === true, params.files);
           const current = run;
           await current.stop();
           return current.state();

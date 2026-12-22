@@ -1,9 +1,11 @@
+import { selectedFiles } from '../../browser/upload';
 import { errorText, type PanelEvent } from './client';
 
 export interface TurnView {
   id: string;
   progress: string;
-  approval?: { callId: string; preview: string };
+  budget?: string;
+  approval?: { callId: string; preview: string; upload?: boolean };
   confirming?: boolean;
   stopping?: boolean;
 }
@@ -42,13 +44,16 @@ export class ActiveTurn {
     }
     if (event.runId !== this.current.id) return;
     switch (event.type) {
+      case 'budget':
+        this.update({ budget: event.detail });
+        break;
       case 'progress':
         this.update({ progress: '第 ' + event.round + ' 步 · ' + event.detail });
         break;
       case 'confirmation':
         this.update({
-          approval: { callId: event.callId, preview: event.preview },
-          progress: '等待你确认操作',
+          approval: { callId: event.callId, preview: event.preview, ...(event.upload && { upload: true }) },
+          progress: '等待你确认操作，执行计时已暂停',
         });
         break;
       case 'finished':
@@ -73,14 +78,16 @@ export class ActiveTurn {
     }
   }
 
-  async confirm(approved: boolean) {
+  async confirm(approved: boolean, selection?: FileList | null) {
     const turn = this.current;
     if (!turn?.approval || turn.confirming || turn.stopping) return;
     const { id: runId, approval: { callId } } = turn;
     this.error('');
     this.update({ confirming: true, progress: approved ? '正在执行已确认的操作' : '正在取消操作' });
     try {
-      const state = await this.client.call('confirm', { runId, callId, approved });
+      const files = approved && turn.approval.upload ? await selectedFiles(selection ?? null) : undefined;
+      if (this.id !== runId || this.current?.stopping) return;
+      const state = await this.client.call('confirm', { runId, callId, approved, ...(files && { files }) });
       if (this.id !== runId || state?.done) return;
       this.update({ confirming: false, approval: undefined });
       if (!this.current?.stopping) void this.drive(runId);

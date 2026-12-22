@@ -13,7 +13,7 @@ import type { PageObservation } from '../browser';
 import { actionDescriptor } from './action-descriptor';
 export type * from '../../host/src/history-types';
 
-export type ObservedPage = Pick<PageObservation, 'text' | 'url' | 'title' | 'rows'> & {
+export type ObservedPage = Pick<PageObservation, 'text' | 'url' | 'title' | 'rows' | 'tables'> & {
   controls?: Pick<PageObservation['controls'][number], 'label' | 'rowHint' | 'href'>[];
   links?: string[][]; // Older archives.
 };
@@ -91,6 +91,9 @@ export class HistoryStore {
   }
   recordAssessment(id: string, source: string, call: string, assessment: Assessment) {
     return this.call<void>('recordAssessment', id, source, call, assessment);
+  }
+  reading(id: string, call: string) {
+    return this.call<unknown>('reading', id, call);
   }
   observation(id: string, call: string) {
     return this.call<ObservedPage | undefined>('observation', id, call);

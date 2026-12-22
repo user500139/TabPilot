@@ -94,16 +94,65 @@ describe('agent stop, interruption and submission delivery', () => {
 
   it('stops a model that keeps requesting tools once the inference budget is exhausted', async () => {
     let count = 0;
-    const { task, run } = await start(async () => toolCall('search-' + ++count, 'search_history', { query: '成本' }));
-    for (let i = 0; i < 51; i++) await run.step();
-    expect(count).toBe(50);
+    const closing: string[][] = [];
+    const { task, run } = await start(async ({ tools }) => {
+      if (++count >= 99) closing.push(tools.map(t => t.name).sort());
+      // An uncooperative provider can still return a tool outside the allowlist.
+      return toolCall('search-' + count, 'search_history', { query: '成本' });
+    });
+    await run.drive();
+    expect(count).toBe(100);
+    expect(closing).toEqual([['report_partial_result', 'update_plan'], ['report_partial_result']]);
     expect(await db.getRun(task.id)).toMatchObject({
       status: 'paused',
-      detail: expect.stringContaining('50'),
+      detail: expect.stringContaining('100'),
     });
     const replies = (await db.listMessages(task.conversationId)).filter((m) => m.role === 'assistant');
     expect(replies).toHaveLength(0); // The budget is a runtime notice, never an invented assistant reply.
-    expect(await db.listActions(task.id)).toHaveLength(50);
+    expect(await db.listActions(task.id)).toHaveLength(98);
+  });
+
+  it('does not charge a long confirmation wait to either side of the same Pi turn', async () => {
+    const reply = [submit('review'), answer('操作结束')];
+    const { run, task } = await start(async () => reply.shift());
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      expect((await run.step()).awaiting).toBe(true);
+      vi.setSystemTime(Date.now() + 60 * 60_000);
+      await run.confirm('review', true);
+      await run.drive();
+      expect(transport.execute).toHaveBeenCalledOnce();
+      expect((await db.getRun(task.id)).status).toBe('completed');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('continues beyond 100 requests when new page contents earn a larger allowance', async () => {
+    let round = 0;
+    transport.prepare.mockResolvedValue({ confirmation: null });
+    transport.execute.mockImplementation(async (_binding, _name, { offset }) => ({
+      summary: '已读取',
+      data: { offset, nextOffset: offset + 10, text: '章节 ' + offset },
+    }));
+    const task = await db.startRun((await db.createConversation()).id, '读取全部章节');
+    const notes: string[] = [];
+    const model = respondWith(async () => {
+      if (++round === 102) return answer('已核实全部章节');
+      // Only the last few calls gather new evidence.
+      if (round < 87) return toolCall('lookup-' + round, 'search_history', { query: '章节' });
+      return toolCall('read-' + round, 'dom_read', {
+        kind: 'page', source: '', offset: (round - 87) * 10,
+      });
+    });
+    const run = new PiTurn(task, binding, model, event => {
+      if (event.type === 'budget') notes.push(event.detail);
+    });
+    await run.drive();
+    expect(notes[0]).toContain('80%');
+    expect(notes[1]).toContain('150 次');
+    expect(round).toBe(102);
+    expect((await db.getRun(task.id)).status).toBe('completed');
   });
 
   it('remembers a failed click and its target after a later tool result is appended', async () => {
@@ -165,7 +214,7 @@ describe('agent stop, interruption and submission delivery', () => {
     const model = respondWith(async request => {
       requests.push(request);
       return requests.length === 1
-        ? toolCall('blind', 'dom_scroll', { target: 'document', delta: 200 })
+        ? toolCall('blind', 'dom_scroll', { axis: 'y', target: 'document', delta: 200 })
         : answer('先核对上一轮记录');
     });
     await new PiTurn(first, target, model, () => {}).drive();
@@ -186,7 +235,7 @@ describe('agent stop, interruption and submission delivery', () => {
     const old = 's-' + 'a'.repeat(24);
     const current = 's-' + 'b'.repeat(24);
     transport.observe.mockResolvedValue({ text: '组件', controls: [], scrollAreas: [{ target: current }] });
-    const choices = [toolCall('old', 'dom_scroll', { target: old, delta: 200 }), answer('目标已变化')];
+    const choices = [toolCall('old', 'dom_scroll', { axis: 'y', target: old, delta: 200 }), answer('目标已变化')];
     const { task, run } = await start(async () => choices.shift(), '继续查看');
     await run.drive();
     expect(await db.listActions(task.id)).toMatchObject([
@@ -462,13 +511,13 @@ describe('agent stop, interruption and submission delivery', () => {
   it('saves a partial answer on the last round without dispatching another browser operation', async () => {
     let calls = 0;
     const { run, task } = await start(async () => {
-      const last = ++calls === 50;
+      const last = ++calls === 100;
       return last
         ? toolCall('round-' + calls, 'report_partial_result', { answer: '权限已核实，consumer 列表仍待核实。' })
         : toolCall('round-' + calls, 'search_history', { query: '权限' });
     });
-    for (let i = 0; i < 51; i++) await run.step();
-    expect(calls).toBe(50);
+    await run.drive();
+    expect(calls).toBe(100);
     expect(await db.getRun(task.id)).toMatchObject({ status: 'paused' });
     const messages = await db.listMessages(task.conversationId);
     expect(messages.at(-1)?.text).toContain('权限已核实，consumer 列表仍待核实。');
@@ -478,15 +527,15 @@ describe('agent stop, interruption and submission delivery', () => {
   it('leaves an explicitly approved final-round submission unverified and sends it only once', async () => {
     let calls = 0;
     const { run, task } = await start(async () => {
-      if (++calls === 50) return submit('last-submit');
+      if (++calls === 98) return submit('last-submit');
       return toolCall('round-' + calls, 'search_history', { query: '报名' });
     });
-    for (let i = 0; i < 50; i++) await run.step();
+    await run.drive();
     expect((await db.getRun(task.id))?.status).toBe('awaiting_confirmation');
     expect(transport.execute).not.toHaveBeenCalled();
     await run.confirm('last-submit', true);
-    await run.step();
-    expect(calls).toBe(50);
+    await run.drive();
+    expect(calls).toBe(100);
     expect(transport.execute).toHaveBeenCalledTimes(1);
     expect((await db.getRun(task.id))?.status).toBe('uncertain');
     expect((await db.getRun(task.id))?.detail).toContain('提交已发出，结果待核对');
@@ -542,7 +591,7 @@ describe('agent stop, interruption and submission delivery', () => {
       .mockResolvedValueOnce(answer('候选答案')).mockImplementationOnce(async () => {
         if (mode === 'timeout') throw new Error('复核超时');
         if (mode === 'tool') return submit('forbidden');
-        if (mode === 'deadline') vi.setSystemTime(Date.now() + 300_001);
+        if (mode === 'deadline') vi.setSystemTime(Date.now() + 900_001);
         return answer('已核实的答案');
       });
     const { run, task } = await start(respond, '查一下记录', { reviewAnswers: true });

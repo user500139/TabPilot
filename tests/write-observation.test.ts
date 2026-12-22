@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import type { PageObservation } from '../extension/browser/page';
 import { checkArgs } from '../extension/browser/tools';
-import { observeAfterWrite } from '../extension/browser/write-observation';
+import { conditionMet, observeAfterWrite, waitForPage } from '../extension/browser/write-observation';
 
 const page = (text: string): PageObservation => ({
   url: 'http://localhost/', origin: 'http://localhost', title: '查询', viewport: { width: 800, height: 600 },
@@ -53,4 +53,53 @@ it('can match a target repeated in a newly visible result row', async () => {
   const after = page('目标 Topic\n目标 Topic');
   const result = await observeAfterWrite(before, ['目标 Topic'], async () => after, async () => 'new', signal());
   expect(result).toMatchObject({ status: 'matched', evidence: ['目标 Topic'] });
+});
+
+it('uses rendered table columns and control values in post-write evidence', async () => {
+  const sample = (cell: string, value: string): PageObservation => ({
+    ...page('order #9'), controls: [{ ref:'r-a', label:'Order', role:'textbox', value, disabled:false }],
+    tables: [{ columns:['ID','Status'], rows:[{ index:2, cells:['9', cell] }], truncated:false }],
+  });
+  const before = sample('pending','A'), after = sample('ready','B');
+  for (const match of ['ready','B']) {
+    const result = await observeAfterWrite(before, [match], async () => after, async () => 'x', signal());
+    expect(result).toMatchObject({ status:'matched', evidence:[match] });
+  }
+});
+
+it('waits for independent state changes without dispatching another action', async () => {
+  const before = page('Loading');
+  const after: PageObservation = {
+    ...page('Done'), pageVisit: 2,
+    controls: [{ref:'r-task',role:'checkbox',label:'Item',checked:true,disabled:false}],
+    tables: [{columns:['Result'], columnIndexes:[12], rows:[{index:17,cells:['paid']}],truncated:false}],
+  };
+  for (const [condition,subject,expected] of [
+    ['textGone','','Loading'], ['visible','Item',''], ['checked','r-task',''], ['urlChanged','',''],
+    ['tableChanged','1',''], ['cell','1,17,12','paid'], ['enabled','Item',''],
+  ]) {
+    const args = {condition,subject,expected,timeoutMs:0};
+    checkArgs('dom_wait',args);
+    const result = await waitForPage(args, async () => after, () => {}, before);
+    expect(result.data.status).toBe('matched');
+  }
+  expect(conditionMet({condition:'textGone',expected:'Loading'}, {...after,truncated:true})).toBe(false);
+  expect(conditionMet({condition:'cell',subject:'1,17,1',expected:'paid'},after)).toBe(false);
+  expect(() => checkArgs('dom_wait', { condition:'url', subject:'', expected:'/', timeoutMs:16000 })).toThrow();
+});
+
+it('ignores unrelated option clipping and does not treat a busy table as settled', () => {
+  const prior: PageObservation = {...page('Loading'),tables:[{
+    columns:['State'],rows:[{index:2,cells:['before']}],truncated:false,
+  }]};
+  const current: PageObservation = {
+    ...page('Ready'),truncated:true,textTruncated:false,controlsTruncated:false,
+    controls:[{ref:'r-long',role:'combobox',label:'List',value:'A',disabled:false,truncated:true}],
+    tables:[{columns:['State'],rows:[],truncated:false,
+      coverage:{scope:'rendered',renderedRows:0,indexed:false,headers:1,busy:true}}],
+  };
+  expect(conditionMet({condition:'tableChanged',subject:'1'},current,prior)).toBe(false);
+  expect(conditionMet({condition:'textGone',expected:'Loading'},current,prior)).toBe(true);
+  expect(conditionMet({condition:'hidden',subject:'Previous'},current,prior)).toBe(true);
+  expect(conditionMet({condition:'value',subject:'List',expected:'A'},current,prior)).toBe(true);
 });

@@ -1,10 +1,11 @@
+import { checkArgs } from '../browser/tools';
 import { fingerprint } from '../history/action-descriptor';
 import {
   bindTab, BrowserActionError, browserTools, executeAction, isActivationTool, isWriteTool, observe, pageRevision, playwrightReady,
-  prepareAction, releaseBrowser, type Binding, type HostRpc, type PageObservation,
+  prepareAction, releaseBrowser, type Binding, type BrowserResult, type HostRpc, type PageObservation,
 } from '../browser';
 import { watchOpenedTab } from '../browser/opened-tab';
-import { observeAfterWrite } from '../browser/write-observation';
+import { observeAfterWrite, waitForPage } from '../browser/write-observation';
 import { historyStore as db, type Run } from '../history';
 
 export type BrowserTarget = Pick<Binding, 'tabId' | 'origin'> & { bind: () => Promise<Binding> };
@@ -36,6 +37,7 @@ export class BrowserSession {
   private candidate?: BrowserTarget;
   private binding?: Binding;
   private offline = new Set<string>();
+  private parents: Binding[] = [];
   private urls = new Set<string>();
   private activation?: AbortController;
 
@@ -123,6 +125,12 @@ export class BrowserSession {
   async prepare(name: string, args: Args, current: PageObservation | undefined, reviewActions: boolean) {
     if (!this.attached && isWriteTool(name))
       throw new BrowserActionError('needs_observation', '请先调用 dom_observe 获取本轮网页、控件和 scrollAreas，再根据最新观察操作。');
+    if (name === 'dom_scan') {
+      checkArgs(name, args);
+      if (!current) throw new BrowserActionError('needs_observation', '请先观察待扫描的列表');
+      // The dispatcher checks each inner scroll/click with its own live ref.
+      return { clickTarget: undefined, permission: undefined };
+    }
     if (name === 'dom_scroll' && !current?.scrollAreas?.some(area => area.target === args.target))
       throw new BrowserActionError('needs_observation', '请使用最新 scrollAreas 中的 target，区域已变化时先调用 dom_observe。');
     const binding = await this.acquire();
@@ -136,7 +144,9 @@ export class BrowserSession {
       this.remember(args.url);
     }
     const preparation = await prepareAction(binding, name, args);
-    const permission = await authorization(this.run.id, args, preparation, reviewActions);
+    const mustReview = ['dom_upload', 'cdp_dialog', 'cdp_download'].includes(name);
+    const permission = await authorization(this.run.id, args, preparation, reviewActions || mustReview);
+    if (mustReview && !permission?.review) throw new Error('操作必须在侧栏确认');
     return { clickTarget: preparation.clickTarget, permission };
   }
 
@@ -158,11 +168,31 @@ export class BrowserSession {
 
   async execute(
     name: string, args: Args, approval: string | undefined, expectedRef: string | undefined,
-    before: PageObservation | undefined, expected: string[],
+    before: PageObservation | undefined, expected: string[], attachments?: import('../browser/upload').Attachment[],
   ) {
     const binding = this.binding;
     if (!binding) throw new Error('未接入网页');
     this.signal.throwIfAborted();
+    if (name === 'dom_wait')
+      return { result: await waitForPage(args, () => this.read(), () => this.signal.throwIfAborted(), before) };
+    if (name === 'dom_history' && args.direction === 'return') {
+      const parent = this.parents.at(-1);
+      if (!parent || parent.origin !== binding.origin || await pageRevision(parent) === undefined)
+        throw new BrowserActionError('needs_observation', '来源标签页已变化或不存在');
+      this.signal.throwIfAborted();
+      await chrome.tabs.update(parent.tabId, { active: true });
+      const restored = await bindTab(parent.tabId, parent.origin);
+      this.signal.throwIfAborted();
+      await db.updateRun(this.run.id, { tabId: parent.tabId }, 'running');
+      this.parents.pop();
+      this.binding = restored;
+      this.run.tabId = parent.tabId;
+      await releaseBrowser(binding, this.rpc).catch(() => {});
+      this.changed();
+      const after = await observeAfterWrite(before, expected, () => this.read(), () => pageRevision(restored), this.signal);
+      const result: BrowserResult = { summary: '已返回来源标签页', data: { dispatched: true, direction: 'return' } };
+      return { result, after, followed: false };
+    }
     const activating = isActivationTool(name);
     const opened = activating ? watchOpenedTab(binding.tabId, binding.origin, this.signal) : undefined;
     this.activation = activating ? new AbortController() : undefined;
@@ -177,6 +207,7 @@ export class BrowserSession {
       this.signal.throwIfAborted();
       const child = await bindTab(tabId, binding.origin);
       this.signal.throwIfAborted();
+      this.parents.push(binding);
       this.binding = child;
       this.run.tabId = tabId;
       followed = true;
@@ -185,7 +216,7 @@ export class BrowserSession {
     };
     try {
       const result = await executeAction(
-        binding, name, args, this.rpc, approval, dispatchSignal, expectedRef, this.rawScreenshots,
+        binding, name, args, this.rpc, approval, dispatchSignal, expectedRef, this.rawScreenshots, attachments,
       );
       this.activation = undefined;
       if (!isWriteTool(name)) return { result };

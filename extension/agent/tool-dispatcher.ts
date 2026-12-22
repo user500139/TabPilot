@@ -1,8 +1,11 @@
+import { validFiles, type Attachment } from '../browser/upload';
+import { scanList } from './list-scan';
 import { historyStore as db, type Run, type RunStatus } from '../history';
 import { browserTools, isBrowserTool, isWriteTool, type ClickReceipt, type ClickTarget } from '../browser';
 import { BrowserSession, type Authorization } from './browser-session';
 import { PageObservations, type PreparedCall, type RetryRejection, type ToolResult } from './page-observations';
 import { eventKey, RepetitionDetector } from './repetition';
+import { TurnRecovery } from './recovery';
 import { Outcomes } from './outcomes';
 import { executeSessionTool } from './session-tools';
 import {
@@ -10,8 +13,8 @@ import {
   type Note, type ToolRequest,
 } from './protocol';
 
-type Call = PreparedCall & { eventKey: string };
-type Receipt = { id: string; text: string; image?: string; error: boolean };
+type Call = PreparedCall & { eventKey: string; attachments?: Attachment[] };
+type Receipt = { id: string; text: string; image?: string; error: boolean; progress?: true };
 
 export function errorText(error: unknown) {
   return error instanceof Error ? error.message : String(error);
@@ -27,6 +30,7 @@ export const schemas = [...historyTools, planTool, ...browserTools, listTool, ob
 // call resumes at the same dispatch gate as a call that needed no review.
 export class ToolDispatcher {
   private readonly repetition = new RepetitionDetector();
+  private readonly recovery = new TurnRecovery();
   private readonly pages: PageObservations;
   private pending?: Call;
   private executing?: Call;
@@ -43,6 +47,7 @@ export class ToolDispatcher {
     private check: () => void,
     private finish: (status: RunStatus, detail: string, partial?: { id: string; answer: string }) => Promise<void>,
     private signal: AbortSignal,
+    private confirmation: (callId: string, waiting: boolean) => Promise<void>,
   ) {
     this.outcomes = new Outcomes(record);
     this.pages = new PageObservations(browser, this.repetition);
@@ -50,17 +55,21 @@ export class ToolDispatcher {
   }
 
   get awaiting() { return !!this.pending; }
+  get incompleteScan() { return this.recovery.incomplete; }
   get inflightWrite() { return !!this.executing && isWriteTool(this.executing.name); }
   matches(callId: string) { return this.pending?.id === callId; }
 
   takeReceipt() {
     const receipt = this.receipt;
     this.receipt = undefined;
+    const review = !this.outcomes.pending && this.recovery.review();
+    if (receipt && review) return { ...receipt, review };
     return receipt;
   }
 
   steer(text: string) {
     this.revision++;
+    this.recovery.reset();
     this.browser.interruptActivation();
     this.repetition.resetRoutes();
     this.browser.rememberUrls(text);
@@ -86,7 +95,7 @@ export class ToolDispatcher {
     }).map(tool => tool.name);
   }
 
-  private feedback(call: Call, payload: Record<string, unknown>, image?: string) {
+  private feedback(call: Call, payload: Record<string, unknown>, image?: string, advanced = false) {
     const { id, notices } = call;
     const text = JSON.stringify({
       ...payload,
@@ -94,6 +103,7 @@ export class ToolDispatcher {
       ...(this.outcomes.canAssess && { outcomes: this.outcomes.describe() }),
     });
     this.receipt = { id, text, image, error: !!payload.error };
+    if (advanced && call.revision === this.revision) this.receipt.progress = true;
   }
 
   async handle(choice: ToolRequest, active: string[]) {
@@ -105,6 +115,7 @@ export class ToolDispatcher {
     };
     if (revision !== this.revision)
       return this.feedback(call, { error: '用户已追加说明，旧操作未执行。' });
+    if (choice.reviewed) this.recovery.acknowledgeReview();
     const blocked = this.repetition.blocked(call.eventKey);
     if (!valid || (!blocked && !active.includes(name))) {
       call.notices.push(`第 ${round} 轮失败：${name} · 未知工具或参数无效`);
@@ -114,6 +125,10 @@ export class ToolDispatcher {
       const answer = args.answer;
       if (typeof answer !== 'string' || !answer.trim())
         return this.feedback(call, { error: '请写明进展和阻塞原因' });
+      if (choice.budget?.phase !== 'closing' && !this.outcomes.pending) {
+        const hint = this.recovery.reconsider(active);
+        if (hint) return this.feedback(call, { error: hint, code: 'continuation_available' });
+      }
       return this.finish('paused', '执行已暂停', { id, answer: answer.trim() });
     }
 
@@ -151,6 +166,7 @@ export class ToolDispatcher {
   }
 
   private async rejectRepeat(call: Call, rejection: RetryRejection) {
+    this.recovery.clear();
     if ('changed' in rejection) {
       const summary = '已观察到先前操作后的变化，请先核对最新网页。此次未再次派发。';
       await db.markAction(this.record.id, call.id, 'rejected', { summary });
@@ -163,22 +179,26 @@ export class ToolDispatcher {
 
   private async requestConfirmation(call: Call, { preview, repeat }: Authorization) {
     this.pending = call;
-    await db.updateRun(this.record.id, { status: 'awaiting_confirmation', detail: '等待用户确认操作' }, 'running');
+    await this.confirmation(call.id, true);
     this.check();
     const warning = repeat ? '此前已派发过相同操作。确认后将再次执行，请先核对是否需要重复。\n' : '';
-    this.note({ type: 'confirmation', callId: call.id, preview: warning + preview });
+    this.note({ type: 'confirmation', callId: call.id, preview: warning + preview, ...(call.name === 'dom_upload' && { upload: true }) });
   }
 
-  async confirm(callId: string, approved: boolean) {
+  async confirm(callId: string, approved: boolean, files?: unknown) {
     const call = this.pending;
     if (!call || call.id !== callId) throw new Error('确认已失效');
+    if (approved && call.name === 'dom_upload') {
+      if (!validFiles(files)) throw new Error('缺少本次用户选择的文件');
+      call.attachments = files;
+    }
+    if (approved) await this.confirmation(callId, false);
     this.pending = undefined;
     this.check();
     if (!approved) {
       await db.markAction(this.record.id, callId, 'rejected');
       return this.finish('stopped', '用户拒绝了操作。');
     }
-    await db.updateRun(this.record.id, { status: 'running', detail: '' }, 'awaiting_confirmation');
     return this.dispatch(call, true);
   }
 
@@ -222,17 +242,26 @@ export class ToolDispatcher {
 
   private async executeBrowser(call: Call) {
     const { name, args, permission, clickTarget } = call;
+    const before = this.pages.current;
     const expected = this.repetition.expectations(call.operation, (args.waitForText as string[] | undefined) ?? []);
     let execution;
     try {
-      execution = await this.browser.execute(name, args, permission?.preview, clickTarget?.ref, this.pages.current, expected);
+      if (name === 'dom_scan') {
+        const result = await scanList(this.browser, before!, args, this.record.conversationId, () => {
+          this.check();
+          if (call.revision !== this.revision) throw Object.assign(new Error('扫描已停止'), { code: 'cancelled' });
+        });
+        await this.pages.refresh(call.notices);
+        return this.succeed(call, result, before);
+      }
+      execution = await this.browser.execute(name, args, permission?.preview, clickTarget?.ref, before, expected, call.attachments);
     } catch (error) {
       return this.fail(call, error, 'execute');
     }
-    return this.succeed(call, this.pages.record(call, execution, expected));
+    return this.succeed(call, this.pages.record(call, execution, expected), before);
   }
 
-  private async succeed(call: Call, result: ToolResult) {
+  private async succeed(call: Call, result: ToolResult, before?: PageObservations['current']) {
     const { id, name, operation, clickTarget, permission } = call;
     const { summary, data, image, observation, progress, scroll } = result;
     const target = clickDetails(clickTarget, result.receipt);
@@ -247,10 +276,12 @@ export class ToolDispatcher {
     if (observation || image) this.outcomes.observed(id);
     this.repetition.succeeded(call.eventKey);
     if (operation) this.repetition.succeeded(operation.key);
+    const advanced = call.revision === this.revision && isBrowserTool(name) &&
+      await this.recovery.observed(call, result, before, this.pages.current);
     this.feedback(call, {
       summary, actionId, data, progress, page: observation?.page,
       target: target && { ...target, rowHint: clickTarget?.rowHint },
-    }, image);
+    }, image, advanced);
   }
 
   // A missing journal reply can hide a committed grant or receipt. Keep any
@@ -274,7 +305,7 @@ export class ToolDispatcher {
     if (call.revision !== this.revision && (phase === 'prepare' || code === 'cancelled'))
       return this.rejectSuperseded(call);
     const write = phase === 'execute' && isWriteTool(name);
-    if (write && name === 'dom_fill' && (code === 'edit_blocked' || code === 'edit_unverified' || code === 'unknown_result')) {
+    if (write && ['dom_fill', 'cdp_type', 'dom_select', 'dom_select_options'].includes(name) && (code === 'edit_blocked' || code === 'edit_unverified' || code === 'unknown_result')) {
       const reason = code === 'edit_blocked' ? '填写已暂停' : '填写结果待核对';
       const detail = reason + '。' + message + '。本次填写未执行发送或提交。';
       await db.markAction(this.record.id, id, code === 'edit_blocked' ? 'failed' : 'unknown', { summary: detail });
@@ -315,6 +346,7 @@ export class ToolDispatcher {
     const count = this.repetition.failure(key, code, message, `第 ${round} 轮 · ${line}`, page);
     notices.push(`第 ${round} 轮失败（累计 ${count} 次） ${line}`);
     const reason = this.repetition.blocked(key);
+    if (isBrowserTool(name) && call.revision === this.revision) this.recovery.failed(call, code, !!reason);
     if (reason) notices.push(reason + '。请选择其他操作；没有可行路径时使用 report_partial_result 说明阻塞。');
     this.feedback(call, { error: message, code, target, failureCount: count, retryBlocked: !!reason });
   }

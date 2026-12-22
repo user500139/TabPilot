@@ -1,4 +1,9 @@
 import { isBridgeApproval } from '../host/src/shared/bridge-approval';
+import { maxTime } from '../host/src/shared/turn-budget';
+
+// pi.next can span compaction and more than one model request. Let the
+// host publish its terminal event before treating the transport as lost.
+const promptTimeout = maxTime + 10_000;
 
 type Pending = {
   chunks?: string[];
@@ -104,7 +109,7 @@ export class NativeClient {
   request<T = unknown>(
     method: string,
     params: object = {},
-    timeout = method === 'pw.status' ? 1200 : method === 'pi.next' ? 310_000 : 47_000,
+    timeout = method === 'pw.status' ? 1200 : method === 'pi.next' ? promptTimeout : 47_000,
   ): Promise<T> {
     const port = this.connect();
     const id = crypto.randomUUID();
