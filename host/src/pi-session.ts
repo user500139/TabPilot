@@ -1,6 +1,10 @@
 import type { AgentSession, ToolDefinition } from '@earendil-works/pi-coding-agent';
 import { contentText, type ImageContent } from '@earendil-works/pi-ai';
+import { compile } from '@earendil-works/pi-schema';
+import { formats } from '@earendil-works/pi-schema/formats';
 import { PiHistory } from './history.js';
+import { executionStatus } from './journal.js';
+import { localFailure } from './local-llm.js';
 import { createPiSession, reviewAnswer, type Route } from './pi-runtime.js';
 import { cleanToolText } from './redaction.js';
 import { resolveModel } from './pi.js';
@@ -18,7 +22,7 @@ type Event =
       budget: BudgetSnapshot; reviewed?: true }
   | { type: 'answer'; text: string; round: number }
   | { type: 'paused'; detail: string };
-type Options = { instructions: string; tools: Schema[]; active: string[]; review?: boolean };
+type Options = { instructions: string; tools: Schema[]; active: string[]; review?: boolean; rawScreenshots?: boolean };
 
 // At any time exactly one side can be waiting. A stopped prompt remembers
 // its terminal event even if Chrome still holds a previously delivered tool.
@@ -39,12 +43,17 @@ class Prompt {
   private readonly budget = new TurnBudget();
   private readonly scope = new ScopeReview();
   private revision = 0;
-  private sampled = 0;
+  // The first user message is revision zero. Only a user message actually
+  // consumed by Pi advances the sample, including a restarted review.
+  private sampled = -1;
   private browserUsed = false;
   private state: Exchange = { type: 'model', event: Promise.withResolvers<Event>() };
   private readonly names = new Set<string>();
   private timer?: ReturnType<typeof setTimeout>;
   private readonly queued: string[] = [];
+  private steering = Promise.resolve();
+  private reviewing?: AbortController;
+  private finished = false;
 
   constructor(
     private history: PiHistory,
@@ -78,20 +87,31 @@ class Prompt {
     this.session.setActiveToolsByName(names.filter((name) => this.names.has(name)));
     return this.session.getActiveToolNames();
   }
-  private definition(schema: Schema): ToolDefinition {
+  private definition(schema: Schema, strict: boolean, rawScreenshots: boolean): ToolDefinition {
     const { name, description, parameters } = schema;
     if (
-      !/^(?:dom_|cdp_|pw_)\w+$|^(?:search_history|read_history|read_operations|read_observation|update_plan|record_outcome|report_partial_result|record_result_list)$/.test(
+      !/^(?:dom_|cdp_|pw_)\w+$|^(?:search_history|read_history|read_operations|read_observation|read_result_range|update_plan|record_outcome|report_partial_result|record_result_list)$/.test(
         name,
       )
     )
       throw new HostError('INVALID_TOOL', '不支持的扩展工具');
     this.names.add(name);
+    const validator = compile(parameters, { formats });
     return {
       name,
       label: name,
       description,
       parameters,
+      ...(strict && { constrainedSampling: { type: 'json_schema' as const, strict: 'require' as const } }),
+      // Pi's subsequent parser coerces strings, numbers and null. Validate the
+      // provider's original values first, before even a confirmation can run.
+      prepareArguments(args) {
+        if (!validator.check(args)) {
+          const issue = validator.errors(args)[0];
+          throw new Error('工具参数不符合声明，未执行。请修正 ' + (issue.path || '参数') + '：' + issue.message);
+        }
+        return args;
+      },
       executionMode: 'sequential',
       execute: async (id, args) => {
         if (this.state.type !== 'model') throw stopped();
@@ -112,8 +132,9 @@ class Prompt {
           if (match) content.push({ type: 'image', mimeType: match[1], data: match[2] });
         }
         return {
-          content, details: { runId: this.id }, isError: result.error,
-          terminate: name === 'report_partial_result' && !result.error,
+          content, details: { runId: this.id, ...(result.image && { rawScreenshot: rawScreenshots }) },
+          isError: result.error,
+          terminate: this.controller.signal.aborted || (name === 'report_partial_result' && !result.error),
         };
       },
     };
@@ -122,57 +143,81 @@ class Prompt {
   private async run(options: Options): Promise<Event> {
     const route = await this.resolve();
     const signal = this.controller.signal;
+    const rawScreenshots = options.rawScreenshots === true;
     signal.throwIfAborted();
     const session = await createPiSession(
       this.history.dir,
       this.history.manager(this.id),
       route,
       string(options.instructions, 64000, 'instructions'),
-      options.tools.map(s => this.definition(s)),
+      options.tools.map(s => this.definition(s, route.model.api === 'openai-responses', rawScreenshots)),
       signal,
       this.budget,
       this.scope,
+      rawScreenshots,
     );
     this.session = session;
     try {
       signal.throwIfAborted();
       this.active(options.active);
       session.subscribe((event) => {
+        if (event.type === 'message_start' && event.message.role === 'user') this.sampled++;
         if (event.type === 'turn_start') {
-          this.sampled = this.revision;
           const reason = this.budget.startRound();
           if (reason) void this.stop(reason);
         }
       });
-      const input = this.history.getRun(this.id).input;
-      const prompt = session.prompt(input, { expandPromptTemplates: false });
-      for (const text of this.queued.splice(0)) await session.steer(text);
-      await prompt;
-      await session.waitForIdle();
-      signal.throwIfAborted();
-      const last = session.messages.findLast(m => m.role === 'assistant');
-      if (!last || last.stopReason !== 'stop') throw incomplete();
-      let answer = contentText(last.content, '\n').trim();
-      if (!answer) throw incomplete();
-      if (options.review && this.browserUsed && this.budget.snapshot.phase !== 'closing') {
-        // An expired optional review keeps the original answer.
-        clearTimeout(this.timer);
-        answer = await reviewAnswer(session, answer, this.budget.deadline, signal);
+      let input = this.history.getRun(this.id).input;
+      for (;;) {
+        const prompt = session.prompt(input, { expandPromptTemplates: false });
+        for (const text of this.queued.splice(0)) await session.steer(text);
+        await prompt;
+        await session.waitForIdle();
+        await this.steering;
+        signal.throwIfAborted();
+        if (session.pendingMessageCount) this.queued.unshift(...session.clearQueue().steering);
+        const last = session.messages.findLast(m => m.role === 'assistant');
+        if (!last || last.stopReason !== 'stop') throw localFailure(last) ?? incomplete();
+        let answer = contentText(last.content, '\n').trim();
+        if (!answer) throw incomplete();
+        if (!this.queued.length && options.review && this.browserUsed && this.budget.snapshot.phase !== 'closing') {
+          // Expiry alone keeps the candidate. New input invalidates the review
+          // and must start a prompt because Pi's agent loop is already idle.
+          clearTimeout(this.timer);
+          this.reviewing = new AbortController();
+          answer = await reviewAnswer(session, answer, this.budget.deadline,
+            AbortSignal.any([signal, this.reviewing.signal]));
+          this.reviewing = undefined;
+        }
+        signal.throwIfAborted();
+        const addition = this.queued.shift();
+        if (!addition) return { type: 'answer', text: answer, round: this.budget.round };
+        const manager = session.sessionManager;
+        const candidate = manager.getEntries().findLast(e => e.type === 'message' && e.message.role === 'assistant');
+        if (candidate) manager.appendContextEdit(candidate.id, null);
+        session.refreshContext();
+        input = addition;
+        this.scheduleTimeout();
       }
-      signal.throwIfAborted();
-      return { type: 'answer', text: answer, round: this.budget.round };
     } finally {
+      this.finished = true;
       session.dispose();
     }
   }
   async steer(text: string) {
-    if (this.controller.signal.aborted) throw stopped();
+    if (this.controller.signal.aborted || this.finished) throw stopped();
     this.revision++;
     this.scope.clear();
-    if (this.session) await this.session.steer(text);
-    else this.queued.push(text);
+    const session = this.session;
+    if (session && !this.reviewing) {
+      this.steering = this.steering.then(async () => { await session.steer(text); });
+      await this.steering;
+    } else {
+      this.queued.push(text);
+      this.reviewing?.abort();
+    }
   }
-  stop(detail = '本轮已停止', partialCallId?: unknown): Promise<Event> {
+  stop(detail = '本轮已停止', partialCallId?: unknown, status?: unknown): Promise<Event> {
     const pending = this.state;
     if (pending.type === 'paused') return pending.event;
     clearTimeout(this.timer);
@@ -183,7 +228,15 @@ class Prompt {
     else if (pending.name === 'report_partial_result' && pending.id === partialCallId) {
       // Only the accepted partial report completes as a successful tool.
       pending.reply.resolve({ id: pending.id, text: '执行已暂停', error: false });
-    } else pending.reply.reject(stopped());
+    } else {
+      let action = this.history.listActions(this.id).find(action => action.callId === pending.id);
+      // Stopping at the review card cannot leave an executable reservation.
+      // Never settle a dispatched action here. Its browser result may still arrive.
+      if (action?.status === 'reserved')
+        action = this.history.markAction(this.id, pending.id, 'rejected', { dispatched: false });
+      const text = executionStatus(status, detail, action);
+      pending.reply.resolve({ id: pending.id, text, error: true });
+    }
 
     // A stop and a late receipt share the same terminal event. Wait for Pi
     // to persist the tool cancellation, but never wait on a slow provider.
@@ -273,7 +326,8 @@ export class PiService {
     const id = string(params.runId, 64, 'runId');
     let prompt = this.prompts.get(id);
     if (method === 'pi.stop') {
-      await prompt?.stop(undefined, params.partialCallId);
+      await prompt?.stop(typeof params.detail === 'string' ? params.detail : undefined,
+        params.partialCallId, params.status);
       this.prompts.delete(id);
       return true;
     }
@@ -284,7 +338,10 @@ export class PiService {
     if (this.history.getRun(id).status !== 'running') throw stopped();
     if (method === 'pi.steer') {
       if (!prompt) throw stopped();
-      await prompt.steer(string(params.text, 16000, 'text'));
+      const text = string(params.text, 16000, 'text');
+      await prompt.steer(text);
+      if (params.display === true)
+        this.history.appendMessage(this.history.getRun(id).conversationId, { role: 'user', runId: id, text });
       return true;
     }
     if (method !== 'pi.next') throw new HostError('INVALID_METHOD', '未知对话请求');

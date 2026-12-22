@@ -11,7 +11,7 @@ export async function checkListScan(fixture) {
   await checkScrollThenPage(fixture, true);
 }
 
-async function scanPages(worker, binding, source, plan) {
+export async function scanPages(worker, binding, source, plan) {
   return worker.evaluate(async ({ binding, source, plan }) => {
     const conversation = await historyStore.createConversation('分页核对');
     const task = await historyStore.startRun(conversation.id, '逐页核对数量大于二的批次');

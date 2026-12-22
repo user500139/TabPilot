@@ -4,6 +4,7 @@ import { isClickTool } from '../browser/effects';
 import { numberedNext } from '../browser/pagination';
 import { fingerprint } from '../history/action-descriptor';
 import type { ScanData } from './list-scan';
+import { manualCoverage, manualStep, type ManualCoverage } from './list-manual';
 import { adjacent, listSource, sameSource, type ListWindow, type Pager } from './list-source';
 import type { PreparedCall, ToolResult } from './page-observations';
 
@@ -11,6 +12,7 @@ type Continuation = { tool: string; hint: string; offset?: number; source?: stri
 type RangeResult = ReturnType<typeof readRange | typeof findInPage>;
 type Arrival = Pick<ListWindow, 'identity' | 'route' | 'filters' | 'number'> & { control?: Pager };
 type ScanRoute = { source: number; arrival?: Arrival; boundary?: boolean; restart?: string };
+type Gap = Pick<ListWindow, 'coverageKey' | 'pageSize'> & { reason: string };
 
 // A scan goal survives a planning note, observation, or failed navigation.
 // These are useful steps, but none of them accounts for the missing rows.
@@ -23,6 +25,8 @@ function coverageGap(scan: ScanData, singlePage: boolean) {
 }
 
 function changeMode(reason: string): Continuation | undefined {
+  if (reason === 'unverified_pagination')
+    return { tool: 'dom_observe', hint: '当前只读到已渲染行。检查列表和整页的滚动范围，滚到页末核实分页器，再按原条件从第一页开始扫描' };
   if (reason === 'need_scroll')
     return { tool: 'dom_scan', hint: '按原范围选择表格的 verticalTarget，清空 cursor，用 scroll 从页首核对' };
   if (reason === 'need_paging')
@@ -114,12 +118,20 @@ export class TurnRecovery {
   private next?: Continuation;
   private list?: ScanRoute;
   private prompted = false;
-  private gaps = new Map<string, string>();
+  private gaps = new Map<string, Gap>();
+  private manual?: ManualCoverage;
+  private published = new WeakSet<PageObservation>();
 
-  get incomplete() { return this.gaps.values().next().value; }
+  get incomplete() { return this.gaps.values().next().value?.reason; }
+
+  undelivered(scan: ScanData) {
+    if (scan.scope !== 'sample') this.gaps.set(scan.listId, { reason: '列表扫描批次未交付，请核实原列表后用 latest 取回。' });
+  }
 
   reset() {
     this.clear();
+    this.manual = undefined;
+    this.published = new WeakSet();
     this.gaps.clear();
     this.prompted = false;
   }
@@ -176,21 +188,27 @@ export class TurnRecovery {
   }
 
   private async scanned(call: PreparedCall, scan: ScanData, prior?: ScanRoute, page?: PageObservation) {
-    const scope = call.args.scope ?? scan.scope;
+    const scope = call.args.scope === 'list_fixed' ? 'list' : call.args.scope ?? scan.scope;
     const source = Number(call.args.source);
     const singlePage = scope === 'single_page';
     if (scope !== 'sample') {
-      // A different table or a narrower scan cannot clear this obligation.
-      // Traversal mode, handles and projected output columns may change.
-      const { filterColumn, operator, value, minOccurrences, columns } = call.args;
-      // A page number can first appear halfway through the same scan.
-      const table = page?.tables?.[source - 1];
-      const goal = JSON.stringify([page?.origin, source, table?.label, table?.columns, singlePage,
-        filterColumn && [filterColumn, operator, value], minOccurrences && [minOccurrences, columns]]);
-      if (scan.complete) this.gaps.delete(goal);
-      else {
+      // Use the original verified scan identity, never the page after a
+      // private refresh. Older receipts need a best-effort reconstruction.
+      const goal = scan.listId ?? (page && (await listSource(page,
+        { ...call.args, mode: 'current', nextRef: '' }).read(page))?.goal) ?? 'unknown-' + call.id;
+      const { coverageKey, pageSize } = scan;
+      if (scan.complete) {
+        this.gaps.delete(goal);
+        // A larger (or smaller) page size starts a new scan, never a
+        // continuation. Only its complete result can replace the old gap.
+        if (scope === 'list' && coverageKey && pageSize && scan.coverage.firstPage === 1) {
+          for (const [id, gap] of this.gaps)
+            if (gap.coverageKey === coverageKey && gap.pageSize && gap.pageSize !== pageSize)
+              this.gaps.delete(id);
+        }
+      } else {
         const gap = coverageGap(scan, singlePage);
-        this.gaps.set(goal, gap);
+        this.gaps.set(goal, { reason: gap, coverageKey, pageSize });
         if (!singlePage && (scan.coverage.firstPage ?? 1) > 1) {
           this.list = { source, restart: goal };
           this.next = startOfList(page);
@@ -237,7 +255,26 @@ export class TurnRecovery {
     const list = this.list, previous = this.next;
     this.clear();
 
-    if (name === 'dom_scan') return this.scanned(call, data as ScanData, list, after);
+    if (name === 'dom_scan') {
+      const scan = data as ScanData;
+      this.manual = await manualCoverage(call, scan, before, !!before && this.published.has(before));
+      return this.scanned(call, scan, list, after);
+    }
+
+    const page = result.observation?.page;
+    if (page) {
+      this.published.add(page);
+      if (this.manual) {
+        const status = await manualStep(this.manual, call, result, before, page);
+        if (status === 'complete') {
+          this.gaps.delete(this.manual.goal);
+          call.notices.push('已通过逐页观察核实第 1 页至末页，共 ' + this.manual.pages.length + ' 页。');
+          this.manual = undefined;
+          return this.credit(round, content(page), before && content(before));
+        }
+        if (status === 'invalid') this.manual = undefined;
+      }
+    }
 
     if (name === 'dom_read' || name === 'dom_find') {
       const range = data as RangeResult;
@@ -276,7 +313,7 @@ export class TurnRecovery {
 
     const arrived = list && isClickTool(name) && !call.permission && await arrival(list, call, before, after);
     if (list && arrived) {
-      if (list.restart) this.gaps.set(list.restart, '已返回第 1 页，全列表仍待扫描。');
+      if (list.restart) this.gaps.set(list.restart, { ...this.gaps.get(list.restart), reason: '已返回第 1 页，全列表仍待扫描。' });
       else this.list = { source: list.source, arrival: arrived };
       const hint = list.restart ? '已核实返回第 1 页且列表内容已变化，用空 cursor 和原条件开始全列表 dom_scan' :
         '已核实列表进入相邻下一页且数据已变化，核对筛选条件后可用原断点续扫。' +

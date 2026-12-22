@@ -69,12 +69,7 @@ export function ReviewSettings({ writing, setWriting }: {
   return (
     <fieldset className="review-settings" disabled={!preferences || writing}>
       <legend>操作、复核与截图</legend>
-      <label>
-        <input type="checkbox" checked={!!preferences?.reviewActions}
-          onChange={(e) => void change('reviewActions', e.target.checked)} />
-        提交前始终确认
-      </label>
-      <p className="subtle">识别到提交操作时，先展示内容供你确认。</p>
+      <p className="subtle">识别到发送、提交、删除等操作时，必须先在侧栏确认。</p>
       <label>
         <input type="checkbox" checked={!!preferences?.reviewAnswers}
           onChange={(e) => void change('reviewAnswers', e.target.checked)} />
@@ -88,7 +83,7 @@ export function ReviewSettings({ writing, setWriting }: {
         发送原始网页截图
       </label>
       <p className="subtle" id="raw-screenshot-warning">
-        默认开启。网页上的验证码、密钥等可能随原图发送给模型。关闭后，新截图会遮挡可识别的敏感区域。
+        默认关闭。开启后，验证码、密钥等可能随原图发送给模型。关闭后，新截图遮挡可识别的敏感区域，历史原图也不再发送。
       </p>
       <p className="subtle">Pi 在本机明文保存对话、工具参数和结果，包括截图和表单内容。同一对话的后续请求可能再次发送这些内容。</p>
       {error ? <p role="alert">{error}</p> : (

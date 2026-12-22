@@ -36,7 +36,7 @@ export class PiTurn {
   ) {
     this.browser = new BrowserSession(record, target, (method, params) => native.request(method, params),
       this.controller.signal, () => this.note({ type: 'target' }), preferences.rawScreenshots);
-    this.tools = new ToolDispatcher(record, this.browser, note, !!preferences.reviewActions,
+    this.tools = new ToolDispatcher(record, this.browser, note,
       () => this.check(), this.finish.bind(this), this.controller.signal, this.confirmation.bind(this));
   }
   get done() {
@@ -51,12 +51,14 @@ export class PiTurn {
   }
   async steer(text: string) {
     this.check();
-    if (this.processing === 'confirmation' || this.tools.awaiting)
+    if (this.tools.awaiting)
       throw new Error('当前正在确认或结束，请稍后再发送。');
     this.tools.steer(text);
-    await db.appendMessage(this.record.conversationId, { role: 'user', runId: this.record.id, text });
-    if (this.started) await this.native.request('pi.steer', { runId: this.record.id, text });
-    else this.additions.push(text);
+    if (this.started) await this.native.request('pi.steer', { runId: this.record.id, text, display: true });
+    else {
+      this.additions.push(text);
+      await db.appendMessage(this.record.conversationId, { role: 'user', runId: this.record.id, text });
+    }
     this.note({ type: 'refresh' });
     return true;
   }
@@ -110,7 +112,7 @@ export class PiTurn {
       } else {
         const { status, detail, partial } = ending;
         if (this.started)
-          await this.native.request('pi.stop', { runId: id, partialCallId: partial?.id }).catch(() => {});
+          await this.native.request('pi.stop', { runId: id, partialCallId: partial?.id, status, detail }).catch(() => {});
         if (partial) await db.finishWithReply(id, partial.answer, { status, detail });
         else await db.updateRun(id, { status, detail });
       }
@@ -146,6 +148,7 @@ export class PiTurn {
     this.check();
     const options = this.started ? undefined : {
       instructions, tools: schemas, active, review: !!this.preferences.reviewAnswers,
+      rawScreenshots: this.preferences.rawScreenshots === true,
     };
     this.started = true;
     this.note({ type: 'progress', detail: '正在判断下一步', round: this.tools.rounds + 1 });
@@ -156,6 +159,7 @@ export class PiTurn {
       next,
       ...this.additions.splice(0).map(text => this.native.request('pi.steer', { runId, text })),
     ]);
+    await this.tools.acknowledgeScan(receipt?.id);
     if (this.done) return;
     if (choice.type === 'paused') return this.finish('paused', choice.detail);
     if (choice.type === 'tool') {

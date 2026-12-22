@@ -3,6 +3,7 @@ import { bindTab, observe } from '../extension/browser/document';
 import { pageKernel } from '../extension/browser/page';
 import { runPageOperation } from '../extension/browser/kernel';
 import { intent, verifyApproval } from '../extension/browser/kernel/approval';
+import { commitsAt } from '../extension/browser/kernel/intent';
 import { redactValues } from '../extension/browser/kernel/privacy';
 
 const origin = 'https://fixture.invalid';
@@ -48,6 +49,23 @@ it('checks the isolated marker and document attribute before a read preflight, w
   expect(await check('current')).toEqual({ ok: true, data: { confirmation: null } });
   vi.stubGlobal('document', { documentElement: { getAttribute: () => null } });
   expect(await check('current')).toMatchObject({ ok: false, code: 'stale_document' });
+});
+
+it('recognizes explicit Chinese commands even on links and preserves navigation labels', () => {
+  for (const label of ['删除商品', '确认收货', '发送验证码', '重 新 发 送 短 信（30 秒）', '提交审批', '发布文章',
+    '保存设置', '清空购物车', '批量删除商品', '确认签收', '发送通知']) {
+    expect(intent(label, true), label).toBe('commit');
+    expect(intent(label), label).toBe('commit');
+  }
+  for (const label of ['发送记录', '查看删除历史', '查看删除记录', '已发送 (2)', '发送验证码记录', '支付流水',
+    '支付流量统计', '提交审批记录', '购买记录', '确认收货说明', '删除记录']) {
+    expect(intent(label), label).toBeUndefined();
+    if (label !== '删除记录') expect(intent(label, true), label).toBeUndefined();
+  }
+  expect(intent('删除记录', true)).toBe('commit');
+  expect(intent('删除这条评论', true)).toBe('commit');
+  expect(commitsAt(new URL('/items?action=删除记录', origin))).toBe(true);
+  expect(commitsAt(new URL('/items?action=发送记录', origin))).toBe(false);
 });
 
 it('keeps lookup views distinct from commands and verifies hidden submission identity', () => {

@@ -43,6 +43,31 @@ function scrollSummary(scroll: Scroll) {
     : `${direction}未移动（位置 ${scroll.after}，最大 ${scroll.max}），请检查滚动区域和边界`;
 }
 
+// Keep the complete snapshot in the journal. Only permit a short model
+// receipt when every other field, table, message, scroll position and link
+// is still present and unchanged, including the refs the model can reuse.
+function fieldOnly(before: PageObservation, after: PageObservation, refs: Set<string>) {
+  if (!refs.size) return false;
+  const fields = after.controls.filter(c => refs.has(c.ref));
+  if (fields.length !== refs.size || fields.some(c => c.truncated || c.selectionTruncated ||
+      !before.controls.some(previous => previous.ref === c.ref))) return false;
+  const focusedTarget = fields.some(c => c.focused);
+  function rest(page: PageObservation) {
+    const controls = page.controls.map(control => {
+      if (!refs.has(control.ref)) {
+        if (page !== before || !focusedTarget || !control.focused) return control;
+        // Moving focus to the edited field also clears the old caret.
+        const { selection, focused, ...inactive } = control;
+        return inactive;
+      }
+      const { value, selection, focused, options, ...other } = control;
+      return { ...other, options: options?.map(({ selected, ...option }) => option) };
+    });
+    return JSON.stringify({ ...page, controls });
+  }
+  return rest(before) === rest(after);
+}
+
 // Keep only the latest page. Private refreshes inform retry decisions but never
 // allocate a model-visible ID. Historical reads do not replace the live page.
 export class PageObservations {
@@ -123,14 +148,30 @@ export class PageObservations {
     this.remember(page, notices);
     const id = ++this.count;
     if (status === 'matched') notices.push('网页出现预期文字 ' + evidence.join(' ').slice(0, 400));
-    const control = ['dom_fill', 'dom_select', 'dom_select_options', 'cdp_type'].includes(name)
+    if (!followed && before?.url && page.url !== before.url && page.history?.back === false)
+      notices.push('当前无法通过同源历史后退。' + this.browser.returnHint(page.url, before.url));
+    const control = ['dom_fill', 'dom_select', 'dom_select_options', 'dom_selection', 'cdp_type'].includes(name)
       ? page.controls.find(item => item.ref === args.ref) : undefined;
+    const field = control && {
+      ref: control.ref, label: control.label, value: control.value, valueLength: control.valueLength,
+      ...(control.value !== undefined && control.value === args.value && !control.truncated &&
+        (name === 'dom_fill' && args.mode === 'replace' || name === 'cdp_type') && { valueMatchesRequest: true }),
+      focused: control.focused, selection: control.selection, selected: control.options?.filter(option => option.selected),
+      truncated: control.truncated, selectionTruncated: control.selectionTruncated,
+    };
+    const refs = name === 'dom_fill_batch' ? (args.fields as { ref: string }[]).map(f => f.ref)
+      : control ? [control.ref] : [];
+    const onlyFieldChanged = refs.length > 0 && before && !followed && !call.permission?.submissionKey &&
+      !(name === 'dom_fill' && args.mode === 'replace' && !field?.valueMatchesRequest) &&
+      status === 'observed' && (result.data as { verified?: boolean })?.verified === true &&
+      fieldOnly(before, page, new Set(refs));
     const data = {
       observationId: id,
       action: result.data,
       dispatched: (result.data as { dispatched?: boolean } | undefined)?.dispatched ?? true,
       pageChanged: changed,
-      observation: { status, evidence, ...(control && { field: { label: control.label, value: control.value } }) },
+      ...(onlyFieldChanged && { fieldOnly: true }),
+      observation: { status, evidence, ...(field && { field }) },
     };
 
     let summary = status === 'matched' ? '已观察到预期文字'
@@ -141,7 +182,7 @@ export class PageObservations {
       scroll = receipt;
       summary = scrollSummary(scroll);
     } else if (call.permission?.submissionKey) summary = '已派发一次，请根据后续观察判断实际结果。 ' + summary;
-    else if (['dom_fill','cdp_type','dom_history','cdp_segment'].includes(name)) summary = result.summary + ' ' + summary;
+    else if (['dom_fill','dom_fill_batch','cdp_type','dom_history','cdp_segment'].includes(name)) summary = result.summary + ' ' + summary;
     if (['dom_upload','cdp_download','cdp_dialog'].includes(name)) summary = result.summary + '。' + summary;
     if (followed) summary = '已切换到此操作打开的同源新标签页。' + summary;
     if (clickTarget) summary = clickSummary(name, clickTarget, result.receipt) + '。' + summary;

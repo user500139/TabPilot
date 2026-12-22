@@ -143,10 +143,18 @@ describe('Pi JSONL history', () => {
     const assessment = { runId: run.id, observedBy: 'read', outcome: 'confirmed' } as const;
     const record = () => db.recordAssessment(conv, prior.id, 'post', assessment);
     await expect(record()).rejects.toThrow('观察');
+    await db.reserveAction(run.id, 'plan', 'update_plan', {});
+    await db.beginDispatched(run.id, 'plan');
+    await db.markAction(run.id, 'plan', 'succeeded');
+    await expect(db.recordAssessment(conv, prior.id, 'post', { ...assessment, observedBy: 'plan' })).rejects.toThrow('观察');
+    await db.reserveAction(run.id, 'recall', 'read_observation', {});
+    await db.beginDispatched(run.id, 'recall');
+    await db.markAction(run.id, 'recall', 'succeeded', { observationId: 1 });
+    await expect(db.recordAssessment(conv, prior.id, 'post', { ...assessment, observedBy: 'recall' })).rejects.toThrow('观察');
     await db.reserveAction(run.id, 'read', 'dom_observe', {});
     await db.beginDispatched(run.id, 'read');
     await expect(record()).rejects.toThrow('观察');
-    await db.markAction(run.id, 'read', 'succeeded');
+    await db.markAction(run.id, 'read', 'succeeded', { observationId: 1 });
     await expect(db.recordAssessment(conv, other.id, 'post', assessment)).rejects.toThrow('同一对话');
     await expect(db.recordAssessment(conv, prior.id, 'post', { ...assessment, runId: other.id })).rejects.toThrow('同一对话');
     await expect(db.recordAssessment(conv, run.id, 'read', assessment)).rejects.toThrow('已派发');
@@ -171,7 +179,7 @@ describe('Pi JSONL history', () => {
     await db.updateRun(later.id, { tabId: 8, siteKey: 'b'.repeat(64) });
     await db.reserveAction(later.id, 'read', 'dom_observe', {});
     await db.beginDispatched(later.id, 'read');
-    await db.markAction(later.id, 'read', 'succeeded');
+    await db.markAction(later.id, 'read', 'succeeded', { observationId: 1 });
     await expect(db.recordAssessment(conv, source.id, 'send', {
       runId: later.id, observedBy: 'read', outcome: 'confirmed',
     })).rejects.toThrow('原网站');
@@ -223,9 +231,14 @@ describe('Pi JSONL history', () => {
 
   it('recovers a known outcome without undoing the anti-replay guard', async () => {
     const run = await db.startRun(conv, '提交');
+    await db.reserveAction(run.id, 'before', 'dom_observe', {});
+    await db.beginDispatched(run.id, 'before');
+    await db.markAction(run.id, 'before', 'succeeded', { observationId: 1 });
     await db.reserveAction(run.id, 'post', 'dom_click', {});
     await db.beginDispatched(run.id, 'post', key);
-    await db.markAction(run.id, 'post', 'succeeded');
+    await db.markAction(run.id, 'post', 'succeeded', { observationId: 2 });
+    await expect(db.recordAssessment(conv, run.id, 'post',
+      { runId: run.id, observedBy: 'before', outcome: 'confirmed' })).rejects.toThrow('观察');
     await db.recordAssessment(conv, run.id, 'post', { runId: run.id, observedBy: 'post', outcome: 'failed' });
     reopen();
     expect(await db.listRuns(conv)).toMatchObject([{ status: 'paused' }]);

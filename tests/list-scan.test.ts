@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { scanList } from '../extension/agent/list-scan';
+import { TurnRecovery } from '../extension/agent/recovery';
 import { checkArgs } from '../extension/browser/tools';
+import { historyStore as db } from '../extension/history';
 
 const args = {
   source: 1, scope: 'list', nextRef: 'r-1234567890', mode: 'page', scrollTarget: '', limit: 12, cursor: '',
@@ -27,9 +29,10 @@ function fixture(pages) {
     execute: vi.fn(async () => ({ result: {}, after: { observation: pages[++n] } })),
   };
   return {
-    run: (options = {}, check = () => {}) =>
-      scanList(browser, pages[n], { ...args, ...options }, 'conversation', check, storage),
+    run: (options = {}, check = () => {}, owner?: { runId: string; callId: string }) =>
+      scanList(browser, pages[n], { ...args, ...options }, 'conversation', check, storage, owner),
     jump: (index: number) => { n = index; },
+    checkpoint: () => structuredClone(saved),
     browser,
   };
 }
@@ -124,6 +127,99 @@ describe('dom_scan', () => {
     expect(browser.execute).toHaveBeenCalledTimes(1);
   });
 
+  it('reconciles a lost acknowledgement against Pi before consuming another page', async () => {
+    const { run, browser } = fixture([
+      view(1, [['a', '3']]), view(2, [['b', '7']]), view(3, [['c', '4']], true),
+    ]);
+    const reading = vi.spyOn(db, 'reading');
+    try {
+      const owner = { runId: 'first', callId: 'done' };
+      const first = await run({ limit: 1 }, undefined, owner);
+      expect(first.data.coverage.delivered).toBe(0);
+      // No ack was received by the extension. Pi did persist both rows.
+      reading.mockResolvedValue(first.data);
+      const last = await run({ cursor: 'latest' }, undefined, { runId: 'second', callId: 'last' });
+      expect(reading).toHaveBeenCalledWith('first', 'done');
+      expect(last.data.coverage).toMatchObject({ scanned: 3, matched: 3, delivered: 2 });
+      expect(last.data.rows.map(r => r.cells[0])).toEqual(['c']);
+      expect(last.data.batchId).not.toBe(first.data.batchId);
+      expect(last.data.listId).toBe(first.data.listId);
+      // A different batch (or a partial receipt) cannot release the final rows.
+      await last.acknowledge!();
+      reading.mockResolvedValue({ ...last.data, rows: [] });
+      const replay = await run({ cursor: first.data.cursor }, undefined, { runId: 'third', callId: 'again' });
+      expect(replay.data).toEqual(last.data);
+      expect(browser.execute).toHaveBeenCalledTimes(2);
+      reading.mockResolvedValue(replay.data);
+      await replay.acknowledge!();
+      await expect(run({ cursor: 'latest' })).rejects.toThrow('断点已失效');
+    } finally { reading.mockRestore(); }
+  });
+
+  it('can recover the lost rows with latest even if the last page removed its pager', async () => {
+    const last = view(2, [['b', '4']]);
+    last.controls = [];
+    last.url += '?page=2';
+    const { run, browser } = fixture([view(1, [['a', '3']]), last]);
+    const reading = vi.spyOn(db, 'reading').mockResolvedValue(undefined);
+    try {
+      const pending = await run({}, undefined, { runId: 'first', callId: 'lost' });
+      const request = { ...args, cursor: 'latest', nextRef: '' };
+      expect(() => checkArgs('dom_scan', request)).not.toThrow();
+      const replay = await run(request, undefined, { runId: 'second', callId: 'recovered' });
+      expect(replay.data).toMatchObject({ batchId: pending.data.batchId, complete: false,
+        reason: 'pager_missing', rows: [{ cells: ['a'] }, { cells: ['b'] }] });
+      reading.mockResolvedValue(replay.data);
+      await replay.acknowledge!();
+      await expect(run(request)).rejects.toThrow('下一页控件');
+      expect(browser.execute).toHaveBeenCalledTimes(1);
+    } finally { reading.mockRestore(); }
+  });
+
+  it('normalizes disabled filters and equivalent columns without weakening an active filter', async () => {
+    const { run } = fixture([
+      view(1, [['a', '3']]), view(2, [['b', '7']]), view(3, [['c', '4']], true),
+    ]);
+    const first = await run({ filterColumn: 0, operator: 'contains', value: '', limit: 1 });
+    const resume = { columns: ['#1'], cursor: first.data.cursor, operator: 'equals', value: 'ignored' };
+    await expect(run(resume)).rejects.toThrow('断点已失效');
+    const last = await run({ ...resume, filterColumn: 0 });
+    expect(last.data).toMatchObject({ complete: true, columns: ['Code'], coverage: { matched: 3 } });
+  });
+
+  it('resumes a projection, grouping and literal filter without storing the operand in session storage', async () => {
+    const value = 'private-search-term';
+    const pages = [view(1, [['a', value], ['b', 'none']]), view(2, [['a', 'other']]), view(3, [['a', value]], true)];
+    const { run, checkpoint } = fixture(pages);
+    const first = await run({ filterColumn: 2, operator: 'equals', value, minOccurrences: 2, keyColumn: 0, limit: 1 });
+    expect(first.data.rows).toEqual([]);
+    expect(JSON.stringify(checkpoint())).not.toContain(value);
+    const resume = { ...args, cursor: first.data.cursor, operator: 'resume', columns: [], value: '',
+      keyColumn: 0, filterColumn: 0, minOccurrences: 0 };
+    expect(() => checkArgs('dom_scan', resume)).not.toThrow();
+    for (const patch of [{ cursor: '' }, { columns: ['#2'] }, { value }, { keyColumn: 1 },
+      { filterColumn: 1 }, { minOccurrences: 3 }])
+      expect(() => checkArgs('dom_scan', { ...resume, ...patch })).toThrow();
+    const origin = pages[1].origin;
+    pages[1].origin = 'https://elsewhere.invalid';
+    await expect(run(resume)).rejects.toThrow('原筛选条件已不在内存中');
+    pages[1].origin = origin;
+    const last = await run(resume);
+    expect(last.data).toMatchObject({ complete: true, columns: ['Code'], rows: [{ page: 3, cells: ['a'] }] });
+  });
+
+  it('distinguishes numeric headers, explicit positions and ambiguous duplicate headers', async () => {
+    const page = view(1, [['Feb', 'Mar']], true);
+    page.tables[0].columns = ['2', '3'];
+    const { run } = fixture([page]);
+    const { data } = await run({ columns: ['2', '#2'], filterColumn: 0 });
+    expect(data.columns).toEqual(['2', '3']);
+    expect(data.rows[0].cells).toEqual(['Feb', 'Mar']);
+    page.tables[0].columns = ['2', '2'];
+    await expect(run({ columns: ['2'] })).rejects.toThrow('列名不存在或有重复');
+    expect((await run({ columns: ['#2'], filterColumn: 0 })).data.rows[0].cells).toEqual(['Mar']);
+  });
+
   it('stops at page gaps, duplicate page cycles, missing pager, or an unsafe operation', async () => {
     const first = view(1, [['a', '3']]);
     const second = view(2, [['b', '4']]);
@@ -199,6 +295,52 @@ describe('dom_scan', () => {
 });
 
 describe('requested coverage and traversal mode', () => {
+  it('never certifies a rendered window when the pager may be below the fold or clipped', async () => {
+    const page = view(1, [['A', '4']]);
+    page.controls = [];
+    Object.assign(page.tables[0], { coverage: { scope: 'rendered' }, verticalTarget: 'document' });
+    const current = { mode: 'current', nextRef: '' };
+    for (const hidden of [
+      { scrollAreas: [{ target: 'document', top: 0, max: 545 }] },
+      { scrollAreas: [{ target: 'document', top: 545, max: 545 }] },
+      { controlsTruncated: true },
+      { offscreenPager: true },
+    ]) {
+      const { run } = fixture([{ ...page, ...hidden }]);
+      expect((await run(current)).data).toMatchObject({
+        complete: false, reason: 'unverified_pagination', issues: ['unverified_pagination'],
+      });
+      expect((await run({ ...current, scope: 'single_page' })).data.complete).toBe(true);
+    }
+  });
+
+  it.each(['path', 'query', 'hash', 'field'])('keeps unfinished goals across a changed %s', async change => {
+    const page = view(1, [['A', '4']]);
+    page.tables[0].coverage = { scope: 'rendered' };
+    page.url += '?page=1&status=open#/orders?sort=asc';
+    page.controls.push({ role: 'search', label: 'Query', fieldIndex: 1, ref: 'r-query', value: 'Red' });
+    const other = structuredClone(page);
+    other.controls[0].disabled = true;
+    if (change === 'path') other.url = other.url.replace('/list', '/archive');
+    if (change === 'query') other.url = other.url.replace('open', 'closed');
+    if (change === 'hash') other.url = other.url.replace('asc', 'desc');
+    if (change === 'field') other.controls[1].value = 'Blue';
+    const policy = new TurnRecovery();
+    const scan = async (current, round) => {
+      const options = { ...args, mode: 'current', nextRef: '' };
+      const result = await fixture([current]).run(options);
+      await policy.observed({ name: 'dom_scan', round, args: options, notices: [] }, result, current, current);
+    };
+    await scan(page, 1);
+    expect(policy.incomplete).toBeTruthy();
+    await scan(other, 2);
+    expect(policy.incomplete).toBeTruthy();
+    expect(policy.review()).toBeTruthy();
+    page.controls[0].disabled = true;
+    await scan(page, 3);
+    expect(policy.incomplete).toBeUndefined();
+  });
+
   it('starts a full scan only from the first page and never clicks the offered first control itself', async () => {
     const second = viewport(2, 75, true);
     second.pagination = { page: 2, firstRef: 'r-explicit-first' };
@@ -447,5 +589,112 @@ describe('list scope and continuity', () => {
     const end = (await run({ ...options, cursor: start.cursor })).data;
     expect(end).toMatchObject({ complete: true, coverage: { scanned: 41 } });
     expect(browser.execute).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('the pager is below a fully rendered table', () => {
+  function catalog(n: number, top = 141) {
+    const result = view(n, Array.from({ length: 4 }, (_, i) => [n + '-' + i, '5']), n === 3);
+    const filter = { ref: 'r-stock-filter', role: 'search', label: 'Stock', value: 'active', fieldIndex: 1 };
+    Object.assign(result.tables[0], {
+      verticalTarget: 'document',
+      coverage: { scope: 'rendered', indexed: false, renderedRows: 4, headers: 1,
+        first: 2, last: 5, domRange: { first: 2, last: 5, revision: 'table-' + n } },
+    });
+    return { ...result, pagination: { page: n }, offscreenPager: !top, scrollY: top,
+      scrollAreas: [{ target: 'document', label: 'Page', top, max: 141, rect: { h: 760 } }],
+      controls: [filter, ...top ? result.controls : []] };
+  }
+
+  it('accepts a settled pager-only scroll without recounting any rows', async () => {
+    const frames = [1, 2, 3].flatMap(n => [catalog(n), catalog(n, 0), catalog(n)]);
+    const { run, browser } = fixture(frames);
+    const { data } = await run(both);
+    expect(data).toMatchObject({ reason: 'last_page', complete: true, steps: 8, issues: [],
+      coverage: { pages: 3, scanned: 12, matched: 12, duplicates: 0 } });
+    expect(data.rows.map(row => row.cells[0])).toEqual([1, 2, 3].flatMap(n => [0, 1, 2, 3].map(i => n + '-' + i)));
+    expect(browser.execute.mock.calls.map(([, action]) => action.delta ?? 'next'))
+      .toEqual([-141, 570, 'next', -141, 570, 'next', -141, 570]);
+  });
+
+  async function manual() {
+    const policy = new TurnRecovery();
+    let round = 0;
+    let current = catalog(1);
+    const request = { ...args, mode: 'current', nextRef: '' };
+    const { data } = await fixture([current]).run(request);
+    await policy.observed({ name: 'dom_scan', round: ++round, args: request, notices: [] }, {
+      summary: '', data: { ...data, reason: 'wait_timeout', recovery: 'verify' },
+    }, current, current);
+    async function step(name: string, to, ref = args.nextRef, publish = true) {
+      const call = { name, round: ++round, args: { ref }, notices: [] };
+      await policy.observed(call, {
+        summary: '', ...(publish && { observation: { id: round, page: to } }),
+        ...(name !== 'dom_observe' && { progress: { outcome: 'changed' } }),
+      }, current, to);
+      current = to;
+      return call.notices;
+    }
+    return { step, policy };
+  }
+
+  it.each([false, true])('accepts a complete manual traversal after a timeout (scroll between clicks: %s)', async scrollAgain => {
+    const { policy, step } = await manual();
+    await step('dom_observe', catalog(1));
+    await step('dom_click', catalog(2));
+    if (scrollAgain) {
+      await step('dom_scroll', catalog(2, 0));
+      await step('dom_scroll', catalog(2));
+    }
+    expect(policy.incomplete).toBeTruthy();
+    const notices = await step('dom_click', catalog(3));
+    if (scrollAgain) await step('dom_scroll', catalog(3, 0));
+    expect(notices.join('')).toContain('共 3 页');
+    expect(policy.incomplete).toBeUndefined();
+    expect(policy.review()).toBeUndefined();
+  });
+
+  it('accepts adjacent page numbers, but rejects a disabled Next that conflicts with a later numbered page', async () => {
+    function numbered(n: number, end: number) {
+      const page = catalog(n);
+      const buttons = ['Previous', ...Array.from({ length: end }, (_, i) => String(i + 1))]
+        .map(label => ({ label, ref: 'r-number-' + label, role: 'button', disabled: false }));
+      page.controls.splice(1, 0, ...buttons);
+      return page;
+    }
+    for (const end of [3, 4]) {
+      const { policy, step } = await manual();
+      await step('dom_observe', numbered(1, end));
+      await step('dom_click', numbered(2, end), 'r-number-2');
+      await step('dom_click', numbered(3, end), 'r-number-3');
+      expect(!!policy.incomplete).toBe(end > 3);
+    }
+  });
+
+  it.each([
+    'private first page', 'private middle page', 'skip page', 'wrong target', 'other route', 'changed query',
+    'changed filter', 'renamed table', 'missing middle row', 'missing end row', 'missing column',
+    'unreadable cell', 'partial window', 'repeated content', 'enabled next', 'ambiguous end', 'busy',
+  ])('keeps the obligation open after %s', async kind => {
+    const { policy, step } = await manual();
+    const middle = catalog(2), last = catalog(3);
+    if (kind === 'other route') middle.url += '/other';
+    if (kind === 'changed query') middle.url += '?sort=reverse';
+    if (kind === 'changed filter') middle.controls[0].value = 'inactive';
+    if (kind === 'renamed table') middle.tables[0].label = 'other';
+    if (kind === 'missing middle row') middle.tables[0].rows[2].index++;
+    if (kind === 'missing end row') middle.tables[0].rowCount = 6;
+    if (kind === 'missing column') middle.tables[0].rows[2].cells.pop();
+    if (kind === 'unreadable cell') middle.tables[0].rows[2].cells[0] = '[已隐藏]';
+    if (kind === 'partial window') middle.tables[0].coverage.scope = 'window';
+    if (kind === 'repeated content') last.tables = catalog(1).tables;
+    if (kind === 'enabled next') last.controls[1].disabled = false;
+    if (kind === 'ambiguous end') last.controls.push({ ...last.controls[1], ref: 'r-other-pager' });
+    if (kind === 'busy') last.busy = true;
+    await step('dom_observe', catalog(1), undefined, kind !== 'private first page');
+    if (kind !== 'skip page') await step('dom_click', middle,
+      kind === 'wrong target' ? 'r-stock-filter' : args.nextRef, kind !== 'private middle page');
+    await step('dom_click', last);
+    expect(policy.incomplete).toBeTruthy();
   });
 });

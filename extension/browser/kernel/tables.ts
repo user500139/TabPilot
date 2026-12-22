@@ -1,10 +1,13 @@
-import type { ScrollArea, TableObservation } from '../page';
+import { maxScanRows, type ScrollArea, type TableObservation } from '../page';
 import type { PageView } from './dom';
 import { privateSelector } from './privacy';
 import { newHandle, nodeLimit, type RefEntry } from './state';
 import { rowSelector, tableSelector } from './table-layout';
 import { visible } from './viewport';
 import { composedClosest, composedParent, isElement } from './tree';
+
+const cellLimit = 400;
+const scanBudget = 128_000;
 
 function targets(result: TableObservation, table: HTMLElement, view: PageView, areas: Map<HTMLElement, ScrollArea>) {
   for (let node: HTMLElement | null = table; node; node = composedParent(node)) {
@@ -68,10 +71,33 @@ function domRange(table: HTMLElement, rows: { node: HTMLElement; index: number }
   return { first, last, revision };
 }
 
+// Even an ordinary native table may be the moving slice of a virtual list.
+// domRange checks coordinates and spacers inside the table. Check for
+// external holders and lazy markers before using that range off screen.
+function deferred(table: HTMLElement, areas: Map<HTMLElement, ScrollArea>) {
+  const markers = '[aria-busy="true"],[data-virtualized],[data-virtual],[data-infinite-scroll],[data-lazy],'
+    + '[data-loading]:not([data-loading="false"]),[class*="virtual" i],[class*="infinite-scroll" i],'
+    + '[class*="skeleton" i],[class*="lazy-load" i],[role="progressbar"],progress:not([value])';
+  if (getComputedStyle(table).contentVisibility !== 'visible' ||
+      table.querySelector(markers) || composedClosest(table, markers)) return true;
+  for (let holder = table.parentElement; holder; holder = holder.parentElement) {
+    const style = getComputedStyle(holder);
+    if (style.contentVisibility !== 'visible') return true;
+    if (areas.get(holder)?.max) {
+      // Virtualizers often reserve the total height outside the table.
+      // More than a viewport of unexplained travel needs a real scroll.
+      if (holder.scrollHeight - table.offsetHeight > holder.clientHeight || holder.querySelector(markers)) return true;
+      break;
+    }
+    if (style.position === 'absolute' || style.transform !== 'none' || style.translate !== 'none') return true;
+  }
+  return false;
+}
+
 // Read the rendered cells of vertically visible rows, even when a horizontal
 // scroller clips some columns. This never adds offscreen action handles.
 export function collectTables(
-  view: PageView, areaByNode: Map<HTMLElement, ScrollArea>, refs: Map<string, RefEntry>,
+  view: PageView, areaByNode: Map<HTMLElement, ScrollArea>, refs: Map<string, RefEntry>, scanTable?: number,
 ) {
   const { inViewport, safe, grid } = view;
   const tables: TableObservation[] = [];
@@ -94,7 +120,7 @@ export function collectTables(
     const result: TableObservation = { columns: [], rows: [], truncated: layout.truncated };
     const texts = new Map<HTMLElement, string | null>();
     function bounded(value: string) {
-      const limit = Math.min(400, Math.max(0, budget));
+      const limit = Math.min(cellLimit, Math.max(0, budget));
       budget -= Math.min(limit, value.length) + 3;
       if (value.length <= limit) return value;
       result.truncated = true;
@@ -127,38 +153,76 @@ export function collectTables(
     targets(result, table, view, areaByNode);
     const headers = [...layout.rows.values()].filter(r => r.header && visible(r.node));
     if (layout.columns.some((n, i) => n !== i + 1)) result.columnIndexes = layout.columns;
-    result.columns = layout.columns.map(column => {
+    result.columns = layout.columns.map((column, index) => {
       const fields = new Set(headers.map(r => r.cells.get(column)?.node));
+      for (const field of fields) {
+        const direction = field?.getAttribute('aria-sort')?.toLowerCase();
+        if (direction === 'ascending' || direction === 'descending' || direction === 'other')
+          (result.sort ??= []).push({ column: index + 1, direction });
+      }
       return bounded([...fields].map(field => field && text(field)).filter(Boolean).join(' / '));
     });
     const rowCount = Number(table.getAttribute('aria-rowcount'));
     const colCount = Number(table.getAttribute('aria-colcount'));
     if (rowCount > 0 && Number.isSafeInteger(rowCount)) result.rowCount = rowCount;
     if (colCount > 0 && Number.isSafeInteger(colCount)) result.columnCount = colCount;
+    const data = [...layout.rows.values()].filter(row => !row.header);
     const merged = new Set<HTMLElement>();
-    for (const row of layout.rows.values()) {
-      if (row.header || !inViewport(row.node)) continue;
-      if (result.rows.length >= 80 || budget <= 0) { result.truncated = true; break; }
+    function append(row: typeof data[number], target: TableObservation) {
       const cells = layout.columns.map(column => {
         const field = row.cells.get(column);
-        if (!field) { budget -= 3; return null; }
+        if (!field) {
+          if (target === result) budget -= 3;
+          return null;
+        }
         const { node, row: start, column: origin, rowSpan, colSpan } = field;
         if ((rowSpan > 1 || colSpan > 1) && !merged.has(node)) {
           merged.add(node);
-          (result.spans ??= []).push({ row: start, column: origin, rowSpan, colSpan });
+          (target.spans ??= []).push({ row: start, column: origin, rowSpan, colSpan });
         }
         const value = text(node);
-        return value === null ? null : bounded(value);
+        return value === null || target !== result ? value : bounded(value);
       });
       const controls = rowRefs.get(row.node);
-      result.rows.push({ index: row.index, cells, ...(controls && { refs: controls }) });
+      target.rows.push({ index: row.index, cells, ...(controls && { refs: controls }) });
+      return cells;
     }
-    const data = [...layout.rows.values()].filter(row => !row.header);
+    for (const row of data) {
+      if (!inViewport(row.node)) continue;
+      if (result.rows.length >= 80 || budget <= 0) { result.truncated = true; break; }
+      append(row, result);
+    }
     const range = domRange(table, data, view);
     coverage(result, table, range ? range.last - range.first + 1 : data.length, headers.length, data.length > 0 &&
       data.every(row => row.node.hasAttribute('aria-rowindex')), !!layout.headerTable);
     if (range) result.coverage!.domRange = range;
-    if (result.rows.length || result.columns.some(Boolean)) tables.push(result);
+    // Build the normal viewport first so other table indices, budgets, refs
+    // and the fallback remain identical. Never return a partially expanded
+    // table. Only the scanner asks for this private, one-table projection.
+    function complete(): TableObservation | undefined {
+      const status = result.coverage!;
+      if (!range || status.renderedRows > maxScanRows || !result.rows.length ||
+          result.truncated || status.busy || status.missingColumns || status.missingHeaders ||
+          deferred(table, areaByNode)) return;
+      const full: TableObservation = { ...result, rows: [] };
+      delete full.spans;
+      merged.clear();
+      let left = scanBudget - full.columns.reduce((sum, name) => sum + name.length + 3, 0);
+      for (const row of data) {
+        if (row.index < range.first || row.index > range.last) continue;
+        if (getComputedStyle(row.node).contentVisibility !== 'visible') return;
+        const cells = append(row, full);
+        if (!cells.some(Boolean)) return;
+        for (const value of cells) {
+          if (value === null || value.length > cellLimit || (left -= value.length + 3) < 0) return;
+        }
+      }
+      if (full.rows.length !== status.renderedRows) return;
+      full.coverage = { ...status, scope: 'rendered', first: range.first, last: range.last, wholeTable: true };
+      return full;
+    }
+    if (result.rows.length || result.columns.some(Boolean))
+      tables.push(scanTable === tables.length + 1 ? complete() ?? result : result);
     truncated ||= result.truncated;
   }
   // Present non-link lists to the same reader without mixing unrelated

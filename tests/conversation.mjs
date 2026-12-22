@@ -173,6 +173,9 @@ try {
   await waitHeld();
   await neighbor.bringToFront();
   await worker.evaluate(() => fixture.held());
+  await panel.locator('.approval pre').waitFor();
+  assert.deepEqual(await page.evaluate(() => counts), { send: 0, lookup: 0 });
+  await panel.getByRole('button', { name: '确认执行' }).evaluate(b => b.click());
   await expectReply('已点击发送，还未查到结果。');
   assert.equal(await neighbor.locator('html').getAttribute('data-tabpilot-document'), null);
   assert.deepEqual(await page.evaluate(() => counts), { send: 1, lookup: 0 });
@@ -219,7 +222,7 @@ try {
   const settings = panel.getByRole('button', { name: '模型设置' });
   const raw = panel.getByRole('checkbox', { name: '发送原始网页截图', disabled: false });
   assert.deepEqual(await worker.evaluate(() => chrome.storage.local.get('rawScreenshots')), {});
-  for (const [preference, mode] of [[undefined, '默认'], [false, '关闭'], [true, '开启']]) {
+  for (const [preference, mode] of [[undefined, '默认'], [true, '开启'], [false, '关闭'], [true, '重新开启']]) {
     await settings.click();
     if (preference !== undefined) {
       await raw.setChecked(preference);
@@ -229,12 +232,13 @@ try {
       await settings.click();
     }
     await raw.waitFor();
-    assert.equal(await raw.isChecked(), preference !== false);
+    assert.equal(await raw.isChecked(), preference === true);
     await panel.getByRole('button', { name: '返回对话' }).click();
-    await panel.locator('.target').getByText(preference === false ? '截图遮罩已开' : '截图不遮挡').waitFor();
+    await panel.locator('.target').getByText(preference === true ? '截图不遮挡' : '截图遮罩已开').waitFor();
     const answer = mode + '模式已验证。';
-    await send('核对截图 ' + mode, [{ tool: 'cdp_screenshot' }, { answer, expectRaw: preference !== false }]);
+    await send('核对截图 ' + mode, [{ tool: 'cdp_screenshot' }, { answer, expectRaw: preference === true }]);
     await expectReply(answer);
+    if (preference === false) assert.equal(await worker.evaluate(() => fixture.requests.at(-1).imageIds.length), 2);
   }
   // The body is visible to a human but outside the current DOM text walker.
   // An unrelated update in the document head must not block the image.
@@ -251,7 +255,7 @@ try {
   await expectReply('动态页面截图已收到。');
   await page.evaluate(() => clearInterval(window.tick));
   console.log('PASS read-only image from dynamic page with a Shadow DOM mail body');
-  assert.equal(await worker.evaluate(() => fixture.requests.at(-1).imageIds.length), 4);
+  assert.equal(await worker.evaluate(() => fixture.requests.at(-1).imageIds.length), 5);
   console.log('PASS screenshot history and current frame masking across preference changes');
 
   await panel.getByRole('button', { name: '新对话' }).click();
@@ -271,7 +275,9 @@ try {
     .findLast(line => line.startsWith('{') && line.includes('"page":')));
   const area = request => lastPage(request).page.scrollAreas.find(a => a.label === '鉴权');
   assert.ok(resume.tools.includes('dom_observe'));
-  assert.ok(resume.tools.includes('dom_scroll'));
+  assert.ok(!resume.tools.includes('dom_scroll'));
+  assert.ok(fresh.tools.includes('dom_scroll'));
+  assert.ok(!fresh.tools.includes('cdp_click'));
   assert.deepEqual([area(resume).top, area(resume).max], [160, 320]);
   assert.match(area(resume).target, /^s-[0-9a-f]{24}$/);
   assert.deepEqual(lastPage(resume), lastPage(before));
@@ -347,9 +353,8 @@ try {
   console.log('PASS user-chosen attachment delivered outside Pi arguments and history with mandatory approval');
 
   await settings.click();
-  const alwaysAsk = panel.getByLabel('提交前始终确认');
   const review = panel.getByLabel('网页操作后用模型复核答复');
-  await alwaysAsk.check();
+  await panel.getByText('识别到发送、提交、删除等操作时，必须先在侧栏确认。').waitFor();
   await review.check();
   await panel.getByRole('button', { name: '返回对话' }).click();
   await panel.getByRole('button', { name: '新对话' }).click();

@@ -1,7 +1,8 @@
 import type { Args } from './tools';
 
 export function isFilterRole(role: string) {
-  return ['search', 'searchbox', 'combobox', 'textbox', 'text', 'checkbox', 'radio'].includes(role);
+  return ['search', 'searchbox', 'combobox', 'textbox', 'text', 'checkbox', 'radio',
+    'number', 'date', 'time', 'datetime-local', 'week', 'month', 'range', 'switch'].includes(role);
 }
 
 export interface Control {
@@ -29,6 +30,8 @@ export interface Control {
   multiple?: boolean;
   optionCount?: number;
   valueLength?: number;
+  labelTruncated?: true;
+  selectionTruncated?: true;
   truncated?: boolean;
 }
 export interface ScrollArea {
@@ -58,11 +61,13 @@ export interface ScrollReceipt {
   atRight?: boolean;
 }
 export interface TableObservation {
+  sort?: { column: number; direction: string }[];
   label?: string;
   scrollTarget?: string;
   verticalTarget?: string;
   kind?: 'list';
   coverage?: {
+    wholeTable?: true;
     scope: 'rendered' | 'window';
     renderedRows: number;
     first?: number;
@@ -84,13 +89,28 @@ export interface TableObservation {
   spans?: { row: number; column: number; rowSpan: number; colSpan: number }[];
   truncated: boolean;
 }
+// Page size counts logical records. The independent DOM budget applies to
+// physical rows, including details spanned by a single logical record.
+export const maxScanRows = 500;
+export type PageSize = {
+  value: number;
+  queryKey?: string;
+  ref?: string;
+  // Only a native select or a currently open, associated listbox
+  // can supply actionable options. No handle is issued off screen.
+  options?: { size: number; ref?: string; value?: string }[];
+};
 export interface PageObservation {
   tables?: TableObservation[];
   // A unique numbered pager may be outside the viewport. Its position is
   // observable, but only a visible control can have an actionable ref.
-  pagination?: { page: number; firstRef?: string };
+  pagination?: { page: number; firstRef?: string; pageSize?: PageSize; total?: number };
+  offscreenPager?: boolean;
+  // A private dom_reveal match, never a click ref.
+  pagerMatch?: string;
   scrollAreas?: ScrollArea[];
   pageVisit?: number;
+  history?: { back: boolean; forward: boolean };
   scrollY?: number;
   scrollX?: number;
   origin: string;

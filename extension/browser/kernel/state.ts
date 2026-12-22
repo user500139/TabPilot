@@ -1,13 +1,18 @@
 import type { ClickReceipt, EditStatus } from '../page';
 
+type ObservedOption = { node: HTMLOptionElement; label: string; value: string; selected: boolean; disabled: boolean };
 export type RefEntry = { node: HTMLElement; signature: string; ref: string; editorHtml?: string;
-  options?: Map<number, { node: HTMLOptionElement; label: string; value: string; selected: boolean; disabled: boolean }>;
+  observedValue?: string;
+  observedOption?: ObservedOption | null;
+  options?: Map<number, ObservedOption>;
 };
 export type PageState = {
   marker: string;
   matches?: Map<string, { node: HTMLElement; signature: string; text?: Text; raw?: string; range?: Range }>;
+  pagerMatch?: string;
   preferred?: HTMLElement;
   refs: Map<string, RefEntry>;
+  staleDrafts: Set<string>;
   areas: Map<string, HTMLElement>;
   areaIds: WeakMap<HTMLElement, string>;
   tableRevisions: WeakMap<Element, string>;
@@ -26,6 +31,7 @@ export type PageState = {
   clickProbe?: { close(): void; receipt: ClickReceipt };
   edit?: {
     close(): void; finishDispatch(): void; check(): EditStatus;
+    verified?(): void;
     progress?(): { count: number; status: EditStatus };
   };
   observer: MutationObserver;
@@ -80,6 +86,7 @@ export function bindDocument(root: HTMLElement, marker: string) {
       state.screenEpoch++;
     },
     refs: new Map(),
+    staleDrafts: new Set(),
     areas: new Map(),
     areaIds: new WeakMap(),
     tableRevisions: new WeakMap(),
@@ -124,6 +131,7 @@ export function renewHandles(state: PageState) {
   // A Playwright connection can outlive a prompt. Rotate the handles even
   // when the DOM nodes are unchanged and Pi still has the previous IDs.
   state.refs.clear();
+  state.staleDrafts.clear();
   state.matches = state.preferred = undefined;
   state.areas.clear();
   state.byNode = new WeakMap();

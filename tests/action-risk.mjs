@@ -7,12 +7,15 @@ export async function checkActionRisk({ p, worker, binding, invoke, ok, rejected
     box.id = 'actions';
     box.style.minHeight = '100vh';
     box.innerHTML = `
-      <fieldset><nav>
+      <fieldset><nav style="display:flex;flex-wrap:wrap;gap:4px;align-items:center">
         <button role="tab">已发送 (2)</button>
         <span role="menuitem" tabindex="0">发送记录</span>
         <span onclick="">查看删除历史</span>
         <a href="/receipts">查询本次报名回执</a>
         <a href="/view">Sender details</a>
+        <a href="/deleted">删除记录</a>
+        <a href="/orders">确认收货</a>
+        <a href="/audit">提交审批记录</a>
         <a href="/delete?id=5">操作</a>
         <span role="menuitem" tabindex="0">彻底删除</span>
         <span onclick="">再次发送</span>
@@ -21,6 +24,13 @@ export async function checkActionRisk({ p, worker, binding, invoke, ok, rejected
       <button type="button">发送邮件</button>
       <button type="button">发送消息</button>
       <button type="button">删除订单</button>
+      <button type="button">删除商品</button>
+      <button type="button">删除记录</button>
+      <section><button type="button">发送验证码</button></section>
+      <button type="button">提交审批</button>
+      <button type="button">发布文章</button>
+      <button type="button">保存设置</button>
+      <button type="button">清空购物车</button>
       <button type="button">提交申请</button>
       <button type="button">支付 ¥199</button>
       <input type="search" aria-label="站内检索"><input disabled aria-label="状态">
@@ -70,7 +80,7 @@ export async function checkActionRisk({ p, worker, binding, invoke, ok, rejected
   };
   try {
     for (const label of ['已发送 (2)', '发送记录', '查看删除历史', '查询本次报名回执', 'Sender details',
-        '搜索', '查看发送历史']) {
+        '搜索', '查看发送历史', '提交审批记录', '删除记录']) {
       const action = await click(label);
       assert.equal(action.submissionKeyMaterial, undefined, label);
       assert.equal(action.confirmation, null, label);
@@ -85,10 +95,12 @@ export async function checkActionRisk({ p, worker, binding, invoke, ok, rejected
     assert.equal(await root.getAttribute('data-opened'), 'yes');
     assert.equal((await prepare('cdp_key', { ref: ref('关键词'), key: 'Enter' })).submissionKeyMaterial, undefined);
     for (const label of ['发送', '彻底删除', '再次发送', '查看历史', '操作', '查询', '保存搜索', '继续',
-        '发送邮件', '发送消息', '删除订单', '提交申请', '支付 ¥199']) {
+        '发送邮件', '发送消息', '删除订单', '提交申请', '支付 ¥199', '确认收货', '删除商品', '发送验证码',
+        '提交审批', '发布文章', '保存设置', '清空购物车']) {
       const prepared = await click(label);
       assert.ok(prepared.confirmation && prepared.submissionKeyMaterial, label);
     }
+    assert.ok((await click('删除记录', {}, 1)).submissionKeyMaterial);
     assert.notEqual((await click('删除')).submissionKeyMaterial, (await click('删除', {}, 1)).submissionKeyMaterial);
     assert.equal((await click('执行')).submissionKeyMaterial, undefined);
     assert.ok((await click('执行', { externalEffect: true })).submissionKeyMaterial);

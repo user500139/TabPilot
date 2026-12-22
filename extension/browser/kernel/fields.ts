@@ -12,8 +12,24 @@ export function rememberOption(entry: RefEntry, option: HTMLOptionElement) {
   (entry.options ??= new Map()).set(option.index, optionState(option));
 }
 
+// Range reads can update the options map. They must never silently replace
+// the selection on which the model based its edit.
+export function currentOption(el: HTMLSelectElement) {
+  const selected = el.selectedOptions[0];
+  return selected ? optionState(selected) : null;
+}
+
+export function selectionChanged(el: HTMLSelectElement, entry: RefEntry) {
+  const prior = entry.observedOption;
+  if (prior === undefined) return !el.multiple;
+  const current = currentOption(el);
+  return el.multiple || prior?.node !== current?.node || prior?.label !== current?.label ||
+    prior?.value !== current?.value || prior?.disabled !== current?.disabled;
+}
+
 // Keep identities inside the isolated document. Different options may share a submitted value.
-function select(el: HTMLSelectElement, args: Args, entry: RefEntry) {
+function prepareSelection(el: HTMLSelectElement, args: Args, entry: RefEntry) {
+  if (selectionChanged(el, entry)) fail('edit_blocked', '原有选择已变化，请先核对');
   const options = Array.from(el.options);
   let requested: HTMLOptionElement[];
   const mode = args.action === 'dom_select' ? (el.multiple ? 'add' : 'replace') : args.mode;
@@ -47,10 +63,17 @@ function select(el: HTMLSelectElement, args: Args, entry: RefEntry) {
   const matches = () => el.selectedOptions.length === expected.length &&
     expected.every(o => o.node.selected && o.node.closest('select') === el &&
       o.label === o.node.label && o.value === o.node.value && o.disabled === disabled(o.node));
-  if (matches()) return { dispatched: false, verified: true };
-  if (!el.multiple) el.selectedIndex = requested[0]!.index;
-  else for (const o of options) if (o.selected !== next.has(o)) o.selected = next.has(o);
-  return notify(el, matches);
+  return { matches, apply: async () => {
+    if (matches()) return { dispatched: false, verified: true };
+    if (!el.multiple) el.selectedIndex = requested[0]!.index;
+    else for (const o of options) if (o.selected !== next.has(o)) o.selected = next.has(o);
+    const result = await notify(el, matches);
+    // Only advance the selection we just verified. Do not adopt new option
+    // identities, labels or values installed by a change handler.
+    for (const previous of entry.options?.values() ?? []) previous.selected = next.has(previous.node);
+    if (!el.multiple) entry.observedOption = expected[0]!;
+    return result;
+  } };
 }
 
 async function notify(el: HTMLElement, matches: () => boolean) {
@@ -67,9 +90,9 @@ async function notify(el: HTMLElement, matches: () => boolean) {
   return { dispatched: true, verified: true };
 }
 
-export function editField(el: HTMLElement, args: Args, entry: RefEntry) {
+export function prepareField(el: HTMLElement, args: Args, entry: RefEntry, batch = false) {
   if ((args.action === 'dom_select' || args.action === 'dom_select_options') && isElement(el, HTMLSelectElement))
-    return select(el, args, entry);
+    return prepareSelection(el, args, entry);
   if (args.action !== 'dom_fill') fail('invalid', '目标不支持此操作');
   if ((!isElement(el, HTMLInputElement) && !isElement(el, HTMLTextAreaElement)) || el.readOnly ||
       (isElement(el, HTMLInputElement) && !/^(text|email|password|url|tel|number|search|date|time|datetime-local|month|week)$/.test(el.type)))
@@ -84,6 +107,24 @@ export function editField(el: HTMLElement, args: Args, entry: RefEntry) {
   }
   const win = el.ownerDocument.defaultView!;
   const type = isElement(el, HTMLInputElement) ? win.HTMLInputElement : win.HTMLTextAreaElement;
-  Object.getOwnPropertyDescriptor(type.prototype, 'value')!.set!.call(el, text);
-  return notify(el, () => readValue(el) === text);
+  if (batch) {
+    // Native controls may silently normalize or erase invalid text (date,
+    // number, line breaks). Check this without touching the live draft.
+    const probe = el.ownerDocument.createElement(isElement(el, HTMLInputElement) ? 'input' : 'textarea');
+    if (isElement(probe, HTMLInputElement) && isElement(el, HTMLInputElement)) {
+      probe.type = el.type;
+      probe.multiple = el.multiple;
+    }
+    probe.value = text;
+    if (probe.value !== text || (el.maxLength >= 0 && text.length > el.maxLength))
+      fail('invalid', '字段格式或长度不符合控件要求');
+  }
+  const matches = () => readValue(el) === text;
+  return { matches, apply: async () => {
+    Object.getOwnPropertyDescriptor(type.prototype, 'value')!.set!.call(el, text);
+    const result = await notify(el, matches);
+    // Retain the handle only for the exact value this operation verified.
+    entry.observedValue = text;
+    return result;
+  } };
 }

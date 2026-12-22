@@ -7,6 +7,7 @@ const effects = {
   cdp_find_clickables: 'read',
   dom_click: 'activation',
   dom_fill: 'write',
+  dom_fill_batch: 'write',
   dom_upload: 'activation',
   dom_select: 'write',
   dom_select_options: 'write',

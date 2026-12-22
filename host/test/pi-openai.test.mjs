@@ -134,10 +134,42 @@ test('Pi keeps the request prefix and paired receipts across tool calls', async 
     event = await service.request('pi.next',{runId,active,receipt:{id:event.id,text:JSON.stringify({summary:'observed '+n})}});
   }
   assert.equal(event.text,'OK');
+  for (const { body } of requests) {
+    assert.deepEqual(body.tools.map(t => [t.name, t.strict]), [['dom_observe', true]]);
+    assert.equal(body.parallel_tool_calls, false);
+  }
   const previous = requests[1].body.input;
   const last = requests[2].body.input;
   assert.deepEqual(last.slice(0, previous.length), previous);
   assert.deepEqual(last.filter(i => i.type === 'function_call_output').map(i=>i.call_id),['call_1','call_2']);
+});
+
+test('Responses rejects raw coercible inputs before Chrome and returns paired errors for correction', async t => {
+  const properties = {
+    value: { type: 'string' }, x: { type: 'number' },
+    externalEffect: { type: 'boolean' }, confirmBeforeAction: { type: 'boolean' },
+  };
+  const tool = { name: 'dom_fill', description: '填写', parameters: {
+    type: 'object', properties, required: Object.keys(properties), additionalProperties: false,
+  } };
+  const valid = { value: '示例', x: 1, externalEffect: false, confirmBeforeAction: true };
+  const invalid = [{ value: null }, { x: '' }, { externalEffect: 1 }, { confirmBeforeAction: null }];
+  const requests = mockResponses(t, ...invalid.map((bad, n) => events([{
+    id: 'fc_' + n, type: 'function_call', call_id: 'call_' + n, name: tool.name,
+    arguments: JSON.stringify({ ...valid, ...bad }), status: 'completed',
+  }])), events([answer('请核对参数')]));
+  const { service, runId, result } = start(t, [tool]);
+  assert.equal((await result).text, '请核对参数');
+  assert.deepEqual(service.history.listActions(runId), []);
+  const body = requests.at(-1).body;
+  assert.equal(body.tools[0].strict, true);
+  const rejected = body.input.filter(item => item.type === 'function_call_output');
+  assert.equal(rejected.length, invalid.length);
+  for (const [index, item] of rejected.entries()) {
+    assert.equal(item.call_id, 'call_' + index);
+    assert.match(JSON.stringify(item.output), /未执行/);
+    assert.ok(JSON.stringify(item.output).includes(Object.keys(invalid[index])[0]));
+  }
 });
 
 test('Pi AgentSession uses the selected platform credential and Responses model alias', async t => {

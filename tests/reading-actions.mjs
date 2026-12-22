@@ -17,6 +17,34 @@ export async function checkReadingActions({ p, worker, invoke, ok, rejected }) {
     const select = async value => execute('dom_select', { ref: (await observe()).controls[0].ref, value });
     const options = async (mode, ...indexes) =>
       execute('dom_select_options', { ref: (await observe()).controls[0].ref, mode, indexes });
+    const field = (await set('<input aria-label="Memo" value="draft">')).controls[0];
+    const replacement = { ref: field.ref, mode: 'replace', value: 'older task' };
+    await ok(invoke('prepareAction', binding, 'dom_fill', replacement));
+    await tab.locator('input').fill('x'.repeat(350) + 'Loading');
+    await rejected(invoke('execute', binding, 'dom_fill', replacement), 'edit_blocked');
+    assert.equal(await tab.locator('input').inputValue(), 'x'.repeat(350) + 'Loading');
+    // Internal reads (for example during a scan) must not make an earlier
+    // command valid against a newly edited draft.
+    await observe();
+    await rejected(invoke('execute', binding, 'dom_fill', replacement), 'edit_blocked');
+    assert.equal(await tab.locator('input').inputValue(), 'x'.repeat(350) + 'Loading');
+    const absence = await execute('dom_wait', { condition: 'textGone', subject: '', expected: 'Loading', timeoutMs: 0 });
+    assert.equal(absence.data.status, 'timed_out');
+    assert.match(absence.summary, /截断/);
+    const updated = (await observe()).controls[0];
+    assert.notEqual(updated.ref, field.ref);
+    const reread = await execute('dom_read', { kind: 'value', source: updated.ref, offset: 320 });
+    assert.match(reread.data.text, /Loading$/);
+    const filled = await execute('dom_fill', { ref: updated.ref, mode: 'replace', value: 'confirmed' });
+    assert.equal(filled.data.verified, true);
+    const checked = (await observe()).controls[0];
+    assert.equal(checked.ref, updated.ref);
+    assert.equal(checked.value, 'confirmed');
+    const area = (await set('<textarea aria-label="Memo">draft</textarea>')).controls[0];
+    await tab.locator('textarea').fill('user edit');
+    await observe();
+    await rejected(invoke('prepareAction', binding, 'dom_fill', { ...replacement, ref: area.ref }), 'edit_blocked');
+    assert.equal(await tab.locator('textarea').inputValue(), 'user edit');
     await set('<select><option>Choose</option><option value="z">North</option><option value="z">South</option></select>');
     await select('South');
     assert.deepEqual(await selected(), ['South']);
@@ -106,9 +134,18 @@ export async function checkReadingActions({ p, worker, invoke, ok, rejected }) {
     assert.ok(!JSON.stringify(receipt).includes('fixture body'));
     assert.equal(await tab.evaluate(() => document.querySelector('input').files[0].text()), 'fixture body');
 
-    await tab.evaluate(() => history.pushState({}, '', '#/settings'));
+    await tab.evaluate(() => history.replaceState({}, '', '/item'));
+    assert.deepEqual((await observe()).history, { back: false, forward: false });
+    await rejected(invoke('prepareAction', binding, 'dom_history', { direction: 'back' }), 'history_unavailable');
+    assert.equal(tab.url(), new URL('/item', url).href);
+    await tab.evaluate(url => {
+      history.replaceState({}, '', url);
+      history.pushState({}, '', '#/settings');
+    }, url);
+    assert.deepEqual((await observe()).history, { back: true, forward: false });
     await execute('dom_history',{direction:'back'});
     assert.equal(tab.url(),url);
+    assert.deepEqual((await observe()).history, { back: false, forward: true });
     await execute('dom_history',{direction:'forward'});
     assert.equal(tab.url(),url+'#/settings');
     await execute('dom_history',{direction:'reload'});

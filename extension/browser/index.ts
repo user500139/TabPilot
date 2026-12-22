@@ -10,7 +10,7 @@ import { executeInput, executePlaywright } from './input';
 import { activateNative } from './native-action';
 import type { ClickTarget, PageObservation } from './page';
 import { makeScreenshot, normalizeAction, refreshSlider, revokeSnapshot } from './screenshots';
-import { checkArgs, type Args } from './tools';
+import { checkArgs, type Args, type FillField } from './tools';
 
 export type { BrowserResult } from './action';
 export { bridgeFor, connectPlaywright, playwrightReady, releasePlaywright, type HostRpc } from './connections';
@@ -82,6 +82,35 @@ async function findClickables(binding: Binding, active: () => void): Promise<Bro
   };
 }
 
+// Keep the loop in the worker so a stop or new user instruction can interrupt
+// the batch between fields. Only one tool receipt goes back to the model.
+async function fillBatch(binding: Binding, action: Args, active: () => void): Promise<BrowserResult> {
+  const fields: { ref: string; verified: true; dispatched: boolean }[] = [];
+  const requested = action.fields as FillField[];
+  try {
+    for (const field of requested) {
+      active();
+      const result = await page<{ verified: true; dispatched: boolean }>(
+        binding, 'execute', { action: 'dom_fill_batch', field },
+      );
+      fields.push({ ref: field.ref, ...result });
+    }
+    // A later change handler may have reset an earlier field.
+    await page(binding, 'check', { ...action, verify: true });
+  } catch (error) {
+    const dispatched = fields.filter(f => f.dispatched).length;
+    if (!dispatched && error instanceof BrowserActionError &&
+        ['cancelled', 'edit_blocked', 'needs_observation', 'invalid'].includes(error.code)) throw error;
+    const stage = fields.length < requested.length
+      ? `第 ${fields.length + 1} 项中止，后续项未执行` : '整批最终核验失败';
+    const detail = error instanceof BrowserActionError ? error.message : '无法核对页面';
+    throw new BrowserActionError('edit_unverified',
+      `${stage}。此前逐项核验 ${fields.length}/${requested.length} 项，其中写入 ${dispatched} 项。请核对现状，勿整批重试。\n${detail}`);
+  }
+  return { summary: `已核实 ${fields.length} 项，未点击提交。`,
+    data: { verified: true, dispatched: fields.some(f => f.dispatched), fields } };
+}
+
 export async function executeAction(
   binding: Binding,
   name: string,
@@ -90,7 +119,7 @@ export async function executeAction(
   approval?: string | null,
   signal?: AbortSignal,
   expectedRef?: string,
-  rawScreenshots = true,
+  rawScreenshots = false,
   attachments?: import('./upload').Attachment[],
 ): Promise<BrowserResult> {
   const active = () => {
@@ -120,6 +149,8 @@ export async function executeAction(
       return { summary: name === 'dom_read' ? '已按范围读取' : '已搜索当前文档', data: await page(binding, 'execute', action, confirmed) };
     case 'dom_wait':
       return waitForPage(action, () => observe(binding), active);
+    case 'dom_fill_batch':
+      return fillBatch(binding, action, active);
     case 'dom_upload': {
       if (!confirmed || !attachments) throw new BrowserActionError('permission', '缺少本次确认时选择的文件');
       const data = await page(binding, 'execute', { ...action, attachments }, confirmed);
@@ -160,6 +191,10 @@ export async function executeAction(
         if (name === 'cdp_segment') {
           revokeSnapshot(binding);
           await page(binding, 'execute', action, confirmed);
+          // The stamp includes visible control handles. Establish the new
+          // viewport's handles before capture, just as a subsequent read will.
+          active();
+          await observe(binding);
         }
         return makeScreenshot(binding, crop, active, rawScreenshots, action);
       }, true);

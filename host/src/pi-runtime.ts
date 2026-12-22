@@ -5,6 +5,7 @@ import {
   ModelRuntime,
   SettingsManager,
   type AgentSession,
+  type ContextEvent,
   type SessionManager,
   type Extension,
   type ResourceLoader,
@@ -13,6 +14,7 @@ import {
 } from '@earendil-works/pi-coding-agent';
 import { contentText, getCurrentTools, type Model, type Provider } from '@earendil-works/pi-ai';
 import path from 'node:path';
+import { labelLegacyNotice } from './journal.js';
 import { toolCompaction } from './tool-compaction.js';
 import { limitToolResult, type ResultCache } from './tool-result.js';
 import { localProvider } from './local-llm.js';
@@ -47,7 +49,8 @@ function resources(prompt: string, extension: Extension): ResourceLoader {
 // All Pi traffic (normal messages, both halves of a compaction and answer
 // review) goes through this prompt's runtime. completeSimple delegates to
 // streamSimple, so limits and provider settings apply once at this boundary.
-function configureRequests(session: AgentSession, route: Route, budget: TurnBudget, scope: ScopeReview) {
+function configureRequests(session: AgentSession, route: Route, budget: TurnBudget, scope: ScopeReview,
+  rawScreenshots: boolean) {
   const runtime = session.modelRuntime;
   const stream = runtime.streamSimple.bind(runtime);
   // Pi stores the complete receipt. Bound only model input, including answer
@@ -57,7 +60,7 @@ function configureRequests(session: AgentSession, route: Route, budget: TurnBudg
     // Pi can make two summary requests for a split turn. Tool-free chat and review stay on the main model.
     const model = session.isCompacting && route.compactionModel ? route.compactionModel : requested;
     const messages = context.messages.map(message =>
-      message.role === 'toolResult' ? limitToolResult(message, receipts) : message);
+      message.role === 'toolResult' ? limitToolResult(message, receipts, rawScreenshots) : message);
     // A transient system delta reaches the provider without modifying Pi's
     // journal, real tool receipts, summary requests or the optional reviewer.
     const tools = session.isCompacting ? [] : getCurrentTools(messages);
@@ -104,6 +107,7 @@ export async function createPiSession(
   signal: AbortSignal,
   budget: TurnBudget,
   scope: ScopeReview,
+  rawScreenshots: boolean,
 ) {
   const runtime = await ModelRuntime.create({
     signal,
@@ -120,6 +124,9 @@ export async function createPiSession(
   const model = { ...route.model, contextWindow: window };
   signal.throwIfAborted();
   const extension = toolCompaction(model, runtime);
+  extension.handlers.set('context', [async event => ({
+    messages: (event as ContextEvent).messages.map(labelLegacyNotice),
+  })]);
   extension.handlers.set('turn_end', [async event => {
     if (!signal.aborted && budget.canContinue) return scope.reconsider(event as TurnEndEvent);
   }]);
@@ -143,7 +150,7 @@ export async function createPiSession(
       cacheWarming: 'off',
     }),
   });
-  configureRequests(session, route, budget, scope);
+  configureRequests(session, route, budget, scope, rawScreenshots);
   return session;
 }
 
@@ -155,7 +162,8 @@ export async function reviewAnswer(session: AgentSession, answer: string, deadli
   const reviewSignal = AbortSignal.any([signal, AbortSignal.timeout(remaining)]);
   const manager = session.sessionManager;
   try {
-    const messages = convertToLlm(manager.buildSessionProjection().messages).filter(m => m.role !== 'system');
+    const messages = convertToLlm(manager.buildSessionProjection().messages.map(labelLegacyNotice))
+      .filter(m => m.role !== 'system');
     const review = await session.modelRuntime.completeSimple(
       session.model,
       {

@@ -24,6 +24,7 @@ export async function checkNestedCapture({ worker, page }) {
       <video></video>
       <div aria-label="Scrollable" id="panel"><div>long panel</div></div>
       <div hidden id="cover"></div>
+      <button style="position:absolute;top:calc(100vh + 40px);left:40px">New page control</button>
       <div style="margin-top:340px">fixture-password fixture-shadow-secret</div>
       <button style="position:absolute;top:12px;left:345px;background:lime;width:90px;height:32px"><img alt="Print"></button>`);
     await p.evaluate(() => {
@@ -130,6 +131,10 @@ export async function checkNestedCapture({ worker, page }) {
     const top = await segment('document', 0);
     const lower = await segment('document', top.segment.nextTop);
     assert.equal(lower.segment.top, top.segment.nextTop);
+    const afterScroll = await invoke('dom_observe');
+    assert.ok(afterScroll.controls.some(c => c.label === 'New page control'));
+    const hover = await invoke('cdp_hover', { snapshot: lower.snapshot, x: 12, y: 32 });
+    assert.ok(hover.dispatched, JSON.stringify(hover));
     await segment('document', 0);
     await p.locator('#frame').evaluate(el => { el.style.transform = 'rotate(5deg)'; });
     const rotated = await invoke('cdp_crop', { x: 15, y: 90, width: 50, height: 40 }, true);

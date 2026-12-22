@@ -6,6 +6,7 @@ type Entry = {
   tool: string;
   siteKey?: string;
   status: Action['status'];
+  browserStatus?: string;
   summary?: string;
   outcome?: Assessment['outcome'];
   observedBy?: string;
@@ -30,6 +31,7 @@ export class Outcomes {
     this.entries.set(actionId, {
       runId: action.runId, callId: action.callId, tool: action.tool,
       siteKey: action.siteKey, status: action.status, outcome: action.assessment?.outcome,
+      browserStatus: (action.result as { browserStatus?: string } | undefined)?.browserStatus,
       summary: (action.result as {summary?: string} | undefined)?.summary?.slice(0, 240),
     });
     return actionId;
@@ -62,6 +64,7 @@ export class Outcomes {
       source: entry.runId === this.run.id ? '本轮' : '先前对话轮次',
       tool: entry.tool,
       dispatch: entry.status,
+      browserStatus: entry.browserStatus,
       summary: entry.summary,
       outcome: entry.outcome ?? 'unknown',
       observedThisRun: !!entry.observedBy,

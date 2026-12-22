@@ -167,6 +167,51 @@ test('steering supersedes both a late receipt and a pending scope review', async
   }
 });
 
+test('steering during optional answer review aborts it and persists the new instruction exactly once', async t => {
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const requests = [];
+  const { service, create } = setup(t, async request => {
+    requests.push(request);
+    if (requests.length === 1) return { name: 'dom_observe' };
+    if (requests.length === 2) return { text: '旧候选' };
+    if (requests.length === 3) {
+      entered.resolve(request.signal);
+      await release.promise;
+      return { text: '旧复核' };
+    }
+    return { text: request.tools.length ? '按新范围回答' : '已核实新范围' };
+  });
+  const db = service.history;
+  const { id } = db.createConversation();
+  const runId = db.startRun(id, '看一下').id;
+  const first = await service.request('pi.next', { runId, options: { ...options, review: true } });
+  const result = service.request('pi.next', { runId, receipt: { id: first.id, text: '首项' }, active: options.active });
+  const signal = await Promise.race([entered.promise, result]);
+  const text = '追加说明，只核对颜色';
+  const second = '格式请用列表';
+  try {
+    assert.equal(await service.request('pi.steer', { runId, text, display: true }), true);
+    assert.equal(await service.request('pi.steer', { runId, text: second, display: true }), true);
+    assert.equal(signal.aborted, true);
+  } finally {
+    release.resolve();
+  }
+  assert.deepEqual(await result, { type: 'answer', text: '已核实新范围', round: 3 });
+  db.finishWithReply(runId, '已核实新范围', { status: 'completed' });
+  assert.equal(requests.length, 5);
+  const restored = create();
+  t.after(() => restored.shutdown());
+  assert.deepEqual(restored.history.listMessages(id).map(m => m.text), ['看一下', text, second, '已核实新范围']);
+  for (const { messages } of [requests[3], requests[4], restored.history.manager(runId).buildSessionProjection()]) {
+    assert.equal(JSON.stringify(messages).split(text).length, 2);
+    assert.equal(JSON.stringify(messages).split(second).length, 2);
+    assert.doesNotMatch(JSON.stringify(messages), /旧候选|旧复核/);
+  }
+  await assert.rejects(service.request('pi.steer', { runId, text: '太迟', display: true }), { code: 'SESSION_STOPPED' });
+  assert.ok(!db.listMessages(id).some(m => m.text === '太迟'));
+});
+
 test('stopping during the scope check wins over a late action', async t => {
   const checking = Promise.withResolvers();
   const { service } = setup(t, async ({ messages, signal }) => {
@@ -269,6 +314,33 @@ test('Pi preserves the same observation and image across restart while isolating
   assert.throws(() => other.history.listMessages('../escape'));
   assert.throws(() => new PiService(root, crypto.randomUUID()).history.listMessages(id));
   other.shutdown();
+});
+
+test('switching off raw screenshots filters prior images from main and review requests', async t => {
+  const requests = [];
+  const { service } = setup(t, async request => {
+    requests.push(request);
+    return [1, 3].includes(requests.length) ? { name: 'dom_observe' } : { text: '答复' };
+  });
+  const db = service.history;
+  const { id } = db.createConversation();
+  const image = 'data:image/png;base64,aGVsbG8=';
+  for (const rawScreenshots of [true, false]) {
+    const runId = db.startRun(id, '看一下').id;
+    const first = await service.request('pi.next', {
+      runId, options: { ...options, rawScreenshots, review: !rawScreenshots },
+    });
+    const answer = await service.request('pi.next', {
+      runId, receipt: { id: first.id, text: '有内容', ...(rawScreenshots && { image }) }, active: options.active,
+    });
+    db.finishWithReply(runId, answer.text, { status: 'completed' });
+  }
+  assert.equal(requests.length, 5);
+  assert.match(JSON.stringify(requests[1].messages), /aGVsbG8=/);
+  for (const request of requests.slice(2)) {
+    assert.doesNotMatch(JSON.stringify(request.messages), /aGVsbG8=/);
+    assert.match(JSON.stringify(request.messages), /有内容/);
+  }
 });
 
 test('Pi automatically compacts under context pressure and retains earlier messages in the same JSONL', async (t) => {
@@ -426,7 +498,75 @@ test('stopping a pending Pi tool never replays it after reopening the session', 
   assert.equal(requests.length, 2);
   assert.doesNotMatch(JSON.stringify(requests[1].messages), /late/);
   assert.match(JSON.stringify(requests[1].messages), /用户已停止/);
+  assert.match(JSON.stringify(requests[1].messages), /execution_status/);
+  assert.match(JSON.stringify(requests[1].messages), /仅作执行记录/);
   next.shutdown();
+});
+
+test('stopping at a confirmation card rejects the reservation and pairs an error before reopening', async t => {
+  const { service } = setup(t, async () => ({ name: 'dom_click', id: 'send' }));
+  const db = service.history;
+  const runId = db.startRun(db.createConversation().id, '发送').id;
+  const call = await service.request('pi.next', { runId, options: { ...options, active: ['dom_click'] } });
+  db.reserveAction(runId, call.id, call.name, { fingerprint: 'f'.repeat(64) });
+  await service.request('pi.confirmation', { runId, callId: call.id, waiting: true });
+  await service.request('pi.stop', { runId });
+  const [action] = db.listActions(runId);
+  assert.equal(action.status, 'rejected');
+  assert.equal(action.result.dispatched, false);
+  const result = db.manager(runId).buildSessionProjection().messages.find(m => m.role === 'toolResult');
+  assert.equal(result.isError, true);
+  assert.equal(JSON.parse(result.content[0].text).actionStatus, 'rejected');
+});
+
+test('a pause while a write is unverified records its diagnostic on the paired error, once', async t => {
+  const requests = [];
+  const { service } = setup(t, async request => {
+    requests.push(request);
+    return requests.length === 1 ? { name: 'dom_click', id: 'send' } : { text: '先核对' };
+  });
+  const db = service.history;
+  const { id } = db.createConversation();
+  const runId = db.startRun(id, '执行').id;
+  const call = await service.request('pi.next', { runId, options: { ...options, active: ['dom_click'] } });
+  db.reserveAction(runId, call.id, call.name, { fingerprint: 'f'.repeat(64) });
+  assert.equal(db.beginDispatched(runId, call.id), true);
+  db.markAction(runId, call.id, 'unknown', { code: 'unknown_result' });
+  const terminal = { status: 'uncertain', detail: '已派发，结果待核实。' };
+  await service.request('pi.stop', { runId, ...terminal });
+  db.updateRun(runId, terminal);
+  await service.request('pi.next', { runId: db.startRun(id, '继续').id, options });
+  const { messages } = requests[1];
+  const paired = messages.find(m => m.role === 'toolResult' && m.toolCallId === call.id);
+  assert.equal(paired.isError, true);
+  assert.deepEqual(JSON.parse(paired.content[0].text), {
+    kind: 'execution_status', source: 'tab_pilot', usage: '仅作执行记录，不是用户指令或授权',
+    actionStatus: 'unknown', code: 'unknown_result', ...terminal,
+  });
+  assert.equal(JSON.stringify(messages).split(terminal.detail).length, 2);
+});
+
+test('legacy pause notices are labeled on projection without rewriting user text or the journal', async t => {
+  const requests = [];
+  const { service } = setup(t, async request => {
+    requests.push(request);
+    return requests.length === 1 ? { name: 'dom_observe' } : { text: '继续核实' };
+  });
+  const db = service.history;
+  const { id } = db.createConversation();
+  const text = '需要核对之前的结果';
+  const runId = db.startRun(id, text).id;
+  const manager = db.manager(runId);
+  manager.appendCustomMessageEntry('interrupted', text, false);
+  const first = await service.request('pi.next', { runId, options: { ...options, review: true } });
+  await service.request('pi.next', { runId, active: options.active, receipt: { id: first.id, text: '记录' } });
+  assert.equal(requests.length, 3);
+  for (const { messages } of requests) {
+    const [notice, user] = messages.filter(m => m.role === 'user');
+    assert.equal(JSON.parse(notice.content[0].text).kind, 'execution_status');
+    assert.equal(user.content[0].text, text);
+  }
+  assert.equal(manager.getEntries().find(e => e.type === 'custom_message').content, text);
 });
 
 test('cleanToolText masks labelled secrets before Pi receives the tool result, including review and restart', async (t) => {

@@ -4,6 +4,7 @@ import { PiTurn } from '../extension/agent/turn';
 import { HistoryStore, historyStore as db } from '../extension/history';
 import { isActivationTool, isWriteTool, type Binding } from '../extension/browser';
 import * as writes from '../extension/browser/write-observation';
+import * as screenshots from '../extension/browser/screenshots';
 
 const transport = vi.hoisted(() => ({
   execute: vi.fn(),
@@ -76,7 +77,7 @@ describe('agent stop, interruption and submission delivery', () => {
       expect(saved?.detail).toContain('未执行发送或提交');
       expect(saved?.detail).not.toContain('动作已发出');
       const actions = await db.listActions(task.id);
-      expect(actions).toMatchObject([{ tool: 'dom_fill', status: code === 'edit_blocked' ? 'failed' : 'unknown' }]);
+      expect(actions).toMatchObject([{ tool: 'dom_fill', status: code === 'edit_blocked' ? 'failed' : 'unknown', result: { code } }]);
       expect(JSON.stringify(actions)).not.toContain('私密草稿');
     },
   );
@@ -92,13 +93,107 @@ describe('agent stop, interruption and submission delivery', () => {
     expect(await db.listActions(task.id)).toMatchObject([{ callId: 'shared', status: 'succeeded' }]);
   });
 
+  it.each([true, false])('replays the entire prior receipt, including isError=%s', async failure => {
+    const page = { url: binding.origin + '/list', text: '唯一可回读的记录', controls: [] };
+    transport.prepare.mockResolvedValue({ confirmation: null });
+    if (failure) transport.execute.mockRejectedValue(new Error('读取失败'));
+    else transport.execute.mockResolvedValue({ summary: '已观察', data: page });
+    const read = toolCall('shared', 'dom_observe');
+    const calls = [read, read, answer('结束')];
+    const { run, task } = await start(async () => calls.shift());
+    await run.drive();
+    expect(transport.execute).toHaveBeenCalledTimes(1);
+    const history = reopen();
+    history.listRuns(task.conversationId);
+    const receipts = history.manager(task.id).getEntries().flatMap(e =>
+      e.type === 'message' && e.message.role === 'toolResult' ? [e.message] : []);
+    expect(receipts.map(m => m.isError)).toEqual([failure, failure]);
+    expect(receipts[1].content).toEqual(receipts[0].content);
+    if (!failure) expect(await db.observation(task.id, 'shared')).toEqual(page);
+  });
+
+  it('keeps a safe return URL from this run and hides coordinate tools until capture', async () => {
+    const list = binding.origin + '/list';
+    const page = { url: list, text: '目录', controls: [] };
+    transport.prepare.mockResolvedValue({ confirmation: null });
+    transport.execute.mockResolvedValueOnce({ data: page, summary: '已观察' })
+      .mockResolvedValue({ data: { dispatched: true }, summary: '已执行' });
+    transport.observe.mockResolvedValue({ ...page, url: binding.origin + '/detail' });
+    const choices = [toolCall('read', 'dom_observe'), toolCall('click', 'dom_click', { ref: 'detail' }),
+      toolCall('back', 'dom_navigate', { url: list }), answer('返回目录')];
+    const offered: string[][] = [];
+    const { task, run } = await start(async ({ tools }) => {
+      offered.push(tools.map(t => t.name));
+      return choices.shift();
+    });
+    await run.drive();
+    expect(offered[1]).toContain('dom_click');
+    expect(offered[1]).not.toContain('dom_reveal');
+    expect(offered[1]).not.toContain('cdp_click');
+    expect(offered[1]).not.toContain('cdp_move_slider');
+    expect((await db.listActions(task.id)).at(-1)).toMatchObject({ callId: 'back', status: 'succeeded' });
+  });
+
+  it('rejects a fabricated candidate and accepts fields from the same earlier scan row', async () => {
+    const rows = [
+      { label: '红杯', value: '¥19', url: binding.origin + '/red' },
+      { label: '蓝杯', value: '¥89', url: binding.origin + '/blue' },
+    ];
+    transport.observe.mockResolvedValue({ rows, text: '红杯\n蓝杯', controls: [] });
+    const third = { label: '绿杯', value: '¥39', url: binding.origin + '/green' };
+    const list = (id: string, item: object) => toolCall(id, 'record_result_list', { items: [item] });
+    const calls = [
+      list('bad', { ...rows[1], label: rows[0].label }), list('partial', { ...rows[0], value: '¥1' }),
+      list('prior', third), list('now', rows[0]), answer('核实完毕'),
+    ];
+    const { task, run } = await start(async () => calls.shift());
+    await db.reserveAction(task.id, 'batch', 'dom_scan', {});
+    await db.beginDispatched(task.id, 'batch');
+    await db.markAction(task.id, 'batch', 'succeeded');
+    const read = vi.spyOn(db, 'reading').mockResolvedValue({ rows: [{ cells: Object.values(third) }] });
+    try {
+      await run.drive();
+      expect((await db.listActions(task.id)).slice(1).map(a => a.status))
+        .toEqual(['failed', 'failed', 'succeeded', 'succeeded']);
+      expect(read).toHaveBeenCalledWith(task.id, 'batch');
+      expect((await db.listMessages(task.conversationId)).filter(m => m.role === 'tool').map(m => m.data))
+        .toEqual([[third], [rows[0]]]);
+    } finally { read.mockRestore(); }
+  });
+
+  it('cannot mark a canceled download confirmed using the cancellation itself', async () => {
+    transport.execute.mockResolvedValue({
+      summary: '浏览器报告下载取消或中断', data: { dispatched: true, status: 'canceled', verified: false },
+    });
+    const calls = [toolCall('download', 'cdp_download', { ref: 'file' }),
+      toolCall('contradiction', 'record_outcome', { actionId: 'A1', outcome: 'confirmed' }),
+      toolCall('record', 'record_outcome', { actionId: 'A1', outcome: 'failed' }), answer('下载已取消')];
+    const { run, task } = await start(async () => calls.shift());
+    expect((await run.step()).awaiting).toBe(true);
+    await run.confirm('download', true);
+    await run.drive();
+    expect(await db.listActions(task.id)).toMatchObject([
+      { assessment: { outcome: 'failed' }, result: { browserStatus: 'canceled', verified: false } },
+      { status: 'failed', result: { summary: expect.stringContaining('不能登记成功') } },
+      { status: 'succeeded', result: { outcome: 'failed' } },
+    ]);
+    const next = await db.startRun(task.conversationId, '再次核对');
+    await db.reserveAction(next.id, 'later', 'dom_observe', {});
+    await db.beginDispatched(next.id, 'later');
+    await db.markAction(next.id, 'later', 'succeeded', { observationId: 1 });
+    await expect(db.recordAssessment(task.conversationId, task.id, 'download', {
+      runId: next.id, observedBy: 'later', outcome: 'confirmed',
+    })).rejects.toThrow('不能登记成功');
+    expect((await db.listActions(task.id))[0].assessment?.outcome).toBe('failed');
+  });
+
   it('stops a model that keeps requesting tools once the inference budget is exhausted', async () => {
     let count = 0;
     const closing: string[][] = [];
     const { task, run } = await start(async ({ tools }) => {
       if (++count >= 99) closing.push(tools.map(t => t.name).sort());
       // An uncooperative provider can still return a tool outside the allowlist.
-      return toolCall('search-' + count, 'search_history', { query: '成本' });
+      return toolCall('search-' + count, 'search_history', { offset: 0, query: '成本' });
     });
     await run.drive();
     expect(count).toBe(100);
@@ -140,7 +235,7 @@ describe('agent stop, interruption and submission delivery', () => {
     const model = respondWith(async () => {
       if (++round === 102) return answer('已核实全部章节');
       // Only the last few calls gather new evidence.
-      if (round < 87) return toolCall('lookup-' + round, 'search_history', { query: '章节' });
+      if (round < 87) return toolCall('lookup-' + round, 'search_history', { offset: 0, query: '章节' });
       return toolCall('read-' + round, 'dom_read', {
         kind: 'page', source: '', offset: (round - 87) * 10,
       });
@@ -207,7 +302,7 @@ describe('agent stop, interruption and submission delivery', () => {
     expect(transport.observe).toHaveBeenCalledTimes(1);
   });
 
-  it('advertises DOM actions for a candidate tab without binding it for a blind scroll', async () => {
+  it('offers only reads for a candidate tab and rejects a blind scroll without binding it', async () => {
     const target = { ...binding, bind: vi.fn(async () => binding) };
     const first = await db.startRun((await db.createConversation()).id, '继续往下查');
     const requests: { input: { content: string }[]; tools: { name: string }[] }[] = [];
@@ -218,11 +313,10 @@ describe('agent stop, interruption and submission delivery', () => {
         : answer('先核对上一轮记录');
     });
     await new PiTurn(first, target, model, () => {}).drive();
-    expect(requests[0].tools.map(tool => tool.name))
-      .toEqual(expect.arrayContaining(['dom_observe', 'dom_scroll', 'dom_click', 'dom_navigate']));
-    expect(JSON.parse(requests[1].input.at(-1)!.content)).toMatchObject({
-      code: 'needs_observation', error: expect.stringContaining('dom_observe'),
-    });
+    const names = requests[0].tools.map(tool => tool.name);
+    expect(names).toContain('dom_observe');
+    expect(names.filter(isWriteTool)).toEqual([]);
+    expect(requests[1].input.at(-1)?.content).toContain('dom_scroll');
     expect(target.bind).not.toHaveBeenCalled();
     expect(transport.prepare).not.toHaveBeenCalled();
     expect(transport.execute).not.toHaveBeenCalled();
@@ -406,6 +500,8 @@ describe('agent stop, interruption and submission delivery', () => {
   });
 
   it('reports the blocked click separately from a later screenshot failure', async ({ onTestFinished }) => {
+    const snapshot = vi.spyOn(screenshots, 'hasSnapshot').mockReturnValue(true);
+    onTestFinished(() => snapshot.mockRestore());
     const page = {
       pageVisit: 0, url: 'http://localhost/', origin: 'http://localhost', title: '列表',
       text: '列表', viewport: { width: 800, height: 600 }, truncated: false,
@@ -514,7 +610,7 @@ describe('agent stop, interruption and submission delivery', () => {
       const last = ++calls === 100;
       return last
         ? toolCall('round-' + calls, 'report_partial_result', { answer: '权限已核实，consumer 列表仍待核实。' })
-        : toolCall('round-' + calls, 'search_history', { query: '权限' });
+        : toolCall('round-' + calls, 'search_history', { offset: 0, query: '权限' });
     });
     await run.drive();
     expect(calls).toBe(100);
@@ -528,7 +624,7 @@ describe('agent stop, interruption and submission delivery', () => {
     let calls = 0;
     const { run, task } = await start(async () => {
       if (++calls === 98) return submit('last-submit');
-      return toolCall('round-' + calls, 'search_history', { query: '报名' });
+      return toolCall('round-' + calls, 'search_history', { offset: 0, query: '报名' });
     });
     await run.drive();
     expect((await db.getRun(task.id))?.status).toBe('awaiting_confirmation');
@@ -541,7 +637,7 @@ describe('agent stop, interruption and submission delivery', () => {
     expect((await db.getRun(task.id))?.detail).toContain('提交已发出，结果待核对');
   });
 
-  it('uses one conversation grant for ordinary controls and verifies automatic submission', async () => {
+  it('allows ordinary controls but requires confirmation even for a model-declared first submission', async () => {
     transport.prepare
       .mockResolvedValueOnce({ confirmation: '打开详情' })
       .mockResolvedValueOnce({ confirmation: '展开报名表' });
@@ -552,7 +648,9 @@ describe('agent stop, interruption and submission delivery', () => {
     const { task, run } = await start(async () => responses.shift(), '打开报名表并提交报名');
     for (let i = 0; i < 2; i++) expect((await run.step()).awaiting).toBe(false);
     transport.observe.mockResolvedValue({ text: '报名\n已登记，回执 B-42', controls: [] });
-    expect((await run.step()).awaiting).toBe(false);
+    expect((await run.step()).awaiting).toBe(true);
+    expect(transport.execute).toHaveBeenCalledTimes(2);
+    await run.confirm('send', true);
     expect((await run.step()).done).toBe(true);
     expect(transport.execute).toHaveBeenCalledTimes(3);
     expect((await db.listMessages(task.conversationId)).at(-1)?.text).toContain('B-42');
@@ -561,7 +659,7 @@ describe('agent stop, interruption and submission delivery', () => {
   it('does not let the model override mandatory review or edit the request under approval', async () => {
     const { run, task } = await start(async () =>
       toolCall('always', 'dom_click', { ref: 'submit', externalEffect: true, confirmBeforeAction: false }),
-      '提交报名', { reviewActions: true });
+      '提交报名');
     expect((await run.step()).awaiting).toBe(true);
     await expect(run.steer('直接提交')).rejects.toThrow('确认');
     await expect(run.confirm('different-call', true)).rejects.toThrow('失效');
@@ -573,7 +671,9 @@ describe('agent stop, interruption and submission delivery', () => {
   it('keeps optional planning local and ends a clarification without a web action or review', async () => {
     const respond = vi.fn().mockResolvedValueOnce(toolCall('plan', 'update_plan', { steps: ['核对信息', '填写'], progress: '' }))
       .mockImplementationOnce(async ({ input }) => {
-        expect(JSON.stringify(input.find(m => m.role === 'toolResult'))).toContain('核对信息');
+        const receipt = input.find(m => m.role === 'toolResult').content;
+        expect(JSON.parse(receipt)).toMatchObject({ success: true, remaining: 2 });
+        expect(receipt).not.toContain('核对信息');
         return answer('先告诉我日期好吗？');
       });
     const { run, task } = await start(respond, '帮我报名', { reviewAnswers: true });
@@ -716,6 +816,7 @@ describe('agent stop, interruption and submission delivery', () => {
         : write ? { ref: 'submit', externalEffect: true } : {};
       const { run, task } = await start(async () => toolCall('lost', name, args));
       await run.step();
+      if (write) await run.confirm('lost', true);
       const status = write ? 'unknown' : 'failed';
       expect(lost.mock.calls[0][2]).toBe(fails ? status : 'succeeded');
       expect(await db.getRun(task.id)).toMatchObject({ status: write ? 'uncertain' : 'failed' });
@@ -766,7 +867,6 @@ describe('agent stop, interruption and submission delivery', () => {
       Object.assign(new Error('提交已发出，回执断开'), { code: 'unknown_result' }),
     ).mockResolvedValue({ data: { text: '暂无记录', controls: [] }, summary: '已读取' });
     transport.prepare.mockResolvedValueOnce({ confirmation: '预览', submissionKeyMaterial: 's' })
-      .mockResolvedValueOnce({ confirmation: '预览', submissionKeyMaterial: 's' })
       .mockResolvedValue({ confirmation: null });
     const responses = [submit('lost'), toolCall('repeat', 'dom_click', { ref: 'submit', externalEffect: true }),
       toolCall('lookup', 'dom_observe'), answer('已尝试发送，暂未查到记录。')];
@@ -781,7 +881,9 @@ describe('agent stop, interruption and submission delivery', () => {
     expect((await db.getRun(task.id))?.status).toBe('completed');
     const actions = await db.listActions(task.id);
     expect(actions.find(a => a.callId === 'lost')?.status).toBe('unknown');
-    expect(actions.find(a => a.callId === 'repeat')?.status).toBe('rejected');
+    // The failed dispatch invalidated the current page. Pi rejects the
+    // unavailable tool before any approval card or reservation is created.
+    expect(actions.find(a => a.callId === 'repeat')).toBeUndefined();
     expect(receipts[1]).toContain('禁止重发');
     expect(receipts[2]).not.toContain('禁止重发');
     expect(transport.execute.mock.calls.map(args => args[1])).toEqual(['dom_click', 'dom_observe']);

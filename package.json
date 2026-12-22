@@ -1,6 +1,6 @@
 {
   "name": "tab-pilot",
-  "version": "0.6.7",
+  "version": "0.6.8",
   "private": true,
   "type": "module",
   "engines": {
@@ -11,6 +11,7 @@
     "build": "wxt build && tsc -p host/tsconfig.json",
     "typecheck": "wxt prepare && tsc --noEmit && tsc -p host/tsconfig.json --noEmit",
     "test": "vitest run",
+    "eval:tools": "vitest run tests/tool-evaluation.test.ts --reporter=verbose",
     "test:conversation": "node tests/conversation.mjs",
     "test:e2e": "node tests/chrome.mjs",
     "build:host": "tsc -p host/tsconfig.json",
@@ -25,6 +26,7 @@
     "@earendil-works/pi-agent-core": "1.8.0",
     "@earendil-works/pi-ai": "1.8.0",
     "@earendil-works/pi-coding-agent": "1.8.0",
+    "@earendil-works/pi-schema": "1.8.0",
     "@modelcontextprotocol/sdk": "1.32.2",
     "@napi-rs/keyring": "2.1.2",
     "@playwright/mcp": "0.0.86",

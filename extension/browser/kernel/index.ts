@@ -60,7 +60,7 @@ async function dispatch(op: KernelOperation, marker: string, args: Args, approve
           if (Number.isSafeInteger(i) && i >= 0 && i < nodeLimit && nodes[i]) state.listenerNodes.add(nodes[i]!);
         }
       }
-      return observePage(pageView(state, true));
+      return observePage(pageView(state, true), typeof args.scanTable === 'number' ? args.scanTable : undefined);
     case 'screen':
       return inspectScreen(pageView(state), args, args.allowReadOnly === true);
     default:

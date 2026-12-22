@@ -14,6 +14,11 @@ interface Snapshot extends Pick<Screen, 'stamp' | 'crop'> {
 }
 const snapshots = new Map<string, Snapshot>();
 
+export function hasSnapshot(binding: Binding, requireSlider: boolean) {
+  const latest = snapshots.get(binding.marker);
+  return !!latest && (!requireSlider || !!latest.slider);
+}
+
 export function revokeSnapshot(binding: Binding) {
   snapshots.delete(binding.marker);
 }

@@ -11,6 +11,20 @@ const signal = () => new AbortController().signal;
 
 afterEach(() => vi.useRealTimers());
 
+it('never infers absence from a clipped control, omitted controls or a missing target', async () => {
+  const args = { condition: 'textGone', subject: '', expected: 'Loading', timeoutMs: 0 };
+  const clipped = { ...page('Ready'), truncated: true, textTruncated: false, controlsTruncated: false,
+    controls: [{ ref: 'r-long', label: 'memo', role: 'textbox', value: 'x'.repeat(320), valueLength: 357,
+      disabled: false, truncated: true }] };
+  expect(conditionMet(args, clipped)).toBe(false);
+  expect(conditionMet(args, { ...clipped, controls: [], controlsTruncated: true })).toBe(false);
+  expect(conditionMet({ ...args, condition: 'hidden' }, page(''))).toBe(false);
+  expect(() => checkArgs('dom_wait', { ...args, condition: 'hidden', expected: '' })).toThrow(/subject/);
+  const result = await waitForPage(args, async () => clipped, () => {});
+  expect(result.data.status).toBe('timed_out');
+  expect(result.summary).toContain('截断');
+});
+
 it('keeps screenshot preferences and read-only permission out of model arguments', () => {
   for (const name of ['cdp_screenshot', 'cdp_inspect_control']) {
     const args = name === 'cdp_screenshot' ? {} : { ref: 'r-test123456' };

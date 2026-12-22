@@ -4,6 +4,7 @@ import { once } from 'node:events';
 import http from 'node:http';
 import { createModels } from '@earendil-works/pi-ai';
 import { localProvider, localPiModel } from '../dist/local-llm.js';
+import { IMAGE_TOKENS, tokenCount } from '../dist/tool-result.js';
 
 const lookup = {
   name: 'lookup',
@@ -128,6 +129,41 @@ test('LocalLLM rejects malformed decisions before handing calls to Pi', async (t
   }
 });
 
+test('LocalLLM budgets the final tool prompt, history, screenshot and output before sending', async t => {
+  const requests = [];
+  const complete = await fixture(t, (_req, res, body) => {
+    requests.push(body);
+    reply(res, answer);
+  });
+  const oversized = JSON.stringify({ page: { text: '核对测试订单'.repeat(2400) } });
+  const message = {
+    role: 'toolResult', toolCallId: 'read', toolName: lookup.name, isError: false, timestamp: 2,
+    content: [{ type: 'text', text: oversized }, { type: 'image', mimeType: 'image/png', data: 'eA==' }],
+  };
+  const result = await complete({
+    systemPrompt: '工作指令'.repeat(1500),
+    tools: [{ ...lookup, description: '查询颜色'.repeat(1000) }],
+    messages: [user, message],
+  });
+  assert.equal(result.stopReason, 'stop');
+  const { messages } = requests[0];
+  assert.equal(messages[1].content, user.content);
+  const [text, image] = messages.at(-1).content;
+  const projected = JSON.parse(text.text);
+  assert.equal(projected.call_id, 'read');
+  assert.equal(JSON.parse(projected.output).resultTruncated, true);
+  assert.equal(image.image_url.url, 'data:image/png;base64,eA==');
+  const measured = tokenCount(messages[0].content) + tokenCount(user.content) + tokenCount(text.text) + IMAGE_TOKENS;
+  assert.ok(measured <= result.usage.input && result.usage.input + localPiModel.maxTokens <= localPiModel.contextWindow);
+  assert.equal(result.usage.totalTokens, result.usage.input + tokenCount(answer));
+  assert.equal(message.content[0].text, oversized);
+  const tooLong = await complete({ messages: [{ ...user, content: '超长文本'.repeat(9000) }] });
+  assert.equal(tooLong.rawStopReason, 'LOCAL_LLM_CONTEXT');
+  const tooManyImages = await complete({ messages: [user, ...Array(11).fill({ ...message, content: [message.content[1]] })] });
+  assert.equal(tooManyImages.rawStopReason, 'LOCAL_LLM_CONTEXT');
+  assert.equal(requests.length, 1);
+});
+
 test('requests without tools return plain text for Pi compaction and review', async t => {
   const complete = await fixture(t, (_req, res, body) => {
     assert.deepEqual(body.messages[0], { role: 'system', content: '压缩历史' });
@@ -174,20 +210,74 @@ test('stopping a LocalLLM call closes the in-flight loopback request', async (t)
   await closed.promise;
 });
 
-test('Pi AgentSession uses the LocalLLM adapter for browser actions and subsequent replies', async t => {
+async function localService(t) {
   const { PiService } = await import('../dist/pi-session.js');
   const { mkdtemp, rm } = await import('node:fs/promises');
   const { tmpdir } = await import('node:os');
   const path = await import('node:path');
   const root = await mkdtemp(path.join(tmpdir(),'tp-local-session-'));
+  const service = new PiService(root,crypto.randomUUID(),async()=>({ model:localPiModel,key:'test-token' }));
+  t.after(()=>{service.shutdown();return rm(root,{recursive:true,force:true});});
+  return service;
+}
+
+test('Pi returns safe LocalLLM decision, incomplete, HTTP and budget errors to Chrome without replay', async t => {
+  const service = await localService(t);
+  let hits = 0;
+  await fixture(t, (_req, res) => {
+    hits++;
+    if (hits === 1) reply(res, call('cdp_click', { value: 'test-sensitive' }));
+    else if (hits === 2) reply(res, 'test-sensitive', 'length');
+    else res.writeHead(403).end('test-sensitive');
+  });
+  const tool = { ...lookup, name: 'dom_observe' };
+  const options = { instructions: '操作', tools: [tool], active: [tool.name] };
+  for (const [code, pattern] of [
+    ['MODEL_DECISION', /未开放的工具/], ['MODEL_INCOMPLETE', /完整/],
+    ['LOCAL_LLM_REQUEST', /本机服务/], ['LOCAL_LLM_CONTEXT', /工作预算/],
+  ]) {
+    const input = code === 'LOCAL_LLM_CONTEXT' ? '超长文本'.repeat(9000) : '查一下';
+    const runId = service.history.startRun(service.history.createConversation().id, input).id;
+    await assert.rejects(service.request('pi.next', { runId, options }), error => {
+      assert.equal(error.code, code);
+      assert.match(error.message, pattern);
+      assert.doesNotMatch(error.message, /test-sensitive|test-token/);
+      return true;
+    });
+    assert.deepEqual(service.history.listActions(runId), []);
+  }
+  assert.equal(hits, 3);
+});
+
+test('Pi rejects LocalLLM parameter coercion and labels its paired tool error for correction', async t => {
+  const service = await localService(t);
+  const requests = [];
+  await fixture(t, (_req, res, body) => {
+    requests.push(body);
+    reply(res, requests.length === 1 ? call('dom_fill', { value: null }) : answer);
+  });
+  const runId = service.history.startRun(service.history.createConversation().id, '测试').id;
+  const tool = { name: 'dom_fill', description: '填写', parameters: {
+    type: 'object', properties: { value: { type: 'string' } }, required: ['value'], additionalProperties: false,
+  } };
+  const result = await service.request('pi.next', {
+    runId, options: { instructions: '检查', tools: [tool], active: [tool.name] },
+  });
+  assert.equal(result.text, '已完成');
+  const paired = JSON.parse(requests[1].messages.at(-1).content);
+  assert.equal(paired.is_error, true);
+  assert.match(paired.output, /未执行/);
+  assert.deepEqual(service.history.listActions(runId), []);
+});
+
+test('Pi AgentSession uses the LocalLLM adapter for browser actions and subsequent replies', async t => {
+  const service = await localService(t);
   const requests = [];
   await fixture(t,(req,res,body)=>{
     requests.push(body);
     assert.equal(req.headers.authorization,'Bearer test-token');
     reply(res,requests.length === 1 ? call('dom_observe',{}) : answer);
   });
-  const service = new PiService(root,crypto.randomUUID(),async()=>({ model:localPiModel,key:'test-token' }));
-  t.after(()=>{service.shutdown();return rm(root,{recursive:true,force:true});});
   const runId = service.history.startRun(service.history.createConversation().id,'查看').id;
   const tool = { name:'dom_observe',description:'读取',parameters:{type:'object',properties:{},required:[],additionalProperties:false} };
   const active = [tool.name];

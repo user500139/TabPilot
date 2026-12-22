@@ -14,7 +14,7 @@ import { actionDescriptor } from './action-descriptor';
 export type * from '../../host/src/history-types';
 
 export type ObservedPage = Pick<PageObservation, 'text' | 'url' | 'title' | 'rows' | 'tables'> & {
-  controls?: Pick<PageObservation['controls'][number], 'label' | 'rowHint' | 'href'>[];
+  controls?: (Pick<PageObservation['controls'][number], 'label' | 'rowHint' | 'href'> & { ref?: string })[];
   links?: string[][]; // Older archives.
 };
 
@@ -60,12 +60,17 @@ export class HistoryStore {
   searchHistory(id: string, query: string, limit = 8) {
     return this.call<HistoryHit[]>('searchHistory', id, query, limit);
   }
+  searchHistoryPage(id: string, query: string, offset: number) {
+    return this.call<{ matches: HistoryHit[]; total: number; offset: number; nextOffset: number | null }>(
+      'searchHistory', id, query, 8, offset,
+    );
+  }
   readHistory(id: string, ids: string[], radius = 0) {
     return this.call<HistoryMessage[]>('readHistory', id, ids, radius);
   }
   async reserveAction(id: string, call: string, tool: string, args: unknown, sequence?: number) {
     const descriptor = await actionDescriptor(args);
-    return this.call<{ fresh: boolean; action: Action }>(
+    return this.call<{ fresh: boolean; action: Action; replay?: { text: string; image?: string; error: boolean } }>(
       'reserveAction',
       id,
       call,

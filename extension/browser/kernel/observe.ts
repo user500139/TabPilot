@@ -4,7 +4,7 @@ import { controlsSelector, disabled, trim, type PageView } from './dom';
 import { isEditor, protectedTail, readValue } from './edit';
 import { hidden } from '../../../host/src/shared/mask';
 import { textNodes } from './reading';
-import { rememberOption } from './fields';
+import { currentOption, rememberOption, selectionChanged } from './fields';
 import { activeElement, isElement } from './tree';
 import { fail, newHandle, nodeLimit, refAttr, stateHolder, type RefEntry } from './state';
 import { collectTables } from './tables';
@@ -12,6 +12,8 @@ import { numberedNext, pageLabel, recognizePagination } from '../pagination';
 import { firstPageTarget, inactiveNext, pagerSelector } from './pager';
 import { horizontalScroll, maxScroll, visible } from './viewport';
 import { selectionOffsets } from './selection';
+import { historyDirections } from './history';
+import { observePageSize } from './page-size';
 
 function fieldOrdinals({ els, safe, role, fieldLabel }: PageView) {
   const counts = new Map<string, number>();
@@ -96,7 +98,7 @@ function collectControls(view: PageView) {
       ref,
       role: safe(role(el)),
       label: label.slice(0, 160),
-      ...(label.length > 160 && { truncated: true }),
+      ...(label.length > 160 && { truncated: true, labelTruncated: true }),
       disabled: disabled(el),
     };
     if (ordinals.has(el)) item.fieldIndex = ordinals.get(el);
@@ -146,6 +148,7 @@ function collectControls(view: PageView) {
       const entry = entryFor(el);
       entry.options = new Map();
       const selected = Array.from(el.selectedOptions).slice(0, 40);
+      if (el.selectedOptions.length > selected.length) item.selectionTruncated = true;
       const options = new Set([...Array.from(el.options).slice(0, 40), ...selected]);
       for (const o of options) {
         if (!o.selected && optionBudget <= 0) continue;
@@ -153,6 +156,7 @@ function collectControls(view: PageView) {
         const v = safe(o.value), l = safe(o.label);
         const value = trim(v, 120), label = trim(l, 120);
         if (v.length > 120 || l.length > 120) item.truncated = true;
+        if (o.selected && l.length > 120) item.selectionTruncated = true;
         optionBudget -= value.length + label.length + 30;
         item.options.push({ value, label, ...(disabled(o) && { disabled: true }), ...(o.selected && { selected: true }) });
       }
@@ -212,6 +216,17 @@ function collectControls(view: PageView) {
       controlsTruncated = truncated = true;
       break;
     }
+    // A scan or retry may refresh the kernel without showing a new page to
+    // the model. Never let an old handle silently acquire a different draft.
+    const prior = state.byNode.get(el);
+    if (prior && (isElement(el, HTMLSelectElement) ? selectionChanged(el, prior) :
+        prior.observedValue !== undefined && (isElement(el, HTMLInputElement) || isElement(el, HTMLTextAreaElement)) &&
+        prior.observedValue !== el.value)) {
+      state.staleDrafts.add(prior.ref);
+      // The set only improves the diagnostic. Older handles still fail lookup.
+      if (state.staleDrafts.size > 512) state.staleDrafts.delete(state.staleDrafts.values().next().value!);
+      state.byNode.delete(el);
+    }
     const entry = entryFor(el);
     if (el.getAttribute(refAttr) !== entry.ref) el.setAttribute(refAttr, entry.ref);
     next.set(entry.ref, entry);
@@ -221,10 +236,20 @@ function collectControls(view: PageView) {
     controls.push(item);
   }
   // Keep the pre-edit snapshot in the isolated world only, after assigning child refs.
-  for (const entry of next.values())
+  for (const entry of next.values()) {
     if (isEditor(entry.node)) entry.editorHtml = entry.node.innerHTML;
+    if (isElement(entry.node, HTMLInputElement) || isElement(entry.node, HTMLTextAreaElement))
+      entry.observedValue = entry.node.value;
+    if (isElement(entry.node, HTMLSelectElement) && !entry.node.multiple)
+      entry.observedOption = currentOption(entry.node);
+  }
   const pagination = observePagination(nodes, controls, next, pagers, verified, controlsTruncated);
-  return { controls, next, areas, scrollAreas, areaByNode, truncated, controlsTruncated, pagination };
+  const pager = verified.length > 1 ? undefined :
+    verified[0] ?? next.get(controls.find(c => c.pager)?.ref ?? '')?.node;
+  if (pagination && pager)
+    Object.assign(pagination, observePageSize(view, pager, controls, next));
+  const offscreenPager = verified.some(el => !inViewport(el));
+  return { controls, next, areas, scrollAreas, areaByNode, truncated, controlsTruncated, pagination, offscreenPager, pager };
 }
 
 function collectText(view: PageView, { controls, next, areaByNode }: ReturnType<typeof collectControls>) {
@@ -275,11 +300,22 @@ function collectText(view: PageView, { controls, next, areaByNode }: ReturnType<
   return { text: lines.join('\n'), rows, truncated };
 }
 
-export function observePage(view: PageView): PageObservation {
+export function observePage(view: PageView, scanTable?: number): PageObservation {
   const { state, width, height, safe, publicUrl } = view;
   const result = collectControls(view);
   const content = collectText(view, result);
-  const { tables, truncated } = collectTables(view, result.areaByNode, result.next);
+  const { tables, truncated } = collectTables(view, result.areaByNode, result.next, scanTable);
+  // The rows are accounted for. Reuse dom_reveal to reach a verified footer
+  // in one scroll. Keep search matches intact and never issue a click ref.
+  if (state.pagerMatch) state.matches?.delete(state.pagerMatch);
+  state.pagerMatch = undefined;
+  const table = scanTable && tables[scanTable - 1];
+  const node = result.pager;
+  if (table && table.coverage?.wholeTable && table.verticalTarget === 'document' &&
+      result.offscreenPager && node?.ownerDocument === document && node.getBoundingClientRect().top >= height) {
+    state.pagerMatch = newHandle('m');
+    (state.matches ??= new Map()).set(state.pagerMatch, { node, signature: view.sig(node) });
+  }
   // Publish a matching set of controls and scroll areas only after the full read succeeds.
   state.refs = result.next;
   state.areas = result.areas;
@@ -292,7 +328,10 @@ export function observePage(view: PageView): PageObservation {
   }
   return {
     pageVisit: state.pageVisit,
+    history: historyDirections(),
     ...(result.pagination && { pagination: result.pagination }),
+    ...(result.offscreenPager && { offscreenPager: true }),
+    ...(state.pagerMatch && { pagerMatch: state.pagerMatch }),
     scrollX: result.scrollAreas[0]!.left,
     scrollY,
     scrollAreas: result.scrollAreas,

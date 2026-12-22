@@ -5,10 +5,38 @@ import { isActivationTool, isWriteTool } from './effects';
 export { isWriteTool } from './effects';
 
 export type Args = Record<string, unknown>;
+export type FillField = { ref: string; value: string };
+const refPattern = /^r-[a-zA-Z0-9-]{8,80}$/;
+const fillItem = {
+  type: 'object' as const,
+  properties: {
+    ref: { type: 'string', description: 'Distinct current control ref' },
+    value: { type: 'string', maxLength: 8192, description: 'Replacement text or exact observed option label/value' },
+  },
+  required: ['ref', 'value'],
+  additionalProperties: false,
+};
+
+function checkFields(fields: unknown[]) {
+  const refs = new Set<string>();
+  for (const item of fields) {
+    if (!item || typeof item !== 'object' || Array.isArray(item) ||
+        Object.keys(item).length !== 2 || !Object.hasOwn(item, 'ref') || !Object.hasOwn(item, 'value'))
+      throw new Error('Each field needs only ref and value');
+    const { ref, value } = item as FillField;
+    if (typeof ref !== 'string' || !refPattern.test(ref) || refs.has(ref))
+      throw new Error('Each field needs a distinct current control ref');
+    if (typeof value !== 'string' || value.length > fillItem.properties.value.maxLength)
+      throw new Error('Invalid field value');
+    refs.add(ref);
+  }
+}
+
 type Parameter =
-  | { type: 'string' | 'number'; description: string; enum?: string[] }
+  | { type: 'string'; description: string; enum?: string[]; minLength?: number; maxLength?: number }
+  | { type: 'number' | 'integer'; description: string; minimum?: number; maximum?: number }
   | { type: 'boolean'; description: string }
-  | { type: 'array'; items: { type: 'string' }; maxItems: number; description: string };
+  | { type: 'array'; items: { type: 'string'; enum?: string[] } | typeof fillItem; minItems?: number; maxItems: number; description: string };
 const ref: Parameter = {
   type: 'string',
   description: 'Control ref from a current DOM observation, e.g. r-…',
@@ -17,7 +45,8 @@ const snapshot: Parameter = {
   type: 'string',
   description: 'ID from the latest viewport, segment or cropped screenshot',
 };
-const coordinate = (description: string): Parameter => ({ type: 'number', description });
+const coordinate = (description: string, minimum = 0): Parameter => ({ type: 'number', description, minimum });
+const fraction = (description: string): Parameter => ({ type: 'number', description, minimum: 0, maximum: 1 });
 
 export const keyCodes: Record<string, [string, number]> = {
   ArrowDown: ['ArrowDown', 40],
@@ -59,8 +88,9 @@ function tool<Name extends string>(
       waitForText: {
         type: 'array',
         items: { type: 'string' },
-        maxItems: 5,
-        description: 'Wait up to 4 seconds for any of these literal text fragments to appear in new visible page text after this action, e.g. a result name, empty state or error. Use [] for immediate verification.',
+        maxItems: name === 'dom_scan' || name === 'dom_fill_batch' ? 0 : 5,
+        description: name === 'dom_scan' || name === 'dom_fill_batch' ? 'Always []. Verification is automatic.'
+          : 'Wait up to 4 seconds for new text, e.g. a result, empty state or error. Use [] for immediate verification.',
       },
     };
   }
@@ -79,7 +109,10 @@ export const browserTools = [
   ),
   tool('dom_click', 'Activate a visible control or follow a link using its observed ref.', { ref }),
   tool('dom_upload', 'Ask the user to choose local files in the panel for this observed native file input. No path or content arguments. Attaching can trigger immediate upload. Verify site status separately.', { ref }),
-  tool('dom_fill', 'Enter plain text in a text field or rich editor. Keep real line breaks. Use replace for a new reply. Never append a duplicate after a failed edit.', {
+  tool('dom_fill_batch', 'Prefer one call for 2–20 independent visible text inputs, textareas and native single selects. Checks all before editing, applies in order and verifies the final values together. No clicks or submission. Excludes private fields and rich editors.', {
+    fields: { type: 'array', items: fillItem, minItems: 2, maxItems: 20, description: 'Fields in execution order. Omit fields to preserve.' },
+  }),
+  tool('dom_fill', 'Enter plain text in one field or rich editor. Prefer dom_fill_batch for multiple independent fields. Keep real line breaks. Use replace for a new reply. Never append a duplicate after a failed edit.', {
     ref,
     value: { type: 'string', description: 'New field text' },
     mode: {
@@ -90,7 +123,7 @@ export const browserTools = [
   tool('dom_find', 'Search rendered controls and text across the document, including offscreen matches. Use dom_reveal on a match to get its current control ref.', {
     query: { type: 'string', description: 'Literal substring, empty for all matches' },
     role: { type: 'string', description: 'Exact role, control for any control, content for text nodes, or empty for both' },
-    offset: coordinate('Start at 0, then use nextOffset'),
+    offset: { type: 'integer', minimum: 0, description: 'Start at 0, then use nextOffset' },
   }),
   tool('dom_reveal', 'Scroll to one result of the most recent dom_find. Inspect the resulting observation before interacting.', {
     match: { type: 'string', description: 'Match handle from dom_find' },
@@ -98,13 +131,13 @@ export const browserTools = [
   tool('dom_read', 'Read beyond a clipped preview. Use nextOffset until null, without changing the page.', {
     kind: { type: 'string', enum: ['page','match','label','value','options'], description: 'page reads complete visible text, match reads a search result, others read controls' },
     source: { type: 'string', description: 'Empty for page, match ID for match, current control ref otherwise' },
-    offset: coordinate('0 or nextOffset from previous range'),
+    offset: { type: 'integer', minimum: 0, description: '0 or nextOffset from previous range' },
   }),
   tool('dom_wait', 'Wait for a condition, returning a fresh observation and explicit status. No click or retry.', {
     condition: { type: 'string', enum: ['text','textGone','visible','hidden','enabled','disabled','checked','unchecked','expanded','collapsed','value','url','urlChanged','tableChanged','cell','dialogOpen','dialogClosed','idle'], description: 'Condition on the current viewport, document URL or rendered table' },
     subject: { type: 'string', description: 'Control ref or exact label. For cell use table,row,column (one-based table, reported row and column indexes). For tableChanged use 1-based table number. Otherwise empty.' },
     expected: { type: 'string', description: 'Literal text or URL fragment to match, exact value for value and cell. Empty if unused.' },
-    timeoutMs: coordinate('0 to 15000 milliseconds'),
+    timeoutMs: { type: 'integer', minimum: 0, maximum: 15000, description: 'Milliseconds' },
   }),
   tool('dom_select_options', 'Select exact observed native options by zero-based index strings from dom_read options. For single select use replace.', {
     ref, indexes: { type: 'array', items: { type: 'string' }, maxItems: 100, description: 'Option indexes. [] with replace clears a multi-select.' },
@@ -120,22 +153,22 @@ export const browserTools = [
     { url: { type: 'string', description: 'Exact known absolute URL' } },
   ),
   scanTool(tool),
-  tool('dom_history', 'Use same-origin browser history, reload, or return to the source tab of a child opened during this run. Does not close tabs.', {
+  tool('dom_history', 'Use same-origin history or reload. Skip back/forward when page.history marks it false. A page can replace its own URL without adding history. Use dom_navigate with the exact earlier page URL to revisit it. Use return only for a child tab opened during this run.', {
     direction: { type: 'string', enum: ['back','forward','reload','return'], description: 'return switches to the parent tab' },
   }),
   tool('dom_scroll', 'Scroll a visible area and observe again. Get a fresh scrollAreas target each turn. Check moved and atLeft/atRight for x or atTop/atBottom for y.', {
     target: { type: 'string', description: 'Copy a target from scrollAreas: document for the whole page or s-… for an inner scroll area.' },
     axis: { type: 'string', enum: ['x', 'y'], description: 'x for horizontal (left/maxLeft), y for vertical (top/max).' },
-    delta: coordinate('Positive for right/down, negative for left/up; up to 4000 CSS pixels'),
+    delta: { type: 'number', minimum: -4000, maximum: 4000, description: 'CSS pixels, positive for right/down, negative for left/up' },
   }),
   tool(
     'cdp_screenshot',
     'See the rendered viewport, including text and images that DOM observation may miss. The user controls masking. A readOnly image is usable for reading but has no snapshot ID for coordinate actions.',
   ),
   tool('cdp_crop', 'Read a detailed rectangle of the current viewport. Use CSS pixels from the top left. Returned click coordinates are local image pixels.', {
-    x: coordinate('Left'), y: coordinate('Top'), width: coordinate('Width'), height: coordinate('Height'),
+    x: coordinate('Left'), y: coordinate('Top'), width: coordinate('Width', 1), height: coordinate('Height', 1),
   }),
-  tool('cdp_segment', 'Scroll a vertical area to an absolute offset and capture the visible segment. Start at top 0, then pass segment.nextTop until null. Check actual positions for gaps. Use waitForText [].', {
+  tool('cdp_segment', 'Scroll a vertical area and capture the visible segment. Start at top 0, then pass data.action.segment.nextTop until null. Check actual positions for gaps. Use waitForText [].', {
     target: { type: 'string', description: 'document or a fresh scrollAreas target' },
     top: coordinate('Absolute vertical position in CSS pixels'),
     overlap: coordinate('Pixels to repeat at the next segment, e.g. 40'),
@@ -148,17 +181,17 @@ export const browserTools = [
   tool(
     'cdp_move_slider',
     'Move the visually detected handle on a cropped slider. First call cdp_inspect_control and verify its detectedSlider geometry. Provide a fraction of the visible track (0 = left/top, 1 = right/bottom); use the printed scale to work out the requested value.',
-    { snapshot, fraction: coordinate('Desired fraction along the detected visual track (0..1)') },
+    { snapshot, fraction: fraction('Desired fraction along the detected visual track (0..1)') },
   ),
   tool(
     'cdp_drag_relative',
     'Drag from the visible handle to a target on the supplied screenshot. Each coordinate is a fraction (0 to 1) of that image. Prefer a cropped cdp_inspect_control image for a canvas or slider.',
     {
       snapshot,
-      x: coordinate('Start horizontal fraction'),
-      y: coordinate('Start vertical fraction'),
-      endX: coordinate('End horizontal fraction'),
-      endY: coordinate('End vertical fraction'),
+      x: fraction('Start horizontal fraction'),
+      y: fraction('Start vertical fraction'),
+      endX: fraction('End horizontal fraction'),
+      endY: fraction('End vertical fraction'),
     },
   ),
   tool('cdp_click', 'Click a point using image pixel coordinates from the named screenshot.', {
@@ -184,13 +217,13 @@ export const browserTools = [
   ...inputTools(tool, ref, snapshot, coordinate, Object.keys(keyCodes)),
   tool(
     'pw_read',
-    'Use Playwright to inspect whether an observed control is visible and enabled in the bound tab.',
+    'Use Playwright to inspect visibility and enabled state of an observed main-document control. For nested controls use DOM.',
     { ref },
   ),
-  tool('pw_wait', 'Use Playwright to wait for an observed control to become visible and enabled.', {
+  tool('pw_wait', 'Use Playwright to wait for a main-document control to become visible and enabled. For nested controls use dom_wait.', {
     ref,
   }),
-  tool('pw_click', 'Use Playwright actionability checks to click an observed control.', { ref }),
+  tool('pw_click', 'Use Playwright actionability checks to click an observed main-document control. Use dom_click for nested controls.', { ref }),
 ];
 
 export type BrowserTool = typeof browserTools[number]['name'];
@@ -211,35 +244,40 @@ export function checkArgs(name: string, args: Args): asserts name is BrowserTool
       continue;
     }
     if (property.type === 'array') {
-      if (!Array.isArray(v) || v.length > property.maxItems ||
-          v.some((s) => typeof s !== 'string' || !s.trim() || s.length > 250))
+      if (!Array.isArray(v) || v.length > property.maxItems || v.length < (property.minItems ?? 0))
+        throw new Error('Invalid action parameter ' + k);
+      const { items } = property;
+      if (items.type === 'object') checkFields(v);
+      else if (v.some((s) => typeof s !== 'string' || !s.trim() || s.length > 250 ||
+            (items.enum && !items.enum.includes(s))))
         throw new Error('Invalid action parameter ' + k);
       continue;
     }
-    if (
-      typeof v !== property.type ||
-      (typeof v === 'number' && !Number.isFinite(v)) ||
-      (typeof v === 'string' && v.length > 8192) ||
-      (property.enum && !property.enum.includes(String(v)))
-    )
+    if (property.type === 'string') {
+      if (typeof v !== 'string' || v.length > 8192 || (property.enum && !property.enum.includes(v)))
+        throw new Error('Invalid action parameter ' + k);
+      continue;
+    }
+    if (typeof v !== 'number' || !Number.isFinite(v) ||
+        (property.type === 'integer' && !Number.isSafeInteger(v)) ||
+        (property.minimum !== undefined && v < property.minimum) ||
+        (property.maximum !== undefined && v > property.maximum))
       throw new Error('Invalid action parameter ' + k);
   }
   if (name === 'dom_scan') checkScanArgs(args);
-  if ('ref' in args && !/^r-[a-zA-Z0-9-]{8,80}$/.test(String(args.ref)))
+  if ('ref' in args && !refPattern.test(String(args.ref)))
     throw new Error('Invalid control ref');
   if ('target' in args && !/^(document|s-[a-f0-9]{24})$/.test(String(args.target)))
     throw new Error('Invalid scroll target');
-  if ('delta' in args && Math.abs(Number(args.delta)) > 4000)
-    throw new Error('Scroll exceeds 4000 CSS pixels');
-  if (name === 'cdp_crop' && (Number(args.x) < 0 || Number(args.y) < 0 ||
-      Number(args.width) < 1 || Number(args.height) < 1))
-    throw new Error('Invalid screenshot rectangle');
-  if (name === 'cdp_segment' && (Number(args.top) < 0 || Number(args.overlap) < 0))
-    throw new Error('Invalid segment position');
-  if ('offset' in args && (!Number.isSafeInteger(args.offset) || Number(args.offset) < 0))
-    throw new Error('Invalid range offset');
-  if (name === 'dom_wait' && (!Number.isSafeInteger(args.timeoutMs) || Number(args.timeoutMs) < 0 ||
-      Number(args.timeoutMs) > 15000 || (['text','textGone','url'].includes(String(args.condition)) && !args.expected)))
-    throw new Error('Invalid wait condition or timeout');
+  if (name === 'dom_wait') {
+    const condition = String(args.condition), subject = String(args.subject);
+    if (['text','textGone','url'].includes(condition) && !args.expected)
+      throw new Error('请在 expected 指定要匹配的文字或地址片段');
+    if (['visible','hidden','enabled','disabled','checked','unchecked','expanded','collapsed','value'].includes(condition)
+        && !subject.trim()) throw new Error('请在 subject 指定控件编号或完整标签');
+    if ((condition === 'cell' && !/^[1-9]\d*,[1-9]\d*,[1-9]\d*$/.test(subject)) ||
+        (condition === 'tableChanged' && !/^[1-9]\d*$/.test(subject)))
+      throw new Error('subject 必须为表格序号，cell 使用 表序号,行号,列号');
+  }
   checkInputArgs(name, args);
 }

@@ -51,9 +51,10 @@ export async function checkInputActions({ p, binding, invoke, ok, rejected }) {
     };
   };
   try {
-    const ref = await select('Phrase', 1, 4);
+    let ref = await select('Phrase', 1, 4);
     await execute('cdp_type', { ref, value: 'A2中' });
     assert.equal((await control('Phrase')).value, 'aA2中e');
+    assert.equal((await control('Phrase')).ref, ref);
     assert.deepEqual(await root.evaluate(r => r.events.slice(-3).map(e => e[0])), ['A','2','中']);
     await execute('cdp_shortcut', { ref, key: 'A', modifiers: ['Control'] });
     assert.deepEqual((await control('Phrase')).selection, { start: 0, end: 5 });
@@ -64,7 +65,9 @@ export async function checkInputActions({ p, binding, invoke, ok, rejected }) {
     assert.equal((await control('Phrase')).focused, true);
     await select('Phrase', 1);
     await execute('cdp_key', { ref, key: 'Delete' });
-    assert.equal((await control('Phrase')).value, 'a2中e');
+    const edited = await control('Phrase');
+    assert.equal(edited.value, 'a2中e');
+    ref = edited.ref;
     const approval = await ok(invoke('prepareAction', binding, 'cdp_shortcut',
       { ref, key: 'Enter', modifiers: ['Meta'] }));
     assert.match(approval.confirmation, /Meta\+Enter/);

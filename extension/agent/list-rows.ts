@@ -1,6 +1,7 @@
 import type { TableObservation } from '../browser/page';
 import type { Args } from '../browser/tools';
 import { hash } from './list-source';
+import { columnPositions } from './list-query';
 
 type Match = { page: number; index: number; cells: (string | null)[] };
 
@@ -30,9 +31,34 @@ export function warn(state: RowState, code: string) {
 // An explicit ARIA count has its own gap and tail checks. For native
 // tables require the same physical coordinates through the entire page.
 export function verifiedRows(state: RowState, table: TableObservation) {
-  if (table.coverage?.indexed && table.rowCount) return true;
-  return !!state.domRange && state.domRange.revision === table.coverage?.domRange?.revision &&
-    state.lastIndex === state.domRange.last;
+  if (table.coverage?.indexed && table.rowCount) return state.lastIndex === table.rowCount;
+  const saved = state.domRange, range = table.coverage?.domRange;
+  return !!saved && !!range && saved.revision === range.revision && saved.first === range.first &&
+    saved.last === range.last && state.lastIndex === range.last &&
+    table.coverage?.renderedRows === range.last - range.first + 1;
+}
+
+// A single observation can prove a whole pagination slice only when every
+// rendered row is present and both the physical and declared bounds agree.
+export function wholePage(table: TableObservation) {
+  const { coverage, rows, rowCount } = table;
+  if (!coverage || coverage.scope !== 'rendered' || coverage.busy || coverage.missingColumns ||
+      table.truncated || !rows.length || coverage.renderedRows !== rows.length ||
+      (coverage.indexed && !rowCount)) return false;
+  const first = coverage.domRange?.first ?? coverage.headers + 1;
+  const last = first + rows.length - 1;
+  return (!rowCount || rowCount === last) && (!coverage.domRange || coverage.domRange.last === last) &&
+    (coverage.first === undefined || coverage.first === first) && (coverage.last === undefined || coverage.last === last) &&
+    rows.every((row, i) => row.index === first + i && row.cells.length === table.columns.length);
+}
+
+// A final viewport need not contain the entire table. trackRange and
+// consume have checked continuity across the earlier windows of this page.
+export function consumedPage(state: RowState, table: TableObservation) {
+  if (state.warnings.length || !state.offset || state.offset !== table.rows.length ||
+      state.lastIndex !== table.rows.at(-1)?.index || table.truncated || table.coverage?.busy ||
+      table.coverage?.missingColumns || (table.rowCount && state.lastIndex !== table.rowCount)) return false;
+  return wholePage(table) || (table.coverage?.scope === 'window' && verifiedRows(state, table));
 }
 
 function trackRange(state: RowState, table: TableObservation) {
@@ -44,22 +70,19 @@ function trackRange(state: RowState, table: TableObservation) {
     delete state.domRange;
     warn(state, 'unverified_window');
   }
+  if (range && (coverage?.renderedRows !== range.last - range.first + 1 ||
+      table.rows.some(row => row.index < range.first || row.index > range.last))) warn(state, 'unverified_window');
   if (coverage?.scope === 'window' && !range && !(coverage.indexed && table.rowCount))
     warn(state, 'unverified_window');
 }
 
 const bytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).length;
 
-function projection(table: TableObservation, args: Args) {
-  const fields = args.columns as string[];
-  const columns = fields.length ? fields.map(field => {
-    if (/^\d+$/.test(field)) return Number(field) - 1;
-    const index = table.columns.indexOf(field);
-    if (index < 0 || table.columns.lastIndexOf(field) !== index)
-      throw new Error('列名不存在或有重复，请使用列序号');
-    return index;
-  }) : table.columns.map((_, i) => i);
-  if (columns.some(i => i < 0 || i >= table.columns.length) ||
+export function projection(table: TableObservation, args: Args) {
+  const columns = columnPositions(table.columns, args.columns as string[]);
+  if (columns.some(i => i < 0))
+    throw new Error('列名不存在或有重复，请用 #1、#2 等列序号');
+  if (columns.some(i => i >= table.columns.length) ||
       Math.max(Number(args.keyColumn), Number(args.filterColumn)) > table.columns.length)
     throw new Error('列序号超出当前表格范围');
   if (Number(args.minOccurrences) > 1 && columns.includes(Number(args.keyColumn) - 1))
@@ -94,7 +117,7 @@ function projection(table: TableObservation, args: Args) {
 
 export function rowBatch(state: RowState, table: TableObservation, args: Args, scroll: boolean, check: () => void) {
   const { columns, matches } = projection(table, args);
-  const output = columns.map(i => table.columns[i]);
+  const output = columns.map(i => table.columns[i]!);
   if (bytes(output) > 1800) throw new Error('列名较长，请指定需要读取的列');
   let size = bytes(state.buffer);
   const threshold = Number(args.minOccurrences);
@@ -123,7 +146,7 @@ export function rowBatch(state: RowState, table: TableObservation, args: Args, s
   }
 
   async function consume(table: TableObservation) {
-    if (scroll) trackRange(state, table);
+    if (scroll || table.coverage?.wholeTable) trackRange(state, table);
     const first = table.coverage?.indexed ? table.coverage.headers + 1 : state.domRange?.first;
     if (table.truncated) warn(state, 'truncated');
     if (table.coverage?.missingColumns) warn(state, 'missing_columns');

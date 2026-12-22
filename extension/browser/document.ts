@@ -83,8 +83,8 @@ export async function page<T>(binding: Binding, op: KernelOperation, args: Args 
   return (await run<T>(binding.tabId, binding.documentId, binding.origin, op, binding.marker, args, approved))
     .data;
 }
-export function observe(binding: Binding): Promise<PageObservation> {
-  return page(binding, 'observe');
+export function observe(binding: Binding, scanTable?: number): Promise<PageObservation> {
+  return page(binding, 'observe', scanTable ? { scanTable } : {});
 }
 
 export async function pageRevision(binding: Binding): Promise<string | undefined> {

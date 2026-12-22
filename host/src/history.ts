@@ -140,24 +140,31 @@ export class PiHistory {
     return reply;
   }
   readHistory(id: string, ids: string[], radius = 0) {
+    check(Array.isArray(ids) && ids.length > 0 && ids.length <= 10 &&
+      ids.every(item => typeof item === 'string' && item.trim()), '请指定 1 至 10 个消息编号');
     const messages = this.listMessages(id);
-    const selected = new Set(ids.slice(0, 10));
+    const selected = new Set(ids);
     const indices = messages.filter((m) => selected.has(m.id)).map((m) => m.seq);
     return messages.filter((m) => indices.some((i) => Math.abs(m.seq - i) <= Math.min(3, radius)));
   }
-  searchHistory(id: string, query: string, limit = 8) {
+  searchHistory(id: string, query: string, limit = 8, offset?: number) {
+    check(Number.isSafeInteger(limit) && limit > 0 && (offset === undefined ||
+      Number.isSafeInteger(offset) && offset >= 0), '搜索范围无效');
     const terms = query.toLowerCase().trim().split(/\s+/);
-    return this.listMessages(id)
+    const hits = this.listMessages(id)
       .slice()
       .reverse()
       .flatMap(({ id, seq, text, data, createdAt, role }) => {
         const value = text + (data ? ' ' + JSON.stringify(data) : '');
         const lower = value.toLowerCase();
         if (!terms.every((term) => lower.includes(term))) return [];
-        const offset = lower.indexOf(terms[0]);
-        return [{ id, seq, createdAt, role, snippet: value.slice(Math.max(0, offset - 100), offset + 180) }];
-      })
-      .slice(0, limit);
+        const pos = lower.indexOf(terms[0]);
+        return [{ id, seq, createdAt, role, snippet: value.slice(Math.max(0, pos - 100), pos + 180) }];
+      });
+    if (offset === undefined) return hits.slice(0, limit);
+    const matches = hits.slice(offset, offset + limit);
+    const end = offset + matches.length;
+    return { matches, total: hits.length, offset, nextOffset: end < hits.length ? end : null };
   }
   reserveAction(
     runId: string,
@@ -173,7 +180,17 @@ export class PiHistory {
         existing.tool === tool && (existing.args as typeof args).fingerprint === args.fingerprint,
         '重复调用编号的工具或参数不一致',
       );
-      return { fresh: false, action: existing };
+      // Reuse the original Pi receipt, including the error flag. The action
+      // journal stores only diagnostics and cannot reconstruct a page.
+      const message = this.receipt(runId, callId);
+      const result = { fresh: false, action: existing };
+      if (message?.role !== 'toolResult' || message.toolName !== tool || message.content[0]?.type !== 'text')
+        return result;
+      const image = message.content.find(part => part.type === 'image');
+      return { ...result, replay: {
+        text: message.content[0].text, error: message.isError,
+        ...(image && { image: 'data:' + image.mimeType + ';base64,' + image.data }),
+      } };
     }
     check(this.getRun(runId).status === 'running' && digest.test(args.fingerprint), '本轮未运行或参数无效');
     const now = Date.now();
@@ -230,7 +247,8 @@ export class PiHistory {
       .map((a) => ({
         ...a,
         args: {},
-        result: { summary: (a.result as { summary?: string })?.summary },
+        result: { summary: (a.result as { summary?: string })?.summary,
+          browserStatus: (a.result as { browserStatus?: string })?.browserStatus },
       }));
   }
   recordAssessment(id: string, source: string, callId: string, assessment: Assessment) {
@@ -240,9 +258,31 @@ export class PiHistory {
     const observation = j.findAction(assessment.runId, assessment.observedBy);
     check(run?.status === 'running' && j.runs.has(source), '核验须在同一对话的当前运行中完成');
     check(a && sent(a), '未找到已派发的提交');
+    if (assessment.outcome === 'confirmed' && (a.tool === 'cdp_download' || a.tool === 'cdp_dialog')) {
+      let status = (a.result as { browserStatus?: string } | undefined)?.browserStatus;
+      // Older journals only kept the native status in the original receipt.
+      if (!status) {
+        const saved = this.receipt(source, callId);
+        const part = saved?.role === 'toolResult' && saved.content[0];
+        if (part && part.type === 'text') {
+          try { status = JSON.parse(part.text)?.data?.action?.status; } catch { /* legacy text */ }
+        }
+      }
+      // A subsequent observation cannot change the outcome of that native event.
+      check(status !== 'canceled' && status !== 'mismatch',
+        '该次下载已取消或弹窗与预期不符，不能登记成功。请单独核对其他操作的结果。');
+    }
     check(!a.siteKey || a.siteKey === run.siteKey, '需要在原网站核对操作');
+    const observationId = (observation?.result as { observationId?: number })?.observationId;
+    // Turn numbers are optional in older receipts. Reservation order also
+    // distinguishes reads before a write in the same millisecond.
+    const timeline = source === run.id ? this.listActions(run.id) : undefined;
     check(
-      observation?.status === 'succeeded' && observation.updatedAt >= a.createdAt,
+      observation?.status === 'succeeded' && /^(dom|cdp|pw)_/.test(observation.tool) &&
+        observation.siteKey === run.siteKey && observation.updatedAt >= a.createdAt &&
+        (!timeline || timeline.indexOf(observation) >= timeline.indexOf(a)) &&
+        ((Number.isSafeInteger(observationId) && Number(observationId) > 0) ||
+          ['cdp_screenshot', 'cdp_inspect_control', 'cdp_crop'].includes(observation.tool)),
       '请使用本轮提交后成功的网页观察核验',
     );
     j.action({ ...a, assessment });
@@ -263,7 +303,7 @@ export class PiHistory {
       if (entry.type !== 'message' || entry.message.role !== 'toolResult') continue;
       const message = entry.message;
       const source = (message.details as { runId?: string } | undefined)?.runId;
-      if (!source || source === id || message.isError || !/^(dom|cdp|pw)_/.test(message.toolName)) continue;
+      if (!source || message.isError || !/^(dom|cdp|pw)_/.test(message.toolName)) continue;
       const action = journal.findAction(source, message.toolCallId);
       if (
         action?.status !== 'succeeded' ||
@@ -302,7 +342,7 @@ export class PiHistory {
   private receipt(id: string, callId: string) {
     const entry = this.owner(id)
       .manager.getEntries()
-      .findLast(
+      .find(
         (e) =>
           e.type === 'message' &&
           e.message.role === 'toolResult' &&

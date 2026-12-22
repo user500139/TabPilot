@@ -296,7 +296,10 @@ export async function editStatus(state: PageState): Promise<EditStatus> {
     const now = performance.now();
     if (status === 'matched') {
       stableSince ??= now;
-      if (now - stableSince >= 240) return status;
+      if (now - stableSince >= 240) {
+        edit.verified?.();
+        return status;
+      }
     } else {
       stableSince = undefined;
       if (status === 'lost' || status.startsWith('guard_') || now >= deadline)

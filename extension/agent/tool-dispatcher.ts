@@ -1,4 +1,5 @@
 import { validFiles, type Attachment } from '../browser/upload';
+import { hidden } from '../../host/src/shared/mask';
 import { scanList } from './list-scan';
 import { historyStore as db, type Run, type RunStatus } from '../history';
 import { browserTools, isBrowserTool, isWriteTool, type ClickReceipt, type ClickTarget } from '../browser';
@@ -35,6 +36,7 @@ export class ToolDispatcher {
   private pending?: Call;
   private executing?: Call;
   private receipt?: Receipt;
+  private scanDelivery?: { id: string; acknowledge: () => Promise<void> };
   private revision = 0;
   rounds = 0;
   readonly outcomes: Outcomes;
@@ -43,7 +45,6 @@ export class ToolDispatcher {
     private record: Run,
     private browser: BrowserSession,
     private note: Note,
-    private reviewActions: boolean,
     private check: () => void,
     private finish: (status: RunStatus, detail: string, partial?: { id: string; answer: string }) => Promise<void>,
     private signal: AbortSignal,
@@ -58,6 +59,15 @@ export class ToolDispatcher {
   get incompleteScan() { return this.recovery.incomplete; }
   get inflightWrite() { return !!this.executing && isWriteTool(this.executing.name); }
   matches(callId: string) { return this.pending?.id === callId; }
+
+  async acknowledgeScan(id?: string) {
+    const batch = this.scanDelivery;
+    if (!batch || batch.id !== id) return;
+    this.scanDelivery = undefined;
+    // Failed cleanup leaves the staged data in place. Resume checks the
+    // original Pi receipt again before deciding whether to replay it.
+    await batch.acknowledge().catch(() => {});
+  }
 
   takeReceipt() {
     const receipt = this.receipt;
@@ -88,6 +98,11 @@ export class ToolDispatcher {
     const available = new Set((await this.browser.tools()).map(tool => tool.name));
     return schemas.filter(({ name, parameters }) => {
       if (isBrowserTool(name) && !available.has(name)) return false;
+      if (name === 'dom_fill_batch' && (this.pages.current?.controls.filter(c =>
+        !c.disabled && !c.blocked && !c.richText && !c.multiple && c.value !== undefined && c.value !== hidden &&
+        !['checkbox','radio','file','password','range','color'].includes(c.role)).length ?? 0) < 2) return false;
+      if (!this.pages.current && (name === 'dom_scan' || name === 'dom_scroll' || Object.hasOwn(parameters.properties, 'ref')))
+        return false;
       if (name === listTool.name && !this.pages.current) return false;
       if (name === observationTool.name && !this.pages.recorded) return false;
       if (name === assessmentTool.name && !this.outcomes.canAssess) return false;
@@ -132,12 +147,17 @@ export class ToolDispatcher {
       return this.finish('paused', '执行已暂停', { id, answer: answer.trim() });
     }
 
-    const { fresh, action } = await db.reserveAction(this.record.id, id, name, args, round);
+    const { fresh, action, replay } = await db.reserveAction(this.record.id, id, name, args, round);
     this.check();
     if (!fresh) {
       if (action.status === 'unknown' || action.status === 'dispatched')
         return this.finish('uncertain', '已有同编号动作，结果待核对。');
-      return this.feedback(call, { status: action.status, result: action.result });
+      if (replay) {
+        this.receipt = { id, ...replay };
+        return;
+      }
+      return this.feedback(call, { error: '相同编号已处理，缺少原始回执。请先核对历史记录，未再次执行。',
+        status: action.status, result: action.result, retryBlocked: true });
     }
     if (revision !== this.revision) return this.rejectSuperseded(call);
     if (blocked) return this.rejectRepeat(call, { blocked });
@@ -146,7 +166,7 @@ export class ToolDispatcher {
     if (isBrowserTool(name)) {
       let rejection;
       try {
-        const prepared = await this.browser.prepare(name, args, this.pages.current, this.reviewActions);
+        const prepared = await this.browser.prepare(name, args, this.pages.current);
         call.clickTarget = prepared.clickTarget;
         call.permission = prepared.permission;
         if (isWriteTool(name) && !call.permission?.submissionKey)
@@ -250,8 +270,18 @@ export class ToolDispatcher {
         const result = await scanList(this.browser, before!, args, this.record.conversationId, () => {
           this.check();
           if (call.revision !== this.revision) throw Object.assign(new Error('扫描已停止'), { code: 'cancelled' });
-        });
-        await this.pages.refresh(call.notices);
+        }, chrome.storage.session, { runId: this.record.id, callId: call.id });
+        try {
+          // A replay already checked the current page and never moved it.
+          if (!result.replayed) await this.pages.refresh(call.notices);
+        } catch (error) {
+          if (result.acknowledge) {
+            call.notices.push('批次尚未交付。先观察当前列表，用原条件和 cursor=latest 取回，不要重复翻页。');
+            if (call.revision === this.revision) this.recovery.undelivered(result.data);
+          }
+          throw error;
+        }
+        if (result.acknowledge) this.scanDelivery = { id: call.id, acknowledge: result.acknowledge };
         return this.succeed(call, result, before);
       }
       execution = await this.browser.execute(name, args, permission?.preview, clickTarget?.ref, before, expected, call.attachments);
@@ -265,14 +295,26 @@ export class ToolDispatcher {
     const { id, name, operation, clickTarget, permission } = call;
     const { summary, data, image, observation, progress, scroll } = result;
     const target = clickDetails(clickTarget, result.receipt);
+    type Evidence = { status?: string; verified?: boolean; screenshotMode?: string };
+    const fact = data as (Evidence & { action?: Evidence; observation?: Evidence; dispatched?: boolean }) | undefined;
+    const observationStatus = fact?.observation?.status ?? fact?.status;
+    const screenshotMode = fact?.screenshotMode ?? fact?.action?.screenshotMode;
     const saved = await db.markAction(this.record.id, id, 'succeeded', {
       summary, ...(target && { target }),
+      ...(typeof fact?.dispatched === 'boolean' && { dispatched: fact.dispatched }),
+      ...(typeof fact?.action?.status === 'string' && { browserStatus: fact.action.status }),
+      ...(typeof fact?.action?.verified === 'boolean' && { verified: fact.action.verified }),
+      ...(typeof observationStatus === 'string' && { observationStatus }),
+      ...(typeof screenshotMode === 'string' && { screenshotMode }),
+      ...(name === assessmentTool.name && { actionId: call.args.actionId, outcome: call.args.outcome }),
       ...(observation && { observationId: observation.id }),
       ...(name === planTool.name && { note: data }),
       ...(scroll && { scroll }),
       ...(progress && { progress, targetRef: operation?.ref }),
     });
     const actionId = permission?.submissionKey ? this.outcomes.add(saved) : undefined;
+    // Only emitted pages (never a private refresh) establish a return URL.
+    if (observation?.page.url) this.browser.remember(observation.page.url, true);
     if (observation || image) this.outcomes.observed(id);
     this.repetition.succeeded(call.eventKey);
     if (operation) this.repetition.succeeded(operation.key);
@@ -280,6 +322,8 @@ export class ToolDispatcher {
       await this.recovery.observed(call, result, before, this.pages.current);
     this.feedback(call, {
       summary, actionId, data, progress, page: observation?.page,
+      ...(name === observationTool.name && { sourceObservationId: call.args.observationId }),
+      ...(['dom_scan', 'dom_read', 'dom_find'].includes(name) && { step: call.round }),
       target: target && { ...target, rowHint: clickTarget?.rowHint },
     }, image, advanced);
   }
@@ -305,17 +349,21 @@ export class ToolDispatcher {
     if (call.revision !== this.revision && (phase === 'prepare' || code === 'cancelled'))
       return this.rejectSuperseded(call);
     const write = phase === 'execute' && isWriteTool(name);
-    if (write && ['dom_fill', 'cdp_type', 'dom_select', 'dom_select_options'].includes(name) && (code === 'edit_blocked' || code === 'edit_unverified' || code === 'unknown_result')) {
+    if ((write || code === 'edit_blocked') &&
+        ['dom_fill', 'dom_fill_batch', 'dom_selection', 'cdp_type', 'dom_select', 'dom_select_options'].includes(name) &&
+        (code === 'edit_blocked' || code === 'edit_unverified' || code === 'unknown_result')) {
       const reason = code === 'edit_blocked' ? '填写已暂停' : '填写结果待核对';
       const detail = reason + '。' + message + '。本次填写未执行发送或提交。';
-      await db.markAction(this.record.id, id, code === 'edit_blocked' ? 'failed' : 'unknown', { summary: detail });
+      await db.markAction(this.record.id, id, code === 'edit_blocked' ? 'failed' : 'unknown', {
+        summary: detail, code, ...(phase === 'prepare' && { dispatched: false }),
+      });
       return this.finish('paused', detail);
     }
     const unknown = write && (code === 'unknown_result' || code === 'origin_changed' || code === 'stale_document');
     const control = this.pages.current?.controls.find(c => c.ref === call.args.ref);
     const target = clickDetails(call.clickTarget) ?? (control && { role: control.role, label: control.label });
     const failed = await db.markAction(this.record.id, id, unknown ? 'unknown' : 'failed', {
-      summary: message, code, target,
+      summary: message, code, target, ...(code === 'history_unavailable' && { dispatched: false }),
     });
     if (unknown) {
       if (!permission?.submissionKey || code !== 'unknown_result' || this.signal.aborted)
@@ -348,6 +396,7 @@ export class ToolDispatcher {
     const reason = this.repetition.blocked(key);
     if (isBrowserTool(name) && call.revision === this.revision) this.recovery.failed(call, code, !!reason);
     if (reason) notices.push(reason + '。请选择其他操作；没有可行路径时使用 report_partial_result 说明阻塞。');
-    this.feedback(call, { error: message, code, target, failureCount: count, retryBlocked: !!reason });
+    this.feedback(call, { error: message, code, target, failureCount: count, retryBlocked: !!reason,
+      ...(code === 'history_unavailable' && { dispatched: false }) });
   }
 }

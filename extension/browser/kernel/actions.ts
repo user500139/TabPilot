@@ -1,12 +1,12 @@
 import { isClickTool, isBrowserTool, isWriteTool } from '../effects';
 import type { KernelOperation } from '../page';
-import type { Args } from '../tools';
+import type { Args, FillField } from '../tools';
 import { reviewAction, verifyApproval } from './approval';
 import { armClick, armGate, clickTarget } from './click';
 import { disabled, pageView, type PageView } from './dom';
 import { findInPage, readRange, reveal } from './reading';
 import { attachFiles } from './upload';
-import { editField } from './fields';
+import { prepareField } from './fields';
 import { beginEdit, isEditor } from './edit';
 import { scrollPage } from './observe';
 import { inspectScreen } from './screen';
@@ -14,6 +14,8 @@ import { beginTyping, setSelection } from './selection';
 import { activeElement, deepHit, isElement } from './tree';
 import { fail, refAttr, type PageState } from './state';
 import { visible } from './viewport';
+import { commitsAt } from './intent';
+import { checkHistory } from './history';
 
 function checkNavigation(args: Args) {
   let target: URL;
@@ -25,6 +27,7 @@ function checkNavigation(args: Args) {
   if (!['https:', 'http:'].includes(target.protocol) || target.username || target.password)
     fail('permission', '仅支持普通网页链接');
   if (target.origin !== location.origin) fail('origin_changed', '请在目标网页重新发送任务');
+  if (commitsAt(target)) fail('permission', '该地址可能直接提交更改，请通过页面控件预览并确认');
   return { confirmation: null };
 }
 
@@ -33,6 +36,9 @@ function actionTarget(view: PageView, name: string, args: Args) {
   let el: HTMLElement | undefined;
   if (args.ref) {
     const entry = state.refs.get(String(args.ref));
+    const editing = ['dom_fill', 'dom_selection', 'cdp_type', 'dom_select', 'dom_select_options'].includes(name);
+    if (editing && state.staleDrafts.has(String(args.ref)))
+      fail('edit_blocked', '输入内容在观察后已变化，已保留最新草稿，请先重新核对');
     if (
       !entry ||
       !entry.node.isConnected ||
@@ -43,6 +49,15 @@ function actionTarget(view: PageView, name: string, args: Args) {
     )
       fail('needs_observation', '控件已变化，请重新观察');
     el = entry.node;
+    // Partial numeric/date drafts can be visible while .value is still "".
+    if (editing && isElement(el, HTMLInputElement) && el.validity.badInput)
+      fail('edit_blocked', '控件中有未完成的输入，已保留草稿，请先核对');
+    // Recheck on prepare, check and the actual edit. Never rely on a
+    // truncated, masked or model-supplied copy of the previous draft.
+    if (editing &&
+        (isElement(el, HTMLInputElement) || isElement(el, HTMLTextAreaElement)) &&
+        entry.observedValue !== el.value)
+      fail('edit_blocked', '输入内容在观察后已变化，已保留最新草稿，请先重新核对');
     if (name.startsWith('pw_') && el.getRootNode() !== document)
       fail('needs_observation', '嵌套控件请用 DOM 工具读取和操作');
   }
@@ -87,10 +102,40 @@ function actionTarget(view: PageView, name: string, args: Args) {
   return el;
 }
 
+function batchField(view: PageView, field: FillField) {
+  const el = actionTarget(view, 'dom_fill', field);
+  if (!el || view.isPrivate(el) || isEditor(el) ||
+      isElement(el, HTMLInputElement) && el.type === 'password' ||
+      isElement(el, HTMLSelectElement) && el.multiple)
+    fail('edit_blocked', '不能批量填写私密控件、富文本或多选框');
+  const entry = view.state.refs.get(field.ref)!;
+  const action = isElement(el, HTMLSelectElement) ? 'dom_select' : 'dom_fill';
+  return prepareField(el, { ...field, action, mode: 'replace' }, entry, true);
+}
+
+function batchAction(view: PageView, op: KernelOperation, args: Args) {
+  if (view.state.observedUrl !== location.href) fail('needs_observation', '网址已变化，请先重新观察');
+  if (op === 'execute') {
+    const edit = batchField(view, args.field as FillField);
+    return edit.matches() ? { dispatched: false, verified: true } : edit.apply();
+  }
+  if (op !== 'prepare' && op !== 'check') fail('invalid', '不支持此批量操作');
+  for (const [index, field] of (args.fields as FillField[]).entries()) {
+    try {
+      const edit = batchField(view, field);
+      if (args.verify && !edit.matches()) fail('edit_unverified', '最终值与请求不符');
+    } catch (error) {
+      const reason = error as Error & { code?: string };
+      fail(reason.code ?? 'page_error', `第 ${index + 1} 项：${reason.message}`);
+    }
+  }
+  return { confirmation: null };
+}
+
 export function pageAction(state: PageState, op: KernelOperation, args: Args, approved: string | null) {
   const name = String(args.action);
   if (!isBrowserTool(name)) fail('invalid', 'Unsupported browser action');
-  if (name === 'dom_history') return { confirmation: null };
+  if (name === 'dom_history') return checkHistory(args.direction);
   if (name === 'dom_navigate') return checkNavigation(args);
   // Untargeted reads have no approval or target to check. Defer the full privacy
   // and layout scan until observation or capture actually consumes it.
@@ -100,6 +145,7 @@ export function pageAction(state: PageState, op: KernelOperation, args: Args, ap
   }
 
   const view = pageView(state);
+  if (name === 'dom_fill_batch') return batchAction(view, op, args);
   if (name === 'dom_find') return findInPage(view, args);
   if (name === 'dom_read') return readRange(view, args);
   if (name === 'dom_reveal') return reveal(view, args, op === 'execute');
@@ -150,7 +196,7 @@ export function pageAction(state: PageState, op: KernelOperation, args: Args, ap
       el.click();
       return { dispatched: true };
     }
-    return editField(el, args, state.refs.get(String(args.ref))!);
+    return prepareField(el, args, state.refs.get(String(args.ref))!).apply();
   }
   if (op === 'begin_edit' && name === 'dom_fill') return beginEdit(view, el, args);
   if (op === 'begin_edit' && name === 'cdp_type') return beginTyping(view, el, args);

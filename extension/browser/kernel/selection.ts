@@ -129,6 +129,9 @@ export function beginTyping(view: PageView, el: HTMLElement, args: Args) {
   const edit = {
     finishDispatch,
     check,
+    verified() {
+      if (field) entry.observedValue = left + typed + right;
+    },
     progress: () => ({ count, status: check() }),
     close() {
       finishDispatch();

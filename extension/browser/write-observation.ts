@@ -10,6 +10,12 @@ export function observedLines(page: PageObservation) {
   ];
 }
 
+function incompleteText(page: PageObservation) {
+  return (page.textTruncated ?? page.truncated) || (page.controlsTruncated ?? page.truncated) ||
+    page.controls.some(c => c.valueLength !== undefined || c.labelTruncated || c.selectionTruncated) ||
+    page.tables?.some(t => t.truncated);
+}
+
 export function conditionMet(args: Args, page: PageObservation, before?: PageObservation) {
   const key = String(args.subject), expected = String(args.expected);
   const [number = 0, row = 0, col = 0] = key.split(',').map(Number);
@@ -18,13 +24,13 @@ export function conditionMet(args: Args, page: PageObservation, before?: PageObs
   const control = candidates.length === 1 ? candidates[0] : undefined;
   switch (args.condition) {
     case 'text': return observedLines(page).some(line => line.includes(expected));
-    case 'textGone': return !(page.textTruncated ?? page.truncated) &&
-      !page.tables?.some(t => t.truncated) && !observedLines(page).some(line => line.includes(expected));
+    case 'textGone': return !incompleteText(page) && !observedLines(page).some(line => line.includes(expected));
     case 'dialogOpen': return !!page.dialogCount;
     case 'dialogClosed': return !page.dialogCount;
     case 'idle': return !page.busy && !page.tables?.some(t => t.coverage?.busy);
     case 'visible': return !!candidates.length;
-    case 'hidden': return !(page.controlsTruncated ?? page.truncated) && !candidates.length &&
+    case 'hidden': return !!key.trim() && !(page.controlsTruncated ?? page.truncated) && !candidates.length &&
+      (key.startsWith('r-') || !page.controls.some(c => c.labelTruncated && key.startsWith(c.label))) &&
       (!key.startsWith('r-') || !!before?.controls.some(c => c.ref === key));
     case 'enabled': return !!control && !control.disabled && !control.blocked;
     case 'disabled': return control?.disabled === true;
@@ -55,7 +61,9 @@ export async function waitForPage(args: Args, read: () => Promise<PageObservatio
     baseline ??= page;
     const matched = conditionMet(args, page, baseline);
     if (matched || Date.now() >= deadline) return {
-      summary: matched ? '已核实网页条件' : '等待到期，尚未核实网页条件',
+      summary: matched ? '已核实网页条件' : args.condition === 'textGone' && incompleteText(page)
+        ? '观察内容有截断，无法确认文字已消失。请用 dom_read 补读目标字段或页面。'
+        : '等待到期，尚未核实网页条件',
       data: { status: matched ? 'matched' : 'timed_out', page },
     };
     await new Promise(resolve => setTimeout(resolve, Math.min(180, deadline - Date.now())));

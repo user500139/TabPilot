@@ -223,7 +223,7 @@ describe('partial-result dispatch after a verified alternative worked', () => {
   async function fallback() {
     const from = page(1), to = page(2);
     const browser = {
-      attached: true, target: { tabId: 12 }, rememberUrls() {}, interruptActivation() {},
+      attached: true, target: { tabId: 12 }, rememberUrls() {}, remember() {}, interruptActivation() {},
       scope: (page) => page.url,
       read: async () => from,
       prepare: async () => ({}),
@@ -236,7 +236,7 @@ describe('partial-result dispatch after a verified alternative worked', () => {
     vi.spyOn(db, 'beginDispatched').mockResolvedValue(true);
     vi.spyOn(db, 'markAction').mockResolvedValue({});
     const finish = vi.fn(async () => {});
-    const dispatcher = new ToolDispatcher({ id: 'run', input: 'read the catalog' }, browser, () => {}, false,
+    const dispatcher = new ToolDispatcher({ id: 'run', input: 'read the catalog' }, browser, () => {},
       () => {}, finish, new AbortController().signal, async () => {});
     await dispatcher.initialize();
     await dispatcher.handle(action('dom_scan', 1,
@@ -252,7 +252,7 @@ describe('partial-result dispatch after a verified alternative worked', () => {
 
   it('keeps Pi running across an early pause after a planning note and delivers only the final answer', async () => {
     const from = page(1), to = page(2);
-    vi.stubGlobal('chrome', { storage: { session: { remove: vi.fn() } } });
+    vi.stubGlobal('chrome', { storage: { session: { get: async () => ({}), set: vi.fn(), remove: vi.fn() } } });
     vi.spyOn(BrowserSession.prototype, 'tools').mockResolvedValue(browserTools.filter(t => tools.includes(t.name)));
     vi.spyOn(BrowserSession.prototype, 'read').mockResolvedValueOnce(from).mockResolvedValue(to);
     vi.spyOn(BrowserSession.prototype, 'prepare').mockResolvedValue({});

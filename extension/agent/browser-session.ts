@@ -5,6 +5,8 @@ import {
   prepareAction, releaseBrowser, type Binding, type BrowserResult, type HostRpc, type PageObservation,
 } from '../browser';
 import { watchOpenedTab } from '../browser/opened-tab';
+import { hasSnapshot } from '../browser/screenshots';
+import { safeReturnUrl } from '../browser/navigation';
 import { observeAfterWrite, waitForPage } from '../browser/write-observation';
 import { historyStore as db, type Run } from '../history';
 
@@ -17,7 +19,7 @@ export type Authorization = { preview: string; submissionKey?: string; repeat: b
 // Repetition is authorized by an explicit click in the panel. A model argument
 // cannot attest that the user approved a second dispatch.
 async function authorization(
-  runId: string, args: Args, preparation: Preparation, alwaysReview: boolean,
+  runId: string, args: Args, preparation: Preparation,
 ): Promise<Authorization | undefined> {
   const { confirmation, submissionKeyMaterial } = preparation;
   if (!confirmation) {
@@ -27,8 +29,9 @@ async function authorization(
   }
   const submissionKey = submissionKeyMaterial ? await fingerprint(submissionKeyMaterial) : undefined;
   const repeat = !!submissionKey && await db.hasPriorSubmission(runId, submissionKey);
-  const review = repeat || args.confirmBeforeAction === true ||
-    (!!submissionKey && (alwaysReview || args.externalEffect !== true));
+  // The kernel classifies the actual target. A model can request an extra
+  // preview, but cannot authorize any external action on the user's behalf.
+  const review = !!submissionKey || args.externalEffect === true || args.confirmBeforeAction === true;
   return { preview: confirmation, submissionKey, repeat, review };
 }
 
@@ -39,7 +42,9 @@ export class BrowserSession {
   private offline = new Set<string>();
   private parents: Binding[] = [];
   private urls = new Set<string>();
+  private visited: string[] = [];
   private activation?: AbortController;
+  private matchesOn?: string;
 
   constructor(
     private run: Run,
@@ -47,7 +52,7 @@ export class BrowserSession {
     private rpc: HostRpc,
     private signal: AbortSignal,
     private changed: () => void,
-    private rawScreenshots = true,
+    private rawScreenshots = false,
   ) {
     if (target && 'bind' in target) this.candidate = target;
     else this.binding = target;
@@ -73,7 +78,25 @@ export class BrowserSession {
     return JSON.stringify([this.binding?.tabId, this.binding?.documentId, observation?.pageVisit, observation?.url]);
   }
 
-  remember(url: string) { this.urls.add(url); }
+  remember(url: string, emittedPage = false) {
+    this.urls.add(url);
+    if (emittedPage && this.binding && this.visited.at(-1) !== url && safeReturnUrl(url, this.binding.origin))
+      this.visited.push(url);
+  }
+
+  returnHint(current?: string, previous?: string) {
+    const url = previous ? (this.visited.includes(previous) ? previous : undefined)
+      : this.visited.findLast(value => value !== current);
+    return url && url !== current && this.binding && safeReturnUrl(url, this.binding.origin)
+      ? '如需返回本轮已读取的页面，请用 dom_navigate，url 填 ' + JSON.stringify(url) + '，并重新核对页面。'
+      : '请使用已观察到的同源链接或页面控件，勿猜测地址。';
+  }
+
+  private historyFailure(error: unknown, current?: PageObservation) {
+    if (error instanceof BrowserActionError && error.code === 'history_unavailable')
+      return new BrowserActionError(error.code, error.message + this.returnHint(current?.url));
+    return error;
+  }
 
   rememberUrls(text: string) {
     for (const match of text.matchAll(/https?:\/\/[^\s<>"'\\()，。；]+/g)) {
@@ -90,11 +113,12 @@ export class BrowserSession {
   async tools() {
     if (!this.target) return [];
     const ready = this.binding && !this.offline.has('pw') && await playwrightReady(this.binding, this.rpc);
-    return browserTools.filter(({ name }) => {
+    return browserTools.filter(({ name, parameters }) => {
       if (this.offline.has(name.split('_')[0]!)) return false;
-      // Declare DOM capabilities before the first observation. prepare()
-      // checks prerequisites without acquiring a tab for chat.
-      if (!this.binding) return name.startsWith('dom_') || name === 'cdp_screenshot';
+      if (!this.binding) return !isWriteTool(name) && (name.startsWith('dom_') || name === 'cdp_screenshot');
+      if (name === 'dom_reveal' && this.matchesOn !== this.binding.marker) return false;
+      if (parameters.required.includes('snapshot') && !hasSnapshot(this.binding, name === 'cdp_move_slider'))
+        return false;
       if (ready) return name !== 'cdp_find_clickables';
       return !name.startsWith('pw_');
     });
@@ -122,7 +146,7 @@ export class BrowserSession {
     return binding;
   }
 
-  async prepare(name: string, args: Args, current: PageObservation | undefined, reviewActions: boolean) {
+  async prepare(name: string, args: Args, current: PageObservation | undefined) {
     if (!this.attached && isWriteTool(name))
       throw new BrowserActionError('needs_observation', '请先调用 dom_observe 获取本轮网页、控件和 scrollAreas，再根据最新观察操作。');
     if (name === 'dom_scan') {
@@ -143,26 +167,31 @@ export class BrowserSession {
       this.signal.throwIfAborted();
       this.remember(args.url);
     }
-    const preparation = await prepareAction(binding, name, args);
+    if (name === 'dom_history' && args.direction === 'return' && !this.parents.length)
+      throw new BrowserActionError('history_unavailable',
+        '本轮没有可返回的来源标签页，未执行导航。' + this.returnHint(current?.url));
+    const preparation = await prepareAction(binding, name, args).catch(error => {
+      throw this.historyFailure(error, current);
+    });
     const mustReview = ['dom_upload', 'cdp_dialog', 'cdp_download'].includes(name);
-    const permission = await authorization(this.run.id, args, preparation, reviewActions || mustReview);
+    const permission = await authorization(this.run.id, args, preparation);
     if (mustReview && !permission?.review) throw new Error('操作必须在侧栏确认');
     return { clickTarget: preparation.clickTarget, permission };
   }
 
-  async read() {
+  async read(scanTable?: number) {
     const binding = this.binding;
     if (!binding) throw new Error('未接入网页');
     this.signal.throwIfAborted();
     try {
-      return await observe(binding);
+      return await observe(binding, scanTable);
     } catch (error) {
       if ((error as {code?: string})?.code !== 'stale_document') throw error;
       await this.release();
       this.signal.throwIfAborted();
       this.binding = await bindTab(binding.tabId, binding.origin);
       this.signal.throwIfAborted();
-      return observe(this.binding);
+      return observe(this.binding, scanTable);
     }
   }
 
@@ -195,7 +224,7 @@ export class BrowserSession {
     }
     const activating = isActivationTool(name);
     const opened = activating ? watchOpenedTab(binding.tabId, binding.origin, this.signal) : undefined;
-    this.activation = activating ? new AbortController() : undefined;
+    this.activation = activating || name === 'dom_fill_batch' ? new AbortController() : undefined;
     const dispatchSignal = this.activation
       ? AbortSignal.any([this.signal, this.activation.signal]) : this.signal;
     let followed = false;
@@ -217,7 +246,9 @@ export class BrowserSession {
     try {
       const result = await executeAction(
         binding, name, args, this.rpc, approval, dispatchSignal, expectedRef, this.rawScreenshots, attachments,
-      );
+      ).catch(error => { throw this.historyFailure(error, before); });
+      if (name === 'dom_find')
+        this.matchesOn = (result.data as { matches?: unknown[] })?.matches?.length ? binding.marker : undefined;
       this.activation = undefined;
       if (!isWriteTool(name)) return { result };
       try {
@@ -229,8 +260,12 @@ export class BrowserSession {
           async () => { await follow(); return pageRevision(this.binding!); },
           this.signal,
         );
+        if (name === 'dom_fill_batch' && (before?.pageVisit !== after.observation.pageVisit ||
+            (args.fields as { ref: string }[]).some(f => !after.observation.controls.some(c => c.ref === f.ref))))
+          throw new BrowserActionError('edit_unverified', '批量填写后页面或字段发生变化，请核对现状，勿整批重试');
         return { result, after, followed };
       } catch (error) {
+        if (error instanceof BrowserActionError && error.code === 'edit_unverified') throw error;
         const detail = error instanceof Error ? error.message : String(error);
         throw Object.assign(new Error('操作已发出，但读取操作后的页面失败：' + detail), { code: 'unknown_result' });
       }
